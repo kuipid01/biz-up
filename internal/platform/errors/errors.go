@@ -1,0 +1,95 @@
+package errors
+
+import (
+	stderrors "errors"
+	"net/http"
+)
+
+type Kind uint8
+
+const (
+	KindInvalid Kind = iota + 1
+	KindConflict
+	KindUnauthenticated
+	KindForbidden
+	KindNotFound
+)
+
+type Error struct {
+	Kind  Kind
+	Cause error
+}
+
+func (e *Error) Error() string {
+	if e.Cause != nil {
+		return e.Cause.Error()
+	}
+	return "application error"
+}
+
+func (e *Error) Unwrap() error {
+	return e.Cause
+}
+
+func New(kind Kind, cause error) error {
+	return &Error{Kind: kind, Cause: cause}
+}
+
+func Invalid(cause error) error {
+	return New(KindInvalid, cause)
+}
+
+func Conflict(cause error) error {
+	return New(KindConflict, cause)
+}
+
+func Unauthenticated(cause error) error {
+	return New(KindUnauthenticated, cause)
+}
+
+func Forbidden(cause error) error {
+	return New(KindForbidden, cause)
+}
+
+func NotFound(cause error) error {
+	return New(KindNotFound, cause)
+}
+
+func HTTPStatus(err error) (int, bool) {
+	var appErr *Error
+	if !stderrors.As(err, &appErr) {
+		return 0, false
+	}
+
+	switch appErr.Kind {
+	case KindInvalid:
+		return http.StatusBadRequest, true
+	case KindConflict:
+		return http.StatusConflict, true
+	case KindUnauthenticated:
+		return http.StatusUnauthorized, true
+	case KindForbidden:
+		return http.StatusForbidden, true
+	case KindNotFound:
+		return http.StatusNotFound, true
+	default:
+		return 0, false
+	}
+}
+
+func PublicMessage(status int) string {
+	switch status {
+	case http.StatusBadRequest:
+		return "Request is invalid"
+	case http.StatusConflict:
+		return "Resource already exists"
+	case http.StatusUnauthorized:
+		return "Authentication required"
+	case http.StatusForbidden:
+		return "Access denied"
+	case http.StatusNotFound:
+		return "Resource not found"
+	default:
+		return http.StatusText(status)
+	}
+}

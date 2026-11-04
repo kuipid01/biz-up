@@ -1,0 +1,61 @@
+package dto
+
+import (
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
+)
+
+type CreateBusinessRequest struct {
+	Name         string          `json:"name"`
+	Description  string          `json:"description"`
+	BusinessType string          `json:"business_type"`
+	Country      string          `json:"country"`
+	Currency     string          `json:"currency"`
+	Metadata     json.RawMessage `json:"metadata,omitempty"`
+}
+
+func (request *CreateBusinessRequest) Validate() error {
+	request.Name = strings.TrimSpace(request.Name)
+	request.Description = strings.TrimSpace(request.Description)
+	request.BusinessType = strings.TrimSpace(request.BusinessType)
+	request.Country = strings.ToUpper(strings.TrimSpace(request.Country))
+	request.Currency = strings.ToUpper(strings.TrimSpace(request.Currency))
+	if request.Name == "" || len(request.Name) > 200 ||
+		len(request.Description) > 2000 ||
+		request.BusinessType == "" || len(request.BusinessType) > 100 {
+		return fmt.Errorf("name and business_type are required; description must be at most 2000 characters")
+	}
+	if len(request.Country) != 2 || len(request.Currency) != 3 {
+		return fmt.Errorf("country must be an ISO 3166-1 alpha-2 code and currency an ISO 4217 code")
+	}
+	for _, character := range request.Country + request.Currency {
+		if character < 'A' || character > 'Z' {
+			return fmt.Errorf("country and currency codes must contain letters only")
+		}
+	}
+	if len(request.Metadata) == 0 {
+		request.Metadata = json.RawMessage(`{}`)
+	}
+	var metadata map[string]json.RawMessage
+	if err := json.Unmarshal(request.Metadata, &metadata); err != nil || metadata == nil {
+		return fmt.Errorf("metadata must be a JSON object")
+	}
+	if len(request.Metadata) > 32768 {
+		return fmt.Errorf("metadata must not exceed 32 KiB")
+	}
+	return nil
+}
+
+type BusinessResponse struct {
+	ID           string          `json:"id"`
+	Name         string          `json:"name"`
+	Description  string          `json:"description"`
+	BusinessType string          `json:"business_type"`
+	Country      string          `json:"country"`
+	Currency     string          `json:"currency"`
+	Metadata     json.RawMessage `json:"metadata"`
+	Status       string          `json:"status"`
+	CreatedAt    time.Time       `json:"created_at"`
+}

@@ -1,0 +1,438 @@
+package repository
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/google/uuid"
+	"gorm.io/gorm"
+
+	"github.com/kuipid01/bizup/internal/database/models"
+	apperrors "github.com/kuipid01/bizup/internal/platform/errors"
+)
+
+// Repository contains database operations for business-scoped catalogue data.
+type Repository struct {
+	db *gorm.DB
+}
+
+// New creates a catalogue repository backed by the supplied GORM connection.
+func New(db *gorm.DB) *Repository {
+	return &Repository{db: db}
+}
+
+// CreateCategory creates a business-owned category and publishes its first
+// category and business schema versions in one transaction.
+func (repository *Repository) CreateCategory(
+	ctx context.Context,
+	category *models.Category,
+	definitions []models.CategoryAttributeDefinition,
+) error {
+	return repository.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(category).Error; err != nil {
+			if errors.Is(err, gorm.ErrDuplicatedKey) {
+				return apperrors.Conflict(fmt.Errorf("category key already exists"))
+			}
+			return fmt.Errorf("create category: %w", err)
+		}
+
+		now := time.Now().UTC()
+		categorySchema := models.CategoryAttributeSchemaVersion{
+			CategoryID:  category.ID,
+			Version:     1,
+			Status:      "published",
+			PublishedAt: &now,
+		}
+		if err := tx.Create(&categorySchema).Error; err != nil {
+			return fmt.Errorf("create category schema version: %w", err)
+		}
+
+		businessSchema := models.BusinessSchemaVersion{
+			BusinessID:              *category.BusinessID,
+			CategoryID:              category.ID,
+			CategorySchemaVersionID: categorySchema.ID,
+			Version:                 1,
+			Status:                  "published",
+			PublishedAt:             &now,
+		}
+		if err := tx.Create(&businessSchema).Error; err != nil {
+			return fmt.Errorf("create business schema version: %w", err)
+		}
+
+		for index := range definitions {
+			definition := &definitions[index]
+			definition.CategoryID = category.ID
+			if err := tx.Create(definition).Error; err != nil {
+				if errors.Is(err, gorm.ErrDuplicatedKey) {
+					return apperrors.Conflict(fmt.Errorf("category attribute key already exists"))
+				}
+				return fmt.Errorf("create category attribute definition: %w", err)
+			}
+			join := models.CategorySchemaAttribute{
+				SchemaVersionID: categorySchema.ID,
+				CategoryID:      category.ID,
+				DefinitionID:    definition.ID,
+				Required:        definition.Required,
+			}
+			if err := tx.Create(&join).Error; err != nil {
+				return fmt.Errorf("attach attribute to category schema: %w", err)
+			}
+		}
+		return nil
+	})
+}
+
+// ListCategories returns global categories and categories owned by the
+// requested business.
+func (repository *Repository) ListCategories(
+	ctx context.Context,
+	businessID uuid.UUID,
+) ([]models.Category, error) {
+	var categories []models.Category
+	err := repository.db.WithContext(ctx).
+		Where("(business_id IS NULL OR business_id = ?)", businessID).
+		Order("key ASC").
+		Find(&categories).Error
+	if err != nil {
+		return nil, fmt.Errorf("list categories: %w", err)
+	}
+	return categories, nil
+}
+
+// CategoryByID returns a shared or business-owned category that the business
+// is permitted to reference.
+func (repository *Repository) CategoryByID(
+	ctx context.Context,
+	businessID, categoryID uuid.UUID,
+) (*models.Category, error) {
+	var category models.Category
+	err := repository.db.WithContext(ctx).
+		Where("id = ? AND (business_id IS NULL OR business_id = ?)", categoryID, businessID).
+		First(&category).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, apperrors.NotFound(fmt.Errorf("category not found"))
+		}
+		return nil, fmt.Errorf("find category: %w", err)
+	}
+	return &category, nil
+}
+
+// UpdateCategory changes only the mutable category label and active state;
+// published attribute definitions require a new schema version.
+func (repository *Repository) UpdateCategory(
+	ctx context.Context,
+	businessID, categoryID uuid.UUID,
+	updates map[string]any,
+) (*models.Category, error) {
+	result := repository.db.WithContext(ctx).Model(&models.Category{}).
+		Where("business_id = ? AND id = ?", businessID, categoryID).
+		Updates(updates)
+	if result.Error != nil {
+		return nil, fmt.Errorf("update category: %w", result.Error)
+	}
+	if result.RowsAffected == 0 {
+		return nil, apperrors.NotFound(fmt.Errorf("business-owned category not found"))
+	}
+	var category models.Category
+	if err := repository.db.WithContext(ctx).
+		Where("business_id = ? AND id = ?", businessID, categoryID).
+		First(&category).Error; err != nil {
+		return nil, fmt.Errorf("reload category: %w", err)
+	}
+	return &category, nil
+}
+
+// DeleteCategory soft-deletes a business-owned category while preserving
+// products and their pinned schema history.
+func (repository *Repository) DeleteCategory(
+	ctx context.Context,
+	businessID, categoryID uuid.UUID,
+) error {
+	result := repository.db.WithContext(ctx).
+		Where("business_id = ? AND id = ?", businessID, categoryID).
+		Delete(&models.Category{})
+	if result.Error != nil {
+		return fmt.Errorf("delete category: %w", result.Error)
+	}
+	if result.RowsAffected == 0 {
+		return apperrors.NotFound(fmt.Errorf("business-owned category not found"))
+	}
+	return nil
+}
+
+// AttributeSchema loads the exact published schema for the business/category
+// pair and returns each definition with its required flag.
+func (repository *Repository) AttributeSchema(
+	ctx context.Context,
+	businessID, categoryID uuid.UUID,
+) (uuid.UUID, []SchemaAttribute, error) {
+	var category models.Category
+	err := repository.db.WithContext(ctx).
+		Where("id = ? AND status = ? AND (business_id IS NULL OR business_id = ?)", categoryID, "active", businessID).
+		First(&category).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return uuid.Nil, nil, apperrors.NotFound(fmt.Errorf("active category not found"))
+		}
+		return uuid.Nil, nil, fmt.Errorf("validate category scope: %w", err)
+	}
+	var version models.BusinessSchemaVersion
+	err = repository.db.WithContext(ctx).
+		Where(
+			"business_id = ? AND category_id = ? AND status = ?",
+			businessID, categoryID, "published",
+		).
+		Order("version DESC").
+		First(&version).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		version, err = repository.createBusinessSchemaVersion(ctx, businessID, categoryID)
+	}
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return uuid.Nil, nil, apperrors.NotFound(fmt.Errorf("published category schema not found"))
+		}
+		return uuid.Nil, nil, fmt.Errorf("find business schema version: %w", err)
+	}
+	attributes, err := repository.SchemaAttributesByVersion(ctx, businessID, version.ID)
+	return version.ID, attributes, err
+}
+
+// SchemaAttributesByVersion loads a product's exact pinned schema version
+// instead of silently switching it to a newer category schema.
+func (repository *Repository) SchemaAttributesByVersion(
+	ctx context.Context,
+	businessID, schemaVersionID uuid.UUID,
+) ([]SchemaAttribute, error) {
+	var err error
+	var version models.BusinessSchemaVersion
+	if err := repository.db.WithContext(ctx).
+		Where("id = ? AND business_id = ? AND status IN ?", schemaVersionID, businessID, []string{"published", "retired"}).
+		First(&version).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, apperrors.NotFound(fmt.Errorf("product schema version not found"))
+		}
+		return nil, fmt.Errorf("find product schema version: %w", err)
+	}
+	var categoryAttributes []struct {
+		Key             string
+		ValueType       string
+		ValidationRules models.JSONB
+		Required        bool
+	}
+	err = repository.db.WithContext(ctx).Table("category_schema_attributes").
+		Select("category_attribute_definitions.key, category_attribute_definitions.value_type, category_attribute_definitions.validation_rules, category_schema_attributes.required").
+		Joins("JOIN category_attribute_definitions ON category_attribute_definitions.id = category_schema_attributes.definition_id").
+		Where("category_schema_attributes.schema_version_id = ?", version.CategorySchemaVersionID).
+		Scan(&categoryAttributes).Error
+	if err != nil {
+		return nil, fmt.Errorf("load category attribute definitions: %w", err)
+	}
+
+	attributes := make([]SchemaAttribute, 0, len(categoryAttributes))
+	for _, attribute := range categoryAttributes {
+		attributes = append(attributes, SchemaAttribute{
+			Key:             attribute.Key,
+			ValueType:       attribute.ValueType,
+			Required:        attribute.Required,
+			ValidationRules: attribute.ValidationRules,
+		})
+	}
+
+	var businessAttributes []struct {
+		Key             string
+		ValueType       string
+		ValidationRules models.JSONB
+		Required        bool
+	}
+	err = repository.db.WithContext(ctx).Table("business_schema_attributes").
+		Select("business_attribute_definitions.key, business_attribute_definitions.value_type, business_attribute_definitions.validation_rules, business_schema_attributes.required").
+		Joins("JOIN business_attribute_definitions ON business_attribute_definitions.id = business_schema_attributes.definition_id").
+		Where("business_schema_attributes.schema_version_id = ?", version.ID).
+		Scan(&businessAttributes).Error
+	if err != nil {
+		return nil, fmt.Errorf("load business attribute definitions: %w", err)
+	}
+	for _, attribute := range businessAttributes {
+		attributes = append(attributes, SchemaAttribute{
+			Key:             attribute.Key,
+			ValueType:       attribute.ValueType,
+			Required:        attribute.Required,
+			ValidationRules: attribute.ValidationRules,
+		})
+	}
+	return attributes, nil
+}
+
+func (repository *Repository) createBusinessSchemaVersion(
+	ctx context.Context,
+	businessID, categoryID uuid.UUID,
+) (models.BusinessSchemaVersion, error) {
+	var categorySchema models.CategoryAttributeSchemaVersion
+	err := repository.db.WithContext(ctx).
+		Joins("JOIN categories ON categories.id = category_attribute_schema_versions.category_id").
+		Where(
+			"category_attribute_schema_versions.category_id = ? AND category_attribute_schema_versions.status = ? "+
+				"AND (categories.business_id IS NULL OR categories.business_id = ?)",
+			categoryID, "published", businessID,
+		).
+		Order("category_attribute_schema_versions.version DESC").
+		First(&categorySchema).Error
+	if err != nil {
+		return models.BusinessSchemaVersion{}, err
+	}
+
+	var version models.BusinessSchemaVersion
+	err = repository.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var existing models.BusinessSchemaVersion
+		findErr := tx.Where(
+			"business_id = ? AND category_id = ? AND status = ?",
+			businessID, categoryID, "published",
+		).Order("version DESC").First(&existing).Error
+		if findErr == nil {
+			version = existing
+			return nil
+		}
+		if !errors.Is(findErr, gorm.ErrRecordNotFound) {
+			return findErr
+		}
+		var maxVersion int
+		if err := tx.Model(&models.BusinessSchemaVersion{}).
+			Where("business_id = ? AND category_id = ?", businessID, categoryID).
+			Select("COALESCE(MAX(version), 0)").Scan(&maxVersion).Error; err != nil {
+			return err
+		}
+		now := time.Now().UTC()
+		version = models.BusinessSchemaVersion{
+			BusinessID:              businessID,
+			CategoryID:              categoryID,
+			CategorySchemaVersionID: categorySchema.ID,
+			Version:                 maxVersion + 1,
+			Status:                  "published",
+			PublishedAt:             &now,
+		}
+		return tx.Create(&version).Error
+	})
+	if errors.Is(err, gorm.ErrDuplicatedKey) {
+		err = repository.db.WithContext(ctx).
+			Where("business_id = ? AND category_id = ? AND status = ?", businessID, categoryID, "published").
+			Order("version DESC").First(&version).Error
+	}
+	return version, err
+}
+
+// CreateProduct saves a product and its initial purchasable variants in one
+// transaction so a product cannot be left without submitted variants.
+func (repository *Repository) CreateProduct(
+	ctx context.Context,
+	product *models.Product,
+) error {
+	return repository.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Omit("Variants").Create(product).Error; err != nil {
+			if errors.Is(err, gorm.ErrDuplicatedKey) {
+				return apperrors.Conflict(fmt.Errorf("product already exists"))
+			}
+			return fmt.Errorf("create product: %w", err)
+		}
+		for index := range product.Variants {
+			variant := &product.Variants[index]
+			variant.BusinessID = product.BusinessID
+			variant.ProductID = product.ID
+			if err := tx.Create(variant).Error; err != nil {
+				if errors.Is(err, gorm.ErrDuplicatedKey) {
+					return apperrors.Conflict(fmt.Errorf("variant SKU already exists"))
+				}
+				return fmt.Errorf("create product variant: %w", err)
+			}
+		}
+		return nil
+	})
+}
+
+// ListProducts returns a bounded page of products for a business, including
+// their independently purchasable variants.
+func (repository *Repository) ListProducts(
+	ctx context.Context,
+	businessID uuid.UUID,
+	limit, offset int,
+) ([]models.Product, error) {
+	var products []models.Product
+	err := repository.db.WithContext(ctx).
+		Preload("Variants").
+		Where("business_id = ?", businessID).
+		Order("created_at DESC").
+		Limit(limit).
+		Offset(offset).
+		Find(&products).Error
+	if err != nil {
+		return nil, fmt.Errorf("list products: %w", err)
+	}
+	return products, nil
+}
+
+// ProductByID finds one product only when it belongs to the active business.
+func (repository *Repository) ProductByID(
+	ctx context.Context,
+	businessID, productID uuid.UUID,
+) (*models.Product, error) {
+	var product models.Product
+	err := repository.db.WithContext(ctx).
+		Preload("Variants").
+		Where("business_id = ? AND id = ?", businessID, productID).
+		First(&product).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, apperrors.NotFound(fmt.Errorf("product not found"))
+		}
+		return nil, fmt.Errorf("find product: %w", err)
+	}
+	return &product, nil
+}
+
+// UpdateProduct changes editable listing fields after the service validates
+// the supplied attributes against the product's pinned schema version.
+func (repository *Repository) UpdateProduct(
+	ctx context.Context,
+	businessID uuid.UUID,
+	productID uuid.UUID,
+	updates map[string]any,
+) (*models.Product, error) {
+	result := repository.db.WithContext(ctx).
+		Model(&models.Product{}).
+		Where("business_id = ? AND id = ?", businessID, productID).
+		Updates(updates)
+	if result.Error != nil {
+		return nil, fmt.Errorf("update product: %w", result.Error)
+	}
+	if result.RowsAffected == 0 {
+		return nil, apperrors.NotFound(fmt.Errorf("product not found"))
+	}
+	return repository.ProductByID(ctx, businessID, productID)
+}
+
+// DeleteProduct soft-deletes a product within the caller's business.
+func (repository *Repository) DeleteProduct(
+	ctx context.Context,
+	businessID, productID uuid.UUID,
+) error {
+	result := repository.db.WithContext(ctx).
+		Where("business_id = ? AND id = ?", businessID, productID).
+		Delete(&models.Product{})
+	if result.Error != nil {
+		return fmt.Errorf("delete product: %w", result.Error)
+	}
+	if result.RowsAffected == 0 {
+		return apperrors.NotFound(fmt.Errorf("product not found"))
+	}
+	return nil
+}
+
+// SchemaAttribute describes one dynamic field accepted by a published schema.
+type SchemaAttribute struct {
+	Key             string
+	ValueType       string
+	Required        bool
+	ValidationRules models.JSONB
+}
