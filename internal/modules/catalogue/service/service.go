@@ -28,10 +28,10 @@ type Repository interface {
 	DeleteCategory(context.Context, uuid.UUID, uuid.UUID) error
 	AttributeSchema(context.Context, uuid.UUID, uuid.UUID) (uuid.UUID, []repository.SchemaAttribute, error)
 	SchemaAttributesByVersion(context.Context, uuid.UUID, uuid.UUID) ([]repository.SchemaAttribute, error)
-	CreateProduct(context.Context, *models.Product) error
+	CreateProduct(context.Context, *models.Product, uuid.UUID) error
 	ListProducts(context.Context, uuid.UUID, int, int) ([]models.Product, error)
 	ProductByID(context.Context, uuid.UUID, uuid.UUID) (*models.Product, error)
-	UpdateProduct(context.Context, uuid.UUID, uuid.UUID, map[string]any) (*models.Product, error)
+	UpdateProduct(context.Context, uuid.UUID, uuid.UUID, uuid.UUID, map[string]any) (*models.Product, error)
 	DeleteProduct(context.Context, uuid.UUID, uuid.UUID) error
 }
 
@@ -193,6 +193,7 @@ type CreateProductInput struct {
 func (service *Service) CreateProduct(
 	ctx context.Context,
 	businessID uuid.UUID,
+	actorUserID uuid.UUID,
 	input CreateProductInput,
 ) (*models.Product, error) {
 	title := strings.TrimSpace(input.Title)
@@ -255,7 +256,7 @@ func (service *Service) CreateProduct(
 			Attributes:       variantAttributes,
 		})
 	}
-	if err := service.repository.CreateProduct(ctx, product); err != nil {
+	if err := service.repository.CreateProduct(ctx, product, actorUserID); err != nil {
 		return nil, err
 	}
 	return product, nil
@@ -289,6 +290,7 @@ func (service *Service) GetProduct(
 func (service *Service) UpdateProduct(
 	ctx context.Context,
 	businessID, productID uuid.UUID,
+	actorUserID uuid.UUID,
 	title, description *string,
 	status *models.ProductStatus,
 	attributes *models.JSONB,
@@ -330,7 +332,7 @@ func (service *Service) UpdateProduct(
 	if len(updates) == 0 {
 		return current, nil
 	}
-	return service.repository.UpdateProduct(ctx, businessID, productID, updates)
+	return service.repository.UpdateProduct(ctx, businessID, productID, actorUserID, updates)
 }
 
 // DeleteProduct soft-deletes a product after business scoping is enforced by

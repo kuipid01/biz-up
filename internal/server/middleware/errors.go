@@ -27,7 +27,13 @@ func ErrorHandler(logger *slog.Logger) fiber.ErrorHandler {
 
 		if appStatus, ok := apperrors.HTTPStatus(err); ok {
 			status = appStatus
-			message = apperrors.PublicMessage(status)
+			if publicMessage := apperrors.ErrorPublicMessage(err); publicMessage != "" {
+				message = publicMessage
+			} else if status == fiber.StatusBadRequest {
+				message = err.Error()
+			} else {
+				message = apperrors.PublicMessage(status)
+			}
 		} else {
 			var fiberErr *fiber.Error
 			if errors.As(err, &fiberErr) {

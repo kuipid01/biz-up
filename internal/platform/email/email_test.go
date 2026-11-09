@@ -1,0 +1,104 @@
+package email
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+func TestDemoSenderLogsVerificationCode(t *testing.T) {
+	var logs bytes.Buffer
+	sender := NewDemoSender(slog.New(slog.NewTextHandler(&logs, nil)))
+
+	if err := sender.Send(context.Background(), Message{
+		To:      "user@example.com",
+		Subject: "Verify your email",
+		Text:    "Your verification code is 123456",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := logs.String(); !strings.Contains(got, "demo email (not sent)") ||
+		!strings.Contains(got, "123456") {
+		t.Fatalf("demo sender log = %q, want the verification code", got)
+	}
+}
+
+func TestBrevoSenderSendsTransactionalEmail(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.Method != http.MethodPost {
+			t.Errorf("method = %q, want POST", request.Method)
+		}
+		if request.URL.Path != "/v3/smtp/email" {
+			t.Errorf("path = %q", request.URL.Path)
+		}
+		if got := request.Header.Get("api-key"); got != "test-api-key" {
+			t.Errorf("api-key = %q", got)
+		}
+
+		var payload struct {
+			Sender struct {
+				Name  string `json:"name"`
+				Email string `json:"email"`
+			} `json:"sender"`
+			To []struct {
+				Email string `json:"email"`
+			} `json:"to"`
+			Subject     string `json:"subject"`
+			TextContent string `json:"textContent"`
+		}
+		if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
+			t.Errorf("decode request: %v", err)
+			writer.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if payload.Sender.Name != "BizUp" || payload.Sender.Email != "auth@example.com" {
+			t.Errorf("sender = (%q, %q)", payload.Sender.Name, payload.Sender.Email)
+		}
+		if len(payload.To) != 1 || payload.To[0].Email != "user@example.com" {
+			t.Errorf("recipients = %+v", payload.To)
+		}
+		if payload.Subject != "Verify" || payload.TextContent != "Code 123456" {
+			t.Errorf("email content = (%q, %q)", payload.Subject, payload.TextContent)
+		}
+		writer.WriteHeader(http.StatusCreated)
+	}))
+	defer server.Close()
+
+	sender := NewBrevoSender("test-api-key", "auth@example.com", "BizUp")
+	sender.apiURL = server.URL + "/v3/smtp/email"
+	if err := sender.Send(context.Background(), Message{
+		To:      "user@example.com",
+		Subject: "Verify",
+		Text:    "Code 123456",
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBrevoSenderReportsProviderFailureWithoutResponseBody(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		writer.WriteHeader(http.StatusUnauthorized)
+		_, _ = writer.Write([]byte("provider-secret-detail"))
+	}))
+	defer server.Close()
+
+	sender := NewBrevoSender("test-api-key", "auth@example.com", "BizUp")
+	sender.apiURL = server.URL
+	err := sender.Send(context.Background(), Message{
+		To:      "user@example.com",
+		Subject: "Verify",
+		Text:    "Code 123456",
+	})
+	if err == nil {
+		t.Fatal("Send() succeeded for an unauthorized provider response")
+	}
+	if got := err.Error(); got == "" || got == "provider-secret-detail" {
+		t.Fatalf("Send() error = %q, want a sanitized provider status", got)
+	}
+}

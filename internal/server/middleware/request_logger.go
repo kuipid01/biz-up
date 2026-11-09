@@ -1,10 +1,12 @@
 package middleware
 
 import (
+	"errors"
 	"log/slog"
 	"time"
 
 	"github.com/gofiber/fiber/v3"
+	apperrors "github.com/kuipid01/bizup/internal/platform/errors"
 )
 
 func RequestLogger(logger *slog.Logger) fiber.Handler {
@@ -14,9 +16,14 @@ func RequestLogger(logger *slog.Logger) fiber.Handler {
 
 		status := c.Response().StatusCode()
 		if err != nil {
-			status = fiber.StatusInternalServerError
-			if fiberErr, ok := err.(*fiber.Error); ok {
-				status = fiberErr.Code
+			if appStatus, ok := apperrors.HTTPStatus(err); ok {
+				status = appStatus
+			} else {
+				status = fiber.StatusInternalServerError
+				var fiberErr *fiber.Error
+				if errors.As(err, &fiberErr) {
+					status = fiberErr.Code
+				}
 			}
 		}
 

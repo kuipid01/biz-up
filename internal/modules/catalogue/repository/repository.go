@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -328,6 +329,7 @@ func (repository *Repository) createBusinessSchemaVersion(
 func (repository *Repository) CreateProduct(
 	ctx context.Context,
 	product *models.Product,
+	actorUserID uuid.UUID,
 ) error {
 	return repository.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Omit("Variants").Create(product).Error; err != nil {
@@ -346,6 +348,35 @@ func (repository *Repository) CreateProduct(
 				}
 				return fmt.Errorf("create product variant: %w", err)
 			}
+		}
+		provenance := []models.ProductDataProvenance{
+			{ProductID: &product.ID, FieldKey: "title", Source: "merchant_input", NewValue: jsonValue(product.Title), ReviewStatus: "not_required", ActorUserID: &actorUserID},
+			{ProductID: &product.ID, FieldKey: "description", Source: "merchant_input", NewValue: jsonValue(product.Description), ReviewStatus: "not_required", ActorUserID: &actorUserID},
+			{ProductID: &product.ID, FieldKey: "attributes", Source: "merchant_input", NewValue: product.Attributes, ReviewStatus: "not_required", ActorUserID: &actorUserID},
+		}
+		for index := range product.Variants {
+			variant := &product.Variants[index]
+			provenance = append(provenance,
+				models.ProductDataProvenance{
+					ProductVariantID: &variant.ID, FieldKey: "sku", Source: "merchant_input",
+					NewValue: jsonValue(variant.SKU), ReviewStatus: "not_required", ActorUserID: &actorUserID,
+				},
+				models.ProductDataProvenance{
+					ProductVariantID: &variant.ID, FieldKey: "normal_price_minor", Source: "merchant_input",
+					NewValue: jsonValue(variant.NormalPriceMinor), ReviewStatus: "not_required", ActorUserID: &actorUserID,
+				},
+				models.ProductDataProvenance{
+					ProductVariantID: &variant.ID, FieldKey: "options", Source: "merchant_input",
+					NewValue: variant.Options, ReviewStatus: "not_required", ActorUserID: &actorUserID,
+				},
+				models.ProductDataProvenance{
+					ProductVariantID: &variant.ID, FieldKey: "attributes", Source: "merchant_input",
+					NewValue: variant.Attributes, ReviewStatus: "not_required", ActorUserID: &actorUserID,
+				},
+			)
+		}
+		if err := tx.Create(&provenance).Error; err != nil {
+			return fmt.Errorf("record merchant product provenance: %w", err)
 		}
 		return nil
 	})
@@ -397,19 +428,56 @@ func (repository *Repository) UpdateProduct(
 	ctx context.Context,
 	businessID uuid.UUID,
 	productID uuid.UUID,
+	actorUserID uuid.UUID,
 	updates map[string]any,
 ) (*models.Product, error) {
-	result := repository.db.WithContext(ctx).
-		Model(&models.Product{}).
-		Where("business_id = ? AND id = ?", businessID, productID).
-		Updates(updates)
-	if result.Error != nil {
-		return nil, fmt.Errorf("update product: %w", result.Error)
-	}
-	if result.RowsAffected == 0 {
-		return nil, apperrors.NotFound(fmt.Errorf("product not found"))
+	err := repository.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var product models.Product
+		if err := tx.Where("business_id = ? AND id = ?", businessID, productID).First(&product).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return apperrors.NotFound(fmt.Errorf("product not found"))
+			}
+			return fmt.Errorf("load product before update: %w", err)
+		}
+		provenance := make([]models.ProductDataProvenance, 0, len(updates))
+		for field, next := range updates {
+			var previous any
+			switch field {
+			case "title":
+				previous = product.Title
+			case "description":
+				previous = product.Description
+			case "status":
+				previous = product.Status
+			case "attributes":
+				previous = product.Attributes
+			default:
+				return fmt.Errorf("unsupported product update field %q", field)
+			}
+			provenance = append(provenance, models.ProductDataProvenance{
+				ProductID: &product.ID, FieldKey: field, Source: "merchant_input",
+				PreviousValue: jsonValue(previous), NewValue: jsonValue(next),
+				ReviewStatus: "not_required", ActorUserID: &actorUserID,
+			})
+		}
+		if err := tx.Model(&product).Updates(updates).Error; err != nil {
+			return fmt.Errorf("update product: %w", err)
+		}
+		if err := tx.Create(&provenance).Error; err != nil {
+			return fmt.Errorf("record product update provenance: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return repository.ProductByID(ctx, businessID, productID)
+}
+
+// jsonValue converts one changed field into a JSON provenance snapshot.
+func jsonValue(value any) models.JSONB {
+	data, _ := json.Marshal(value)
+	return data
 }
 
 // DeleteProduct soft-deletes a product within the caller's business.

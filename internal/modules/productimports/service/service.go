@@ -299,6 +299,28 @@ func (service *Service) ApproveRows(
 		}
 		seen[rowID] = struct{}{}
 	}
+	job, err := service.repository.ImportByID(ctx, businessID, importID)
+	if err != nil {
+		return err
+	}
+	selectedGroups := make(map[string]struct{})
+	for _, row := range job.Rows {
+		if _, selected := seen[row.ID]; selected {
+			if row.Status != "valid" && row.Status != "needs_review" {
+				return apperrors.Invalid(fmt.Errorf("selected import rows must be valid or explicitly reviewable"))
+			}
+			selectedGroups[row.GroupingKey] = struct{}{}
+		}
+	}
+	for _, row := range job.Rows {
+		if _, groupSelected := selectedGroups[row.GroupingKey]; !groupSelected ||
+			(row.Status != "valid" && row.Status != "needs_review") {
+			continue
+		}
+		if _, selected := seen[row.ID]; !selected {
+			return apperrors.Invalid(fmt.Errorf("approve all valid rows in a product group together"))
+		}
+	}
 	if approvedByUserID == uuid.Nil {
 		return apperrors.Unauthenticated(nil)
 	}

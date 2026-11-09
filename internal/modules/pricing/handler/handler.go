@@ -12,7 +12,7 @@ import (
 	apperrors "github.com/kuipid01/bizup/internal/platform/errors"
 )
 
-// Service exposes backend-validated pricing operations to HTTP handlers.
+// PriceService exposes validated pricing operations to HTTP handlers.
 type PriceService interface {
 	CreateValidatedOffer(
 		context.Context,
@@ -21,9 +21,15 @@ type PriceService interface {
 		uuid.UUID,
 		*int64,
 	) (*models.PriceOffer, pricingservice.Quote, error)
+	UpdateBusinessPolicy(
+		context.Context,
+		uuid.UUID,
+		uuid.UUID,
+		pricingservice.BusinessPolicyInput,
+	) (*models.BusinessPricingPolicy, error)
 }
 
-// Handler accepts merchant requests to resolve and persist a validated offer.
+// Handler accepts merchant requests to resolve and configure prices.
 type Handler struct {
 	pricing PriceService
 }
@@ -68,4 +74,40 @@ func (handler *Handler) CreateOffer(c fiber.Ctx) error {
 		"offer": offer,
 		"quote": quote,
 	})
+}
+
+type businessPolicyRequest struct {
+	MinimumAmountMinor int64 `json:"minimum_amount_minor"`
+	MaximumAmountMinor int64 `json:"maximum_amount_minor"`
+	MaximumDiscountBPS int   `json:"maximum_discount_bps"`
+	NegotiationEnabled bool  `json:"negotiation_enabled"`
+}
+
+// UpdateBusinessPolicy changes business-level hard guardrails and creates a
+// new policy version; repository authorization restricts it to owners/admins.
+func (handler *Handler) UpdateBusinessPolicy(c fiber.Ctx) error {
+	businessID, ok := c.Locals("business_id").(uuid.UUID)
+	if !ok {
+		return apperrors.Unauthenticated(nil)
+	}
+	userID, ok := c.Locals("user_id").(uuid.UUID)
+	if !ok {
+		return apperrors.Unauthenticated(nil)
+	}
+	var request businessPolicyRequest
+	if err := c.Bind().JSON(&request); err != nil {
+		return apperrors.Invalid(fmt.Errorf("invalid JSON request"))
+	}
+	policy, err := handler.pricing.UpdateBusinessPolicy(
+		c.Context(), businessID, userID, pricingservice.BusinessPolicyInput{
+			MinimumAmountMinor: request.MinimumAmountMinor,
+			MaximumAmountMinor: request.MaximumAmountMinor,
+			MaximumDiscountBPS: request.MaximumDiscountBPS,
+			NegotiationEnabled: request.NegotiationEnabled,
+		},
+	)
+	if err != nil {
+		return err
+	}
+	return c.JSON(policy)
 }

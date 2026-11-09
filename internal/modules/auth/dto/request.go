@@ -63,6 +63,78 @@ func (request RefreshRequest) Validate() error {
 	return nil
 }
 
+type EmailRequest struct {
+	Email string `json:"email"`
+}
+
+func (request *EmailRequest) Validate() error {
+	email, err := validator.NormalizeEmail(request.Email)
+	if err != nil {
+		return err
+	}
+	request.Email = email
+	return nil
+}
+
+type VerifyEmailRequest struct {
+	Email string `json:"email"`
+	Code  string `json:"code"`
+}
+
+func (request *VerifyEmailRequest) Validate() error {
+	email, err := validator.NormalizeEmail(request.Email)
+	if err != nil {
+		return err
+	}
+	request.Email = email
+	if !validOneTimeCode(request.Code) {
+		return fmt.Errorf("code must be a 6-digit code")
+	}
+	return nil
+}
+
+type ResetPasswordRequest struct {
+	Email       string `json:"email"`
+	Code        string `json:"code"`
+	NewPassword string `json:"new_password"`
+}
+
+func (request *ResetPasswordRequest) Validate() error {
+	email, err := validator.NormalizeEmail(request.Email)
+	if err != nil {
+		return err
+	}
+	request.Email = email
+	if !validOneTimeCode(request.Code) {
+		return fmt.Errorf("code must be a 6-digit code")
+	}
+	return validator.ValidatePassword(request.NewPassword)
+}
+
+type ChangePasswordRequest struct {
+	CurrentPassword string `json:"current_password"`
+	NewPassword     string `json:"new_password"`
+}
+
+func (request *ChangePasswordRequest) Validate() error {
+	if request.CurrentPassword == "" || len(request.CurrentPassword) > 72 {
+		return fmt.Errorf("current_password is required")
+	}
+	return validator.ValidatePassword(request.NewPassword)
+}
+
+func validOneTimeCode(code string) bool {
+	if len(code) != 6 {
+		return false
+	}
+	for _, character := range code {
+		if character < '0' || character > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 type UserResponse struct {
 	ID              string     `json:"id"`
 	FirstName       string     `json:"first_name"`
@@ -78,4 +150,9 @@ type TokenResponse struct {
 	AccessExpiresIn  int64        `json:"access_expires_in"`
 	RefreshExpiresIn int64        `json:"refresh_expires_in"`
 	User             UserResponse `json:"user"`
+}
+
+type RegistrationResponse struct {
+	EmailVerificationRequired bool         `json:"email_verification_required"`
+	User                      UserResponse `json:"user"`
 }

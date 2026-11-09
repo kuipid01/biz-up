@@ -13,6 +13,7 @@ import (
 	"github.com/gofiber/fiber/v3"
 
 	"github.com/kuipid01/bizup/internal/config"
+	apperrors "github.com/kuipid01/bizup/internal/platform/errors"
 )
 
 func TestMiddlewareStack(t *testing.T) {
@@ -30,6 +31,18 @@ func TestMiddlewareStack(t *testing.T) {
 
 	app.Get("/bad-request", func(fiber.Ctx) error {
 		return fiber.NewError(fiber.StatusBadRequest, "invalid input")
+	})
+	app.Get("/validation-error", func(fiber.Ctx) error {
+		return apperrors.Invalid(errors.New("password must be at least 12 characters"))
+	})
+	app.Get("/login-error", func(fiber.Ctx) error {
+		return apperrors.UnauthenticatedWithPublicMessage(
+			errors.New("email or password is incorrect"),
+			"email or password is incorrect",
+		)
+	})
+	app.Get("/unauthenticated", func(fiber.Ctx) error {
+		return apperrors.Unauthenticated(nil)
 	})
 	app.Get("/server-error", func(fiber.Ctx) error {
 		return errors.New("sensitive database detail")
@@ -50,6 +63,24 @@ func TestMiddlewareStack(t *testing.T) {
 			status:      fiber.StatusBadRequest,
 			wantCode:    "bad_request",
 			wantMessage: "invalid input",
+		},
+		{
+			path:        "/validation-error",
+			status:      fiber.StatusBadRequest,
+			wantCode:    "bad_request",
+			wantMessage: "password must be at least 12 characters",
+		},
+		{
+			path:        "/login-error",
+			status:      fiber.StatusUnauthorized,
+			wantCode:    "unauthorized",
+			wantMessage: "email or password is incorrect",
+		},
+		{
+			path:        "/unauthenticated",
+			status:      fiber.StatusUnauthorized,
+			wantCode:    "unauthorized",
+			wantMessage: "Authentication required",
 		},
 		{
 			path:          "/server-error",
@@ -123,7 +154,7 @@ func TestMiddlewareStack(t *testing.T) {
 
 	if !strings.Contains(logs.String(), "HTTP request") ||
 		!strings.Contains(logs.String(), "request_id") ||
-		!strings.Contains(logs.String(), "status=400") {
+		!strings.Contains(logs.String(), "path=/validation-error status=400") {
 		t.Error("request logger did not emit structured request details")
 	}
 }

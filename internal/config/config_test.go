@@ -186,3 +186,70 @@ func TestValidateGoogleOAuth(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateMail(t *testing.T) {
+	tests := []struct {
+		name    string
+		cfg     Config
+		wantErr bool
+	}{
+		{
+			name: "development demo",
+			cfg: Config{
+				Environment:  "development",
+				MailProvider: "demo",
+			},
+		},
+		{
+			name: "production demo rejected",
+			cfg: Config{
+				Environment:  "production",
+				MailProvider: "demo",
+			},
+			wantErr: true,
+		},
+		{
+			name: "development Brevo rejected",
+			cfg: Config{
+				Environment:  "development",
+				MailProvider: "brevo",
+				BrevoAPIKey:  "test-api-key",
+				MailFrom:     "auth@example.com",
+			},
+			wantErr: true,
+		},
+		{
+			name: "Brevo credentials required",
+			cfg: Config{
+				Environment:  "production",
+				MailProvider: "brevo",
+			},
+			wantErr: true,
+		},
+		{
+			name: "Brevo configuration accepted",
+			cfg: Config{
+				Environment:  "production",
+				MailProvider: "brevo",
+				BrevoAPIKey:  "test-api-key",
+				MailFrom:     "auth@example.com",
+			},
+		},
+		{
+			name: "unsupported provider rejected",
+			cfg: Config{
+				Environment:  "development",
+				MailProvider: "smtp",
+			},
+			wantErr: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if err := tt.cfg.ValidateMail(); (err != nil) != tt.wantErr {
+				t.Fatalf("ValidateMail() error = %v, wantErr %v", err, tt.wantErr)
+			}
+		})
+	}
+}

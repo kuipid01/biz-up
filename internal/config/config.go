@@ -4,6 +4,7 @@ import (
 	stderrors "errors"
 	"fmt"
 	"net"
+	"net/mail"
 	"net/url"
 	"os"
 	"strconv"
@@ -45,6 +46,10 @@ type Config struct {
 	GoogleClientSecret string   `json:"-"`
 	GoogleRedirectURL  string   `json:"-"`
 	ImportStorageDir   string   `json:"-"`
+	MailProvider       string   `json:"-"`
+	BrevoAPIKey        string   `json:"-"`
+	MailFrom           string   `json:"-"`
+	MailFromName       string   `json:"-"`
 	DatabaseConfig     DbConfig `json:"database_config"`
 	LogLevel           string   `json:"log_level"`
 	CORSAllowedOrigins []string `json:"cors_allowed_origins"`
@@ -74,16 +79,25 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	environment := GetEnv(os.Getenv("ENVIRONMENT"), "development")
+	defaultMailProvider := "demo"
+	if strings.EqualFold(environment, "production") {
+		defaultMailProvider = "brevo"
+	}
 
 	cfg := &Config{
 		AppName:            GetEnv(os.Getenv("APP_NAME"), "MyApp"),
-		Environment:        GetEnv(os.Getenv("ENVIRONMENT"), "development"),
+		Environment:        environment,
 		Port:               port,
 		JWTSecret:          os.Getenv("JWT_SECRET"),
 		GoogleClientID:     os.Getenv("GOOGLE_CLIENT_ID"),
 		GoogleClientSecret: os.Getenv("GOOGLE_CLIENT_SECRET"),
 		GoogleRedirectURL:  os.Getenv("GOOGLE_REDIRECT_URL"),
 		ImportStorageDir:   GetEnv(os.Getenv("IMPORT_STORAGE_DIR"), "var/imports"),
+		MailProvider:       strings.ToLower(strings.TrimSpace(GetEnv(os.Getenv("MAIL_PROVIDER"), defaultMailProvider))),
+		BrevoAPIKey:        strings.TrimSpace(os.Getenv("BREVO_API_KEY")),
+		MailFrom:           strings.TrimSpace(os.Getenv("MAIL_FROM")),
+		MailFromName:       GetEnv(os.Getenv("MAIL_FROM_NAME"), GetEnv(os.Getenv("APP_NAME"), "MyApp")),
 		DatabaseConfig: DbConfig{
 			Host:     GetEnv(os.Getenv("DB_HOST"), "localhost"),
 			Port:     dbPort,
@@ -99,6 +113,9 @@ func Load() (*Config, error) {
 		return nil, err
 	}
 	if err := cfg.ValidateGoogleOAuth(); err != nil {
+		return nil, err
+	}
+	if err := cfg.ValidateMail(); err != nil {
 		return nil, err
 	}
 	return cfg, nil
@@ -167,6 +184,29 @@ func (cfg *Config) ValidateGoogleOAuth() error {
 		(redirectURL.Scheme != "https" && !(redirectURL.Scheme == "http" && isLocalHost(redirectURL.Hostname()))) ||
 		redirectURL.User != nil || redirectURL.Fragment != "" {
 		return fmt.Errorf("GOOGLE_REDIRECT_URL must be an HTTPS URL (HTTP is allowed for localhost development)")
+	}
+	return nil
+}
+
+func (cfg *Config) ValidateMail() error {
+	switch cfg.MailProvider {
+	case "demo":
+		if strings.EqualFold(cfg.Environment, "production") {
+			return fmt.Errorf("MAIL_PROVIDER=demo cannot be used in production")
+		}
+	case "brevo":
+		if strings.EqualFold(cfg.Environment, "development") {
+			return fmt.Errorf("MAIL_PROVIDER must be demo in development")
+		}
+		if strings.TrimSpace(cfg.BrevoAPIKey) == "" {
+			return fmt.Errorf("BREVO_API_KEY is required when MAIL_PROVIDER=brevo")
+		}
+		from, err := mail.ParseAddress(cfg.MailFrom)
+		if err != nil || from.Address != cfg.MailFrom {
+			return fmt.Errorf("MAIL_FROM must be a valid email address when MAIL_PROVIDER=brevo")
+		}
+	default:
+		return fmt.Errorf("MAIL_PROVIDER must be demo or brevo")
 	}
 	return nil
 }

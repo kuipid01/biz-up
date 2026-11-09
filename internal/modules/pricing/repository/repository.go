@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"github.com/kuipid01/bizup/internal/database/models"
 	"github.com/kuipid01/bizup/internal/modules/pricing/service"
@@ -241,6 +242,92 @@ func (repository *Repository) PersistOffer(
 		return nil, err
 	}
 	return &offer, nil
+}
+
+// UpdateBusinessPolicy versions hard guardrails only when an active business
+// owner or administrator requests the change.
+func (repository *Repository) UpdateBusinessPolicy(
+	ctx context.Context,
+	businessID, actorUserID uuid.UUID,
+	input service.BusinessPolicyInput,
+	now time.Time,
+) (*models.BusinessPricingPolicy, error) {
+	var policy models.BusinessPricingPolicy
+	err := repository.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var business models.Business
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("id = ? AND status = ?", businessID, models.BusinessStatusActive).
+			First(&business).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return apperrors.NotFound(fmt.Errorf("business not found"))
+			}
+			return fmt.Errorf("lock business pricing scope: %w", err)
+		}
+		var membership models.BusinessMember
+		if err := tx.Where(
+			"user_id = ? AND business_id = ? AND status = ? AND role IN ?",
+			actorUserID, businessID, models.MembershipStatusActive,
+			[]models.BusinessRole{models.BusinessRoleOwner, models.BusinessRoleAdmin},
+		).First(&membership).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return apperrors.Forbidden(fmt.Errorf("only business owners and administrators can change pricing guardrails"))
+			}
+			return fmt.Errorf("authorize pricing policy update: %w", err)
+		}
+		var previous []models.BusinessPricingPolicy
+		if err := tx.Where("business_id = ?", businessID).Order("version DESC").Find(&previous).Error; err != nil {
+			return fmt.Errorf("load previous pricing versions: %w", err)
+		}
+		version := 1
+		if len(previous) > 0 {
+			version = previous[0].Version + 1
+			for _, prior := range previous {
+				if prior.EffectiveFrom.Before(now) &&
+					(prior.EffectiveTo == nil || prior.EffectiveTo.After(now)) {
+					if err := tx.Model(&prior).Update("effective_to", now).Error; err != nil {
+						return fmt.Errorf("close previous pricing policy: %w", err)
+					}
+				}
+			}
+		}
+		policy = models.BusinessPricingPolicy{
+			BusinessID:         businessID,
+			Version:            version,
+			Currency:           business.Currency,
+			MinAmountMinor:     input.MinimumAmountMinor,
+			MaxAmountMinor:     input.MaximumAmountMinor,
+			MaxDiscountBPS:     input.MaximumDiscountBPS,
+			NegotiationEnabled: input.NegotiationEnabled,
+			EffectiveFrom:      now,
+		}
+		if err := tx.Create(&policy).Error; err != nil {
+			return fmt.Errorf("create business pricing policy version: %w", err)
+		}
+		references, err := json.Marshal(map[string]any{
+			"new_policy_id": policy.ID,
+			"new_version":   policy.Version,
+		})
+		if err != nil {
+			return fmt.Errorf("encode pricing policy audit references: %w", err)
+		}
+		actorSource := "merchant"
+		audit := models.PricingAuditLog{
+			BusinessID:  businessID,
+			Event:       "business_policy_updated",
+			PolicyRefs:  references,
+			Decision:    fmt.Sprintf("business hard pricing policy changed to version %d", policy.Version),
+			ActorSource: actorSource,
+			CreatedAt:   now,
+		}
+		if err := tx.Create(&audit).Error; err != nil {
+			return fmt.Errorf("audit business pricing policy change: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &policy, nil
 }
 
 // effectiveQuery applies the shared validity interval to one policy scope.

@@ -15,6 +15,16 @@ import (
 type Repository interface {
 	LoadPolicyContext(context.Context, uuid.UUID, uuid.UUID, uuid.UUID, time.Time) (PolicyContext, error)
 	PersistOffer(context.Context, uuid.UUID, uuid.UUID, uuid.UUID, Quote, int64, *int64, time.Time) (*models.PriceOffer, error)
+	UpdateBusinessPolicy(context.Context, uuid.UUID, uuid.UUID, BusinessPolicyInput, time.Time) (*models.BusinessPricingPolicy, error)
+}
+
+// BusinessPolicyInput is the business owner's editable negotiation boundary;
+// currency remains inherited from the business record.
+type BusinessPolicyInput struct {
+	MinimumAmountMinor int64
+	MaximumAmountMinor int64
+	MaximumDiscountBPS int
+	NegotiationEnabled bool
 }
 
 // Service resolves all applicable price policies before accepting an offer.
@@ -68,4 +78,19 @@ func (service *Service) CreateValidatedOffer(
 		return nil, Quote{}, err
 	}
 	return offer, quote, nil
+}
+
+// UpdateBusinessPolicy creates a new effective policy version after validating
+// hard limits; only owner/admin authorization is accepted by the repository.
+func (service *Service) UpdateBusinessPolicy(
+	ctx context.Context,
+	businessID, actorUserID uuid.UUID,
+	input BusinessPolicyInput,
+) (*models.BusinessPricingPolicy, error) {
+	if input.MinimumAmountMinor < 0 ||
+		input.MaximumAmountMinor < input.MinimumAmountMinor ||
+		input.MaximumDiscountBPS < 0 || input.MaximumDiscountBPS > 10000 {
+		return nil, apperrors.Invalid(fmt.Errorf("price bounds or maximum discount are invalid"))
+	}
+	return service.repository.UpdateBusinessPolicy(ctx, businessID, actorUserID, input, service.now())
 }

@@ -9,6 +9,18 @@ import (
 	"gorm.io/gorm"
 )
 
+type AuthEmailChallenge struct {
+	ID         uuid.UUID  `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"-"`
+	UserID     uuid.UUID  `gorm:"type:uuid;not null;uniqueIndex:auth_email_challenges_user_purpose_unique,priority:1" json:"-"`
+	Purpose    string     `gorm:"type:varchar(32);not null;uniqueIndex:auth_email_challenges_user_purpose_unique,priority:2" json:"-"`
+	CodeHash   string     `gorm:"type:char(64);not null" json:"-"`
+	ExpiresAt  time.Time  `gorm:"not null;index" json:"-"`
+	Attempts   int        `gorm:"not null;default:0" json:"-"`
+	ConsumedAt *time.Time `gorm:"type:timestamptz" json:"-"`
+	CreatedAt  time.Time  `gorm:"not null;default:now()" json:"-"`
+	UpdatedAt  time.Time  `gorm:"not null;default:now()" json:"-"`
+}
+
 type User struct {
 	ID                  uuid.UUID        `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
 	FirstName           string           `gorm:"type:varchar(100);not null" json:"first_name"`
@@ -24,7 +36,31 @@ type User struct {
 	DeletedAt           gorm.DeletedAt   `gorm:"index" json:"-"`
 }
 
-func (u *User) BeforeSave(*gorm.DB) error {
+func (u *User) BeforeSave(tx *gorm.DB) error {
+	if tx != nil && tx.Statement != nil {
+		if updates, ok := tx.Statement.Dest.(map[string]interface{}); ok {
+			emailKey := "Email"
+			email, hasEmail := updates[emailKey]
+			if !hasEmail {
+				emailKey = "email"
+				email, hasEmail = updates[emailKey]
+			}
+			if !hasEmail {
+				return nil
+			}
+			value, ok := email.(string)
+			if !ok {
+				return fmt.Errorf("email must be a string")
+			}
+			value = strings.ToLower(strings.TrimSpace(value))
+			if value == "" {
+				return fmt.Errorf("email is required")
+			}
+			updates[emailKey] = value
+			return nil
+		}
+	}
+
 	u.Email = strings.ToLower(strings.TrimSpace(u.Email))
 	if u.Email == "" {
 		return fmt.Errorf("email is required")

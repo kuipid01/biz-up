@@ -16,8 +16,9 @@ const (
 )
 
 type Error struct {
-	Kind  Kind
-	Cause error
+	Kind          Kind
+	Cause         error
+	PublicMessage string
 }
 
 func (e *Error) Error() string {
@@ -45,6 +46,14 @@ func Conflict(cause error) error {
 
 func Unauthenticated(cause error) error {
 	return New(KindUnauthenticated, cause)
+}
+
+func UnauthenticatedWithPublicMessage(cause error, message string) error {
+	return &Error{
+		Kind:          KindUnauthenticated,
+		Cause:         cause,
+		PublicMessage: message,
+	}
 }
 
 func Forbidden(cause error) error {
@@ -92,4 +101,12 @@ func PublicMessage(status int) string {
 	default:
 		return http.StatusText(status)
 	}
+}
+
+func ErrorPublicMessage(err error) string {
+	var appErr *Error
+	if !stderrors.As(err, &appErr) {
+		return ""
+	}
+	return appErr.PublicMessage
 }

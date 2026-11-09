@@ -140,8 +140,8 @@ func (repository *Repository) ApproveRows(
 		result := tx.Model(&models.ProductImportRow{}).
 			Where("import_id = ? AND business_id = ? AND id IN ? AND status IN ?", importID, businessID, rowIDs, []string{"valid", "needs_review"}).
 			Updates(map[string]any{
-				"status":             "approved",
-				"approved_at":        now,
+				"status":              "approved",
+				"approved_at":         now,
 				"approved_by_user_id": approvedByUserID,
 			})
 		if result.Error != nil {
@@ -281,18 +281,27 @@ func (repository *Repository) CompleteImport(
 			Committed int64
 			Failed    int64
 			Approved  int64
+			Pending   int64
 		}
 		if err := tx.Model(&models.ProductImportRow{}).
 			Select(
 				"COUNT(*) FILTER (WHERE status = 'committed') AS committed, "+
 					"COUNT(*) FILTER (WHERE status IN ('failed', 'invalid')) AS failed, "+
-					"COUNT(*) FILTER (WHERE status = 'approved') AS approved",
+					"COUNT(*) FILTER (WHERE status = 'approved') AS approved, "+
+					"COUNT(*) FILTER (WHERE status IN ('valid', 'needs_review')) AS pending",
 			).
 			Where("business_id = ? AND import_id = ?", businessID, importID).
 			Scan(&counts).Error; err != nil {
 			return fmt.Errorf("count import results: %w", err)
 		}
-		if counts.Approved > 0 {
+		if counts.Approved > 0 || counts.Pending > 0 {
+			if counts.Approved == 0 {
+				if err := tx.Model(&models.ProductImport{}).
+					Where("business_id = ? AND id = ?", businessID, importID).
+					Update("status", "preview_ready").Error; err != nil {
+					return fmt.Errorf("restore import preview state: %w", err)
+				}
+			}
 			return nil
 		}
 		status := "completed"

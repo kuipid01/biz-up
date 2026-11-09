@@ -2,10 +2,12 @@ package routes
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/gofiber/fiber/v3"
@@ -32,6 +34,7 @@ import (
 	userrepository "github.com/kuipid01/bizup/internal/modules/users/repository"
 	userservice "github.com/kuipid01/bizup/internal/modules/users/service"
 	platformauth "github.com/kuipid01/bizup/internal/platform/auth"
+	"github.com/kuipid01/bizup/internal/platform/email"
 	"github.com/kuipid01/bizup/internal/server/middleware"
 )
 
@@ -71,33 +74,38 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 	if err != nil {
 		return err
 	}
+	mailSender, err := newMailSender(cfg, logger)
+	if err != nil {
+		return err
+	}
 	users := userrepository.New(db)
-	authService := authservice.New(users, authrepository.New(db), tokens)
+	authRepository := authrepository.New(db)
+	authService := authservice.New(
+		users, authRepository, authRepository, tokens, mailSender, cfg.JWTSecret,
+	)
 	auth := authhandler.New(authService)
 
 	api := app.Group("/api/v1")
-	authRoutes := api.Group("/auth")
-	authRoutes.Post("/register", auth.Register)
-	authRoutes.Post("/login", auth.Login)
-	authRoutes.Post("/refresh", auth.Refresh)
-	authRoutes.Post("/logout", auth.Logout)
+	var google *authhandler.GoogleHandler
 	if cfg.GoogleClientID != "" {
-		google := authhandler.NewGoogleHandler(authService, cfg)
-		authRoutes.Get("/google", google.Start)
-		authRoutes.Get("/google/callback", google.Callback)
-	} else {
-		authRoutes.Get("/google", authhandler.GoogleUnavailable)
-		authRoutes.Get("/google/callback", authhandler.GoogleUnavailable)
+		google = authhandler.NewGoogleHandler(authService, cfg)
 	}
+	authhandler.RegisterRoutes(
+		api.Group("/auth"),
+		auth,
+		google,
+		middleware.Authenticate(authService),
+	)
 
 	businesses := businessservice.New(businessrepository.New(db))
 	businessHandler := businesshandler.New(businesses)
 	protectedBusinesses := api.Group("/businesses", middleware.Authenticate(authService))
-	protectedBusinesses.Post("/", businessHandler.Create)
-	protectedBusinesses.Get("/:businessID",
+	businesshandler.RegisterRoutes(
+		protectedBusinesses,
+		businessHandler,
 		middleware.RequireBusinessMembership(businesses),
-		businessHandler.Get,
 	)
+
 	catalogue := cataloguehandler.New(catalogueservice.New(cataloguerepository.New(db)))
 	importDirectory := cfg.ImportStorageDir
 	if importDirectory == "" {
@@ -117,26 +125,39 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 		middleware.Authenticate(authService),
 		middleware.RequireBusinessMembership(businesses),
 	)
-	protectedCatalogue.Post("/categories", catalogue.CreateCategory)
-	protectedCatalogue.Get("/categories", catalogue.ListCategories)
-	protectedCatalogue.Get("/categories/:categoryID", catalogue.GetCategory)
-	protectedCatalogue.Patch("/categories/:categoryID", catalogue.UpdateCategory)
-	protectedCatalogue.Delete("/categories/:categoryID", catalogue.DeleteCategory)
-	protectedCatalogue.Post("/products", catalogue.CreateProduct)
-	protectedCatalogue.Get("/products", catalogue.ListProducts)
-	protectedCatalogue.Get("/products/:productID", catalogue.GetProduct)
-	protectedCatalogue.Patch("/products/:productID", catalogue.UpdateProduct)
-	protectedCatalogue.Delete("/products/:productID", catalogue.DeleteProduct)
-	protectedCatalogue.Post("/imports", imports.StageCSV)
-	protectedCatalogue.Get("/imports/:importID", imports.GetPreview)
-	protectedCatalogue.Post("/imports/:importID/approve", imports.ApproveRows)
-	protectedCatalogue.Post("/imports/:importID/commit", imports.CommitApprovedRows)
+	cataloguehandler.RegisterRoutes(protectedCatalogue, catalogue)
+	importhandler.RegisterRoutes(protectedCatalogue, imports)
+
 	pricing := pricinghandler.New(pricingservice.New(pricingrepository.New(db)))
-	protectedCatalogue.Post("/pricing/offers", pricing.CreateOffer)
+	pricinghandler.RegisterRoutes(protectedCatalogue, pricing)
+
 	userHandler := userhandler.New(userservice.New(users))
 	protectedUsers := api.Group("/users", middleware.Authenticate(authService))
-	protectedUsers.Get("/me", userHandler.Get)
-	protectedUsers.Patch("/me", userHandler.UpdateProfile)
+	userhandler.RegisterRoutes(protectedUsers, userHandler)
 	logger.Info("authentication and business routes registered")
 	return nil
+}
+
+func newMailSender(cfg *config.Config, logger *slog.Logger) (email.Sender, error) {
+	provider := cfg.MailProvider
+	if strings.EqualFold(cfg.Environment, "development") {
+		provider = "demo"
+	}
+	if provider == "" && !strings.EqualFold(cfg.Environment, "production") {
+		provider = "demo"
+	}
+	switch provider {
+	case "demo":
+		if strings.EqualFold(cfg.Environment, "production") {
+			return nil, fmt.Errorf("demo mail provider cannot be used in production")
+		}
+		return email.NewDemoSender(logger), nil
+	case "brevo":
+		if err := cfg.ValidateMail(); err != nil {
+			return nil, err
+		}
+		return email.NewBrevoSender(cfg.BrevoAPIKey, cfg.MailFrom, cfg.MailFromName), nil
+	default:
+		return nil, fmt.Errorf("MAIL_PROVIDER must be demo or brevo")
+	}
 }

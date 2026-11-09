@@ -152,6 +152,10 @@ func (handler *Handler) CreateProduct(c fiber.Ctx) error {
 	if !ok {
 		return apperrors.Unauthenticated(nil)
 	}
+	userID, ok := c.Locals("user_id").(uuid.UUID)
+	if !ok {
+		return apperrors.Unauthenticated(nil)
+	}
 	var request productRequest
 	if err := c.Bind().JSON(&request); err != nil {
 		return apperrors.Invalid(fmt.Errorf("invalid JSON request"))
@@ -170,7 +174,7 @@ func (handler *Handler) CreateProduct(c fiber.Ctx) error {
 			Attributes:       variant.Attributes,
 		})
 	}
-	product, err := handler.catalogue.CreateProduct(c.Context(), businessID, service.CreateProductInput{
+	product, err := handler.catalogue.CreateProduct(c.Context(), businessID, userID, service.CreateProductInput{
 		CategoryID:  categoryID,
 		Title:       request.Title,
 		Description: request.Description,
@@ -232,12 +236,16 @@ func (handler *Handler) UpdateProduct(c fiber.Ctx) error {
 	if err != nil {
 		return err
 	}
+	userID, ok := c.Locals("user_id").(uuid.UUID)
+	if !ok {
+		return apperrors.Unauthenticated(nil)
+	}
 	var request productPatch
 	if err := c.Bind().JSON(&request); err != nil {
 		return apperrors.Invalid(fmt.Errorf("invalid JSON request"))
 	}
 	product, err := handler.catalogue.UpdateProduct(
-		c.Context(), businessID, productID,
+		c.Context(), businessID, productID, userID,
 		request.Title, request.Description, request.Status, request.Attributes,
 	)
 	if err != nil {
