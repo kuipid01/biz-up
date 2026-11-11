@@ -1,0 +1,105 @@
+package customers
+
+import (
+	"time"
+
+	"github.com/google/uuid"
+)
+
+type Customer struct {
+	ID         uuid.UUID `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
+	BusinessID uuid.UUID `gorm:"type:uuid;not null;index" json:"business_id"`
+
+	FirstName string  `gorm:"type:varchar(100);not null" json:"first_name"`
+	LastName  string  `gorm:"type:varchar(100);not null;default:''" json:"last_name"`
+	Email     *string `gorm:"type:varchar(255)" json:"email,omitempty"`
+	Phone     *string `gorm:"type:varchar(50)" json:"phone,omitempty"`
+
+	AvatarURL *string `gorm:"type:text" json:"avatar_url,omitempty"`
+	Notes     *string `gorm:"type:text" json:"notes,omitempty"`
+
+	Status string `gorm:"type:varchar(32);not null;default:'active'" json:"status"`
+
+	CreatedAt time.Time `gorm:"not null;default:now()" json:"created_at"`
+	UpdatedAt time.Time `gorm:"not null;default:now()" json:"updated_at"`
+}
+
+type CustomerIdentity struct {
+	ID         uuid.UUID `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
+	BusinessID uuid.UUID `gorm:"type:uuid;not null;index" json:"business_id"`
+	CustomerID uuid.UUID `gorm:"type:uuid;not null;index" json:"customer_id"`
+
+	Provider   string  `gorm:"type:varchar(64);not null" json:"provider"`
+	Identifier string  `gorm:"type:varchar(255);not null" json:"identifier"`
+	ExternalID *string `gorm:"type:varchar(255)" json:"external_id,omitempty"`
+
+	CreatedAt time.Time `gorm:"not null;default:now()" json:"created_at"`
+	UpdatedAt time.Time `gorm:"not null;default:now()" json:"updated_at"`
+}
+
+type CustomerSource struct {
+	ID         uuid.UUID `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
+	BusinessID uuid.UUID `gorm:"type:uuid;not null;index" json:"business_id"`
+	CustomerID uuid.UUID `gorm:"type:uuid;not null;index" json:"customer_id"`
+
+	SourceType string  `gorm:"type:varchar(64);not null" json:"source_type"`
+	SourceID   *string `gorm:"type:varchar(255)" json:"source_id,omitempty"`
+
+	CreatedAt time.Time `gorm:"not null;default:now()" json:"created_at"`
+}
+
+type CustomerAddress struct {
+	ID         uuid.UUID `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
+	BusinessID uuid.UUID `gorm:"type:uuid;not null;index" json:"business_id"`
+	CustomerID uuid.UUID `gorm:"type:uuid;not null;index" json:"customer_id"`
+
+	Label     string  `gorm:"type:varchar(64);not null;default:''" json:"label"`
+	Recipient string  `gorm:"type:varchar(100);not null;default:''" json:"recipient"`
+	Phone     *string `gorm:"type:varchar(50)" json:"phone,omitempty"`
+
+	AddressLine1 string  `gorm:"type:varchar(255);not null" json:"address_line_1"`
+	AddressLine2 *string `gorm:"type:varchar(255)" json:"address_line_2,omitempty"`
+	City         string  `gorm:"type:varchar(100);not null;default:''" json:"city"`
+	State        string  `gorm:"type:varchar(100);not null;default:''" json:"state"`
+	Country      string  `gorm:"type:varchar(100);not null;default:''" json:"country"`
+	PostalCode   *string `gorm:"type:varchar(32)" json:"postal_code,omitempty"`
+
+	IsDefault bool `gorm:"not null;default:false" json:"is_default"`
+
+	CreatedAt time.Time `gorm:"not null;default:now()" json:"created_at"`
+	UpdatedAt time.Time `gorm:"not null;default:now()" json:"updated_at"`
+}
+
+// Import Statuses
+type ImportStatus string
+
+const (
+	ImportStatusPending             ImportStatus = "pending"
+	ImportStatusProcessing          ImportStatus = "processing"
+	ImportStatusCompleted           ImportStatus = "completed"
+	ImportStatusCompletedWithErrors ImportStatus = "completed_with_errors"
+	ImportStatusFailed              ImportStatus = "failed"
+)
+
+type CustomerImport struct {
+	ID         uuid.UUID    `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
+	BusinessID uuid.UUID    `gorm:"type:uuid;not null;index" json:"business_id"`
+	Status     ImportStatus `gorm:"type:varchar(50);not null;default:'pending'" json:"status"`
+	FileName   string       `gorm:"type:varchar(255);not null" json:"file_name"`
+	TotalRows  int          `gorm:"not null;default:0" json:"total_rows"`
+	ErrorCount int          `gorm:"not null;default:0" json:"error_count"`
+	CreatedAt  time.Time    `gorm:"not null;default:now()" json:"created_at"`
+	UpdatedAt  time.Time    `gorm:"not null;default:now()" json:"updated_at"`
+}
+
+type CustomerImportRow struct {
+	ID        uuid.UUID `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
+	ImportID  uuid.UUID `gorm:"type:uuid;not null;index" json:"import_id"`
+	RowNumber int       `gorm:"not null" json:"row_number"`
+	RawData   string    `gorm:"type:text;not null" json:"raw_data"`        // JSON representation of row
+	Action    string    `gorm:"type:varchar(20);not null;default:'create'" json:"action"` // create, update, skip, conflict
+	Status    string    `gorm:"type:varchar(20);not null;default:'pending'" json:"status"`
+	Errors    string    `gorm:"type:text;not null;default:''" json:"errors,omitempty"`
+	CreatedAt time.Time `gorm:"not null;default:now()" json:"created_at"`
+	UpdatedAt time.Time `gorm:"not null;default:now()" json:"updated_at"`
+}

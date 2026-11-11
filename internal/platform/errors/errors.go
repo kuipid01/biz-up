@@ -13,6 +13,7 @@ const (
 	KindUnauthenticated
 	KindForbidden
 	KindNotFound
+	KindUnavailable
 )
 
 type Error struct {
@@ -64,6 +65,10 @@ func NotFound(cause error) error {
 	return New(KindNotFound, cause)
 }
 
+func Unavailable(cause error) error {
+	return New(KindUnavailable, cause)
+}
+
 func HTTPStatus(err error) (int, bool) {
 	var appErr *Error
 	if !stderrors.As(err, &appErr) {
@@ -81,6 +86,8 @@ func HTTPStatus(err error) (int, bool) {
 		return http.StatusForbidden, true
 	case KindNotFound:
 		return http.StatusNotFound, true
+	case KindUnavailable:
+		return http.StatusServiceUnavailable, true
 	default:
 		return 0, false
 	}
@@ -98,6 +105,8 @@ func PublicMessage(status int) string {
 		return "Access denied"
 	case http.StatusNotFound:
 		return "Resource not found"
+	case http.StatusServiceUnavailable:
+		return "Service unavailable"
 	default:
 		return http.StatusText(status)
 	}

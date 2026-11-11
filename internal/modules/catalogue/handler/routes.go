@@ -8,9 +8,13 @@ func RegisterRoutes(router fiber.Router, handler *Handler) {
 	router.Get("/categories/:categoryID", handler.GetCategory)
 	router.Patch("/categories/:categoryID", handler.UpdateCategory)
 	router.Delete("/categories/:categoryID", handler.DeleteCategory)
+	router.Post("/uploads/images", handler.UploadImage)
 	router.Post("/products", handler.CreateProduct)
 	router.Get("/products", handler.ListProducts)
 	router.Get("/products/:productID", handler.GetProduct)
 	router.Patch("/products/:productID", handler.UpdateProduct)
+	router.Post("/products/:productID/variants", handler.CreateProductVariant)
+	router.Patch("/products/:productID/variants/:variantID", handler.UpdateProductVariant)
+	router.Delete("/products/:productID/variants/:variantID", handler.DeleteProductVariant)
 	router.Delete("/products/:productID", handler.DeleteProduct)
 }

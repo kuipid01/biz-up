@@ -395,6 +395,26 @@ func duplicatesForProductScope(policies []models.ProductPricingPolicy) bool {
 	return productCount > 1 || variantCount > 1
 }
 
+// GetBusinessPolicy finds the single active effective hard pricing policy for a business.
+func (repository *Repository) GetBusinessPolicy(
+	ctx context.Context,
+	businessID uuid.UUID,
+	now time.Time,
+) (*models.BusinessPricingPolicy, error) {
+	var policy models.BusinessPricingPolicy
+	err := repository.db.WithContext(ctx).
+		Where("business_id = ? AND effective_from <= ? AND (effective_to IS NULL OR effective_to > ?)", businessID, now, now).
+		Order("version DESC").
+		First(&policy).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get business pricing policy: %w", err)
+	}
+	return &policy, nil
+}
+
 // jsonPolicyReferences captures the resolved policy lineage in a JSON object
 // stored alongside each offer and audit event.
 func jsonPolicyReferences(quote service.Quote) (models.JSONB, error) {

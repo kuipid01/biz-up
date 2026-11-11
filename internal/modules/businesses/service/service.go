@@ -13,8 +13,12 @@ import (
 
 type Repository interface {
 	ActiveMembership(context.Context, uuid.UUID, uuid.UUID) (bool, error)
+	CanManage(context.Context, uuid.UUID, uuid.UUID) (bool, error)
 	ByIDForUser(context.Context, uuid.UUID, uuid.UUID) (*models.Business, error)
+	ListForUser(context.Context, uuid.UUID) ([]models.Business, error)
 	CreateOwned(context.Context, uuid.UUID, *models.Business) error
+	UpdateBusiness(context.Context, uuid.UUID, map[string]any) (*models.Business, error)
+	DeleteBusiness(context.Context, uuid.UUID) error
 	AddMember(context.Context, *models.BusinessMember) error
 }
 
@@ -37,6 +41,17 @@ func (service *Service) CanAccess(
 	return allowed, nil
 }
 
+func (service *Service) CanManage(
+	ctx context.Context,
+	userID, businessID uuid.UUID,
+) (bool, error) {
+	allowed, err := service.repository.CanManage(ctx, userID, businessID)
+	if err != nil {
+		return false, fmt.Errorf("authorize business admin access: %w", err)
+	}
+	return allowed, nil
+}
+
 func (service *Service) GetForUser(
 	ctx context.Context,
 	userID, businessID uuid.UUID,
@@ -53,6 +68,81 @@ func (service *Service) GetForUser(
 		return nil, err
 	}
 	return business, nil
+}
+
+func (service *Service) ListForUser(ctx context.Context, userID uuid.UUID) ([]models.Business, error) {
+	businesses, err := service.repository.ListForUser(ctx, userID)
+	if err != nil {
+		return nil, fmt.Errorf("list businesses for user: %w", err)
+	}
+	return businesses, nil
+}
+
+func (service *Service) UpdateForUser(
+	ctx context.Context,
+	userID, businessID uuid.UUID,
+	input UpdateInput,
+) (*models.Business, error) {
+	allowed, err := service.repository.CanManage(ctx, userID, businessID)
+	if err != nil {
+		return nil, fmt.Errorf("authorize business update: %w", err)
+	}
+	if !allowed {
+		return nil, apperrors.Forbidden(fmt.Errorf("business owner or admin role required"))
+	}
+	updates := make(map[string]any)
+	if input.Name != nil {
+		updates["name"] = strings.TrimSpace(*input.Name)
+	}
+	if input.Description != nil {
+		updates["description"] = strings.TrimSpace(*input.Description)
+	}
+	if input.BusinessType != nil {
+		updates["business_type"] = strings.TrimSpace(*input.BusinessType)
+	}
+	if input.Country != nil {
+		updates["country"] = strings.ToUpper(strings.TrimSpace(*input.Country))
+	}
+	if input.Currency != nil {
+		updates["currency"] = strings.ToUpper(strings.TrimSpace(*input.Currency))
+	}
+	if input.Metadata != nil {
+		updates["metadata"] = models.JSONB(*input.Metadata)
+	}
+	if len(updates) == 0 {
+		return nil, apperrors.Invalid(fmt.Errorf("at least one business field must be provided"))
+	}
+	business, err := service.repository.UpdateBusiness(ctx, businessID, updates)
+	if err != nil {
+		return nil, fmt.Errorf("update business: %w", err)
+	}
+	return business, nil
+}
+
+func (service *Service) DeleteForUser(
+	ctx context.Context,
+	userID, businessID uuid.UUID,
+) error {
+	allowed, err := service.repository.CanManage(ctx, userID, businessID)
+	if err != nil {
+		return fmt.Errorf("authorize business deletion: %w", err)
+	}
+	if !allowed {
+		return apperrors.Forbidden(fmt.Errorf("business owner or admin role required"))
+	}
+	if err := service.repository.DeleteBusiness(ctx, businessID); err != nil {
+		return fmt.Errorf("delete business: %w", err)
+	}
+	return nil
+}
+
+type UpdateInput struct {
+	Name         *string
+	Description  *string
+	BusinessType *string
+	Country      *string
+	Currency     *string
+	Metadata     *[]byte
 }
 
 type CreateInput struct {

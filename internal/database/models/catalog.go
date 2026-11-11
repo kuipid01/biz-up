@@ -94,6 +94,7 @@ type Product struct {
 	Description     string           `gorm:"type:text;not null;default:''" json:"description"`
 	Status          ProductStatus    `gorm:"type:varchar(20);not null;default:draft;index:products_business_category_status,priority:3" json:"status"`
 	Attributes      JSONB            `gorm:"type:jsonb;not null;default:'{}'" json:"attributes"`
+	Images          JSONB            `gorm:"type:jsonb;not null;default:'[]'" json:"images"`
 	CreatedAt       time.Time        `gorm:"not null;default:now()" json:"created_at"`
 	UpdatedAt       time.Time        `gorm:"not null;default:now()" json:"updated_at"`
 	DeletedAt       gorm.DeletedAt   `gorm:"index" json:"-"`
@@ -110,6 +111,7 @@ type ProductVariant struct {
 	Status           ProductStatus  `gorm:"type:varchar(20);not null;default:draft;index" json:"status"`
 	Options          JSONB          `gorm:"type:jsonb;not null;default:'{}'" json:"options"`
 	Attributes       JSONB          `gorm:"type:jsonb;not null;default:'{}'" json:"attributes"`
+	Images           JSONB          `gorm:"type:jsonb;not null;default:'[]'" json:"images"`
 	CreatedAt        time.Time      `gorm:"not null;default:now()" json:"created_at"`
 	UpdatedAt        time.Time      `gorm:"not null;default:now()" json:"updated_at"`
 	DeletedAt        gorm.DeletedAt `gorm:"index" json:"-"`
@@ -130,6 +132,10 @@ type ProductDataProvenance struct {
 	ReviewedByUserID *uuid.UUID `gorm:"type:uuid" json:"reviewed_by_user_id,omitempty"`
 	ReviewedAt       *time.Time `gorm:"type:timestamptz" json:"reviewed_at,omitempty"`
 	CreatedAt        time.Time  `gorm:"not null;default:now()" json:"created_at"`
+}
+
+func (ProductDataProvenance) TableName() string {
+	return "product_data_provenance"
 }
 
 type ProductImport struct {

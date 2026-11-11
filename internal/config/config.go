@@ -46,6 +46,13 @@ type Config struct {
 	GoogleClientSecret string   `json:"-"`
 	GoogleRedirectURL  string   `json:"-"`
 	ImportStorageDir   string   `json:"-"`
+	SpacesKey          string   `json:"-"`
+	SpacesSecret       string   `json:"-"`
+	SpacesRegion       string   `json:"-"`
+	SpacesBucket       string   `json:"-"`
+	SpacesEndpoint     string   `json:"-"`
+	SpacesCDNEndpoint  string   `json:"-"`
+	SpacesPrefix       string   `json:"-"`
 	MailProvider       string   `json:"-"`
 	BrevoAPIKey        string   `json:"-"`
 	MailFrom           string   `json:"-"`
@@ -94,6 +101,13 @@ func Load() (*Config, error) {
 		GoogleClientSecret: os.Getenv("GOOGLE_CLIENT_SECRET"),
 		GoogleRedirectURL:  os.Getenv("GOOGLE_REDIRECT_URL"),
 		ImportStorageDir:   GetEnv(os.Getenv("IMPORT_STORAGE_DIR"), "var/imports"),
+		SpacesKey:          strings.TrimSpace(os.Getenv("DO_SPACES_KEY")),
+		SpacesSecret:       strings.TrimSpace(os.Getenv("DO_SPACES_SECRET")),
+		SpacesRegion:       strings.TrimSpace(os.Getenv("DO_SPACES_REGION")),
+		SpacesBucket:       strings.TrimSpace(os.Getenv("DO_SPACES_BUCKET")),
+		SpacesEndpoint:     strings.TrimSpace(os.Getenv("DO_SPACES_ENDPOINT")),
+		SpacesCDNEndpoint:  strings.TrimSpace(os.Getenv("DO_SPACES_CDN_ENDPOINT")),
+		SpacesPrefix:       strings.TrimSpace(os.Getenv("DO_SPACES_PREFIX")),
 		MailProvider:       strings.ToLower(strings.TrimSpace(GetEnv(os.Getenv("MAIL_PROVIDER"), defaultMailProvider))),
 		BrevoAPIKey:        strings.TrimSpace(os.Getenv("BREVO_API_KEY")),
 		MailFrom:           strings.TrimSpace(os.Getenv("MAIL_FROM")),

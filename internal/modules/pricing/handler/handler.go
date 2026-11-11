@@ -27,6 +27,10 @@ type PriceService interface {
 		uuid.UUID,
 		pricingservice.BusinessPolicyInput,
 	) (*models.BusinessPricingPolicy, error)
+	GetBusinessPolicy(
+		context.Context,
+		uuid.UUID,
+	) (*models.BusinessPricingPolicy, error)
 }
 
 // Handler accepts merchant requests to resolve and configure prices.
@@ -110,4 +114,17 @@ func (handler *Handler) UpdateBusinessPolicy(c fiber.Ctx) error {
 		return err
 	}
 	return c.JSON(policy)
+}
+
+// GetBusinessPolicy returns the active business pricing policy or null if unconfigured.
+func (handler *Handler) GetBusinessPolicy(c fiber.Ctx) error {
+	businessID, ok := c.Locals("business_id").(uuid.UUID)
+	if !ok {
+		return apperrors.Unauthenticated(nil)
+	}
+	policy, err := handler.pricing.GetBusinessPolicy(c.Context(), businessID)
+	if err != nil {
+		return err
+	}
+	return c.JSON(fiber.Map{"policy": policy})
 }

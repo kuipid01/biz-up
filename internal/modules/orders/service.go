@@ -1,0 +1,229 @@
+package orders
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math/rand"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"gorm.io/gorm"
+
+	apperrors "github.com/kuipid01/bizup/internal/platform/errors"
+)
+
+type Service struct {
+	repo *Repository
+}
+
+func NewService(repo *Repository) *Service {
+	return &Service{repo: repo}
+}
+
+func (s *Service) CreateOrder(ctx context.Context, businessID uuid.UUID, dto CreateOrderDTO) (*Order, error) {
+	if businessID == uuid.Nil {
+		return nil, apperrors.Invalid(fmt.Errorf("business_id is required"))
+	}
+	if len(dto.Items) == 0 {
+		return nil, apperrors.Invalid(fmt.Errorf("order must have at least one item"))
+	}
+
+	orderNumber := strings.TrimSpace(dto.OrderNumber)
+	if orderNumber == "" {
+		orderNumber = generateOrderNumber()
+	}
+
+	currency := strings.ToUpper(strings.TrimSpace(dto.Currency))
+	if currency == "" {
+		currency = "NGN"
+	}
+
+	var subtotal int64
+	items := make([]OrderItem, 0, len(dto.Items))
+	for _, it := range dto.Items {
+		if strings.TrimSpace(it.ProductName) == "" {
+			return nil, apperrors.Invalid(fmt.Errorf("product_name is required for each item"))
+		}
+		qty := it.Quantity
+		if qty <= 0 {
+			qty = 1
+		}
+		itemTotal := int64(qty) * it.UnitPrice
+		subtotal += itemTotal
+
+		items = append(items, OrderItem{
+			ProductID:   it.ProductID,
+			VariantID:   it.VariantID,
+			ProductName: strings.TrimSpace(it.ProductName),
+			SKU:         it.SKU,
+			VariantName: it.VariantName,
+			Quantity:    qty,
+			UnitPrice:   it.UnitPrice,
+			Total:       itemTotal,
+		})
+	}
+
+	total := subtotal - dto.Discount + dto.DeliveryFee + dto.Tax
+	if total < 0 {
+		total = 0
+	}
+
+	source := strings.TrimSpace(dto.Source)
+	if source == "" {
+		source = "manual"
+	}
+
+	order := &Order{
+		BusinessID:        businessID,
+		CustomerID:        dto.CustomerID,
+		OrderNumber:       orderNumber,
+		Currency:          currency,
+		Subtotal:          subtotal,
+		Discount:          dto.Discount,
+		DeliveryFee:       dto.DeliveryFee,
+		Tax:               dto.Tax,
+		Total:             total,
+		PaymentStatus:     PaymentStatusPending,
+		FulfillmentStatus: FulfillmentStatusUnfulfilled,
+		OrderStatus:       OrderStatusPending,
+		Source:            source,
+		ConversationID:    dto.ConversationID,
+		Items:             items,
+	}
+
+	if err := s.repo.CreateOrder(ctx, order); err != nil {
+		return nil, err
+	}
+	return order, nil
+}
+
+func (s *Service) ListOrders(ctx context.Context, businessID uuid.UUID, filter OrderListFilter) ([]Order, int64, error) {
+	if businessID == uuid.Nil {
+		return nil, 0, apperrors.Invalid(fmt.Errorf("business_id is required"))
+	}
+	return s.repo.ListOrders(ctx, businessID, filter)
+}
+
+func (s *Service) GetOrder(ctx context.Context, businessID, orderID uuid.UUID) (*Order, error) {
+	if businessID == uuid.Nil || orderID == uuid.Nil {
+		return nil, apperrors.Invalid(fmt.Errorf("business_id and order_id are required"))
+	}
+	order, err := s.repo.GetOrderByID(ctx, businessID, orderID)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, apperrors.NotFound(fmt.Errorf("order not found"))
+		}
+		return nil, err
+	}
+	return order, nil
+}
+
+func (s *Service) UpdateOrder(ctx context.Context, businessID, orderID uuid.UUID, dto UpdateOrderDTO) (*Order, error) {
+	order, err := s.GetOrder(ctx, businessID, orderID)
+	if err != nil {
+		return nil, err
+	}
+
+	recalculate := false
+	if dto.CustomerID != nil {
+		order.CustomerID = dto.CustomerID
+	}
+	if dto.OrderStatus != nil {
+		order.OrderStatus = *dto.OrderStatus
+	}
+	if dto.PaymentStatus != nil {
+		order.PaymentStatus = *dto.PaymentStatus
+	}
+	if dto.FulfillmentStatus != nil {
+		order.FulfillmentStatus = *dto.FulfillmentStatus
+	}
+	if dto.DeliveryFee != nil {
+		order.DeliveryFee = *dto.DeliveryFee
+		recalculate = true
+	}
+	if dto.Discount != nil {
+		order.Discount = *dto.Discount
+		recalculate = true
+	}
+	if dto.Tax != nil {
+		order.Tax = *dto.Tax
+		recalculate = true
+	}
+
+	if recalculate {
+		total := order.Subtotal - order.Discount + order.DeliveryFee + order.Tax
+		if total < 0 {
+			total = 0
+		}
+		order.Total = total
+	}
+
+	if err := s.repo.UpdateOrder(ctx, order); err != nil {
+		return nil, err
+	}
+	return order, nil
+}
+
+func (s *Service) CancelOrder(ctx context.Context, businessID, orderID uuid.UUID) (*Order, error) {
+	order, err := s.GetOrder(ctx, businessID, orderID)
+	if err != nil {
+		return nil, err
+	}
+	if order.OrderStatus == OrderStatusCancelled {
+		return order, nil
+	}
+	order.OrderStatus = OrderStatusCancelled
+	if err := s.repo.UpdateOrder(ctx, order); err != nil {
+		return nil, err
+	}
+	return order, nil
+}
+
+func (s *Service) ListCustomerOrders(ctx context.Context, businessID, customerID uuid.UUID, limit, offset int) ([]Order, int64, error) {
+	if businessID == uuid.Nil || customerID == uuid.Nil {
+		return nil, 0, apperrors.Invalid(fmt.Errorf("business_id and customer_id are required"))
+	}
+	return s.repo.ListOrdersByCustomer(ctx, businessID, customerID, limit, offset)
+}
+
+// DeleteOrder refuses to delete paid orders — they are protected.
+func (s *Service) DeleteOrder(ctx context.Context, businessID, orderID uuid.UUID) error {
+	order, err := s.GetOrder(ctx, businessID, orderID)
+	if err != nil {
+		return err
+	}
+	if order.PaymentStatus == PaymentStatusPaid {
+		return apperrors.Invalid(fmt.Errorf("paid orders cannot be deleted"))
+	}
+	if err := s.repo.DeleteOrder(ctx, businessID, orderID); err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return apperrors.NotFound(fmt.Errorf("order not found"))
+		}
+		return err
+	}
+	return nil
+}
+
+// VerifyOrderPayment marks the order as paid and moves it to processing.
+func (s *Service) VerifyOrderPayment(ctx context.Context, businessID, orderID uuid.UUID, reference string) (*Order, error) {
+	order, err := s.GetOrder(ctx, businessID, orderID)
+	if err != nil {
+		return nil, err
+	}
+	order.PaymentStatus = PaymentStatusPaid
+	if order.OrderStatus == OrderStatusPending {
+		order.OrderStatus = OrderStatusProcessing
+	}
+	if err := s.repo.UpdateOrder(ctx, order); err != nil {
+		return nil, err
+	}
+	return order, nil
+}
+
+func generateOrderNumber() string {
+	now := time.Now()
+	return fmt.Sprintf("ORD-%s-%04d", now.Format("20060102"), rand.Intn(10000))
+}
+

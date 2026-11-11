@@ -16,6 +16,7 @@ type Repository interface {
 	LoadPolicyContext(context.Context, uuid.UUID, uuid.UUID, uuid.UUID, time.Time) (PolicyContext, error)
 	PersistOffer(context.Context, uuid.UUID, uuid.UUID, uuid.UUID, Quote, int64, *int64, time.Time) (*models.PriceOffer, error)
 	UpdateBusinessPolicy(context.Context, uuid.UUID, uuid.UUID, BusinessPolicyInput, time.Time) (*models.BusinessPricingPolicy, error)
+	GetBusinessPolicy(context.Context, uuid.UUID, time.Time) (*models.BusinessPricingPolicy, error)
 }
 
 // BusinessPolicyInput is the business owner's editable negotiation boundary;
@@ -93,4 +94,9 @@ func (service *Service) UpdateBusinessPolicy(
 		return nil, apperrors.Invalid(fmt.Errorf("price bounds or maximum discount are invalid"))
 	}
 	return service.repository.UpdateBusinessPolicy(ctx, businessID, actorUserID, input, service.now())
+}
+
+// GetBusinessPolicy returns the active effective pricing policy for a business.
+func (service *Service) GetBusinessPolicy(ctx context.Context, businessID uuid.UUID) (*models.BusinessPricingPolicy, error) {
+	return service.repository.GetBusinessPolicy(ctx, businessID, service.now())
 }

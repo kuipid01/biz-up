@@ -17,12 +17,17 @@ import (
 	authhandler "github.com/kuipid01/bizup/internal/modules/auth/handler"
 	authrepository "github.com/kuipid01/bizup/internal/modules/auth/repository"
 	authservice "github.com/kuipid01/bizup/internal/modules/auth/service"
+	"github.com/kuipid01/bizup/internal/modules/automations"
 	businesshandler "github.com/kuipid01/bizup/internal/modules/businesses/handler"
 	businessrepository "github.com/kuipid01/bizup/internal/modules/businesses/repository"
 	businessservice "github.com/kuipid01/bizup/internal/modules/businesses/service"
 	cataloguehandler "github.com/kuipid01/bizup/internal/modules/catalogue/handler"
 	cataloguerepository "github.com/kuipid01/bizup/internal/modules/catalogue/repository"
 	catalogueservice "github.com/kuipid01/bizup/internal/modules/catalogue/service"
+	"github.com/kuipid01/bizup/internal/modules/conversations"
+	"github.com/kuipid01/bizup/internal/modules/customers"
+	"github.com/kuipid01/bizup/internal/modules/integrations/whatsapp"
+	"github.com/kuipid01/bizup/internal/modules/orders"
 	pricinghandler "github.com/kuipid01/bizup/internal/modules/pricing/handler"
 	pricingrepository "github.com/kuipid01/bizup/internal/modules/pricing/repository"
 	pricingservice "github.com/kuipid01/bizup/internal/modules/pricing/service"
@@ -35,6 +40,7 @@ import (
 	userservice "github.com/kuipid01/bizup/internal/modules/users/service"
 	platformauth "github.com/kuipid01/bizup/internal/platform/auth"
 	"github.com/kuipid01/bizup/internal/platform/email"
+	"github.com/kuipid01/bizup/internal/platform/spaces"
 	"github.com/kuipid01/bizup/internal/server/middleware"
 )
 
@@ -104,9 +110,22 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 		protectedBusinesses,
 		businessHandler,
 		middleware.RequireBusinessMembership(businesses),
+		middleware.RequireBusinessAdmin(businesses),
 	)
 
-	catalogue := cataloguehandler.New(catalogueservice.New(cataloguerepository.New(db)))
+	media, err := spaces.New(spaces.Config{
+		Key:         cfg.SpacesKey,
+		Secret:      cfg.SpacesSecret,
+		Region:      cfg.SpacesRegion,
+		Bucket:      cfg.SpacesBucket,
+		Endpoint:    cfg.SpacesEndpoint,
+		CDNEndpoint: cfg.SpacesCDNEndpoint,
+		Prefix:      cfg.SpacesPrefix,
+	})
+	if err != nil {
+		return err
+	}
+	catalogue := cataloguehandler.New(catalogueservice.New(cataloguerepository.New(db)), media)
 	importDirectory := cfg.ImportStorageDir
 	if importDirectory == "" {
 		importDirectory = filepath.Join(os.TempDir(), "bizup-imports")
@@ -130,6 +149,48 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 
 	pricing := pricinghandler.New(pricingservice.New(pricingrepository.New(db)))
 	pricinghandler.RegisterRoutes(protectedCatalogue, pricing)
+
+	customerRepo := customers.NewCustomerRepository(db)
+	customerService := customers.NewCustomerService(customerRepo)
+	customerHandler := customers.NewCustomerHandler(customerService)
+	customers.RegisterRoutes(protectedCatalogue, customerHandler)
+
+	orderRepo := orders.NewRepository(db)
+	orderService := orders.NewService(orderRepo)
+	orderHandler := orders.NewHandler(orderService)
+	orders.RegisterRoutes(protectedCatalogue, orderHandler)
+
+	whatsappRepo := whatsapp.NewRepository(db)
+	whatsappService := whatsapp.NewService(whatsappRepo)
+	whatsappHandler := whatsapp.NewHandler(whatsappService)
+	whatsapp.RegisterProtectedRoutes(protectedCatalogue.Group("/integrations/whatsapp"), whatsappHandler)
+	whatsapp.RegisterPublicRoutes(api.Group("/integrations/whatsapp"), whatsappHandler)
+
+	conversationRepo := conversations.NewRepository(db)
+	conversationService := conversations.NewService(conversationRepo, customerRepo, whatsappService)
+	conversationHandler := conversations.NewHandler(conversationService)
+	conversations.RegisterRoutes(protectedCatalogue, conversationHandler)
+
+	automationsRepo := automations.NewRepository(db)
+	automationsService := automations.NewService(automationsRepo)
+	automationsHandler := automations.NewHandler(automationsService)
+	automations.RegisterRoutes(protectedCatalogue, automationsHandler)
+	automations.RegisterPublicRoutes(api, automationsHandler)
+
+	// Automatically ingest incoming WhatsApp messages into conversations and create/match customers
+	whatsappService.SetInboundHook(func(ctx context.Context, msg *whatsapp.NormalizedInboundMessage) error {
+		_, err := conversationService.HandleInboundWhatsApp(
+			ctx,
+			msg.BusinessID,
+			&msg.ConnectionID,
+			msg.From,
+			msg.Text,
+			msg.MediaURL,
+			msg.MediaType,
+			msg.ProviderMessageID,
+		)
+		return err
+	})
 
 	userHandler := userhandler.New(userservice.New(users))
 	protectedUsers := api.Group("/users", middleware.Authenticate(authService))

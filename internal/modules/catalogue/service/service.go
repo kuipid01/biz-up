@@ -32,6 +32,9 @@ type Repository interface {
 	ListProducts(context.Context, uuid.UUID, int, int) ([]models.Product, error)
 	ProductByID(context.Context, uuid.UUID, uuid.UUID) (*models.Product, error)
 	UpdateProduct(context.Context, uuid.UUID, uuid.UUID, uuid.UUID, map[string]any) (*models.Product, error)
+	CreateProductVariant(context.Context, *models.ProductVariant, uuid.UUID) error
+	UpdateProductVariant(context.Context, uuid.UUID, uuid.UUID, uuid.UUID, uuid.UUID, map[string]any) (*models.Product, error)
+	DeleteProductVariant(context.Context, uuid.UUID, uuid.UUID, uuid.UUID) error
 	DeleteProduct(context.Context, uuid.UUID, uuid.UUID) error
 }
 
@@ -176,6 +179,7 @@ type VariantInput struct {
 	NormalPriceMinor int64
 	Options          models.JSONB
 	Attributes       models.JSONB
+	Images           models.JSONB
 }
 
 // CreateProductInput carries relational product fields and flexible attributes.
@@ -185,6 +189,7 @@ type CreateProductInput struct {
 	Description string
 	Status      models.ProductStatus
 	Attributes  models.JSONB
+	Images      models.JSONB
 	Variants    []VariantInput
 }
 
@@ -229,6 +234,11 @@ func (service *Service) CreateProduct(
 		Attributes:      productAttributes,
 		Variants:        make([]models.ProductVariant, 0, len(input.Variants)),
 	}
+	productImages, err := normalizeImages(input.Images)
+	if err != nil {
+		return nil, apperrors.Invalid(fmt.Errorf("product images: %w", err))
+	}
+	product.Images = productImages
 	seenSKU := make(map[string]struct{}, len(input.Variants))
 	for _, variant := range input.Variants {
 		variant.SKU = strings.TrimSpace(variant.SKU)
@@ -247,6 +257,10 @@ func (service *Service) CreateProduct(
 		if err := ValidateAttributes(variantAttributes, attributes); err != nil {
 			return nil, apperrors.Invalid(fmt.Errorf("variant %q attributes: %w", variant.SKU, err))
 		}
+		images, err := normalizeImages(variant.Images)
+		if err != nil {
+			return nil, apperrors.Invalid(fmt.Errorf("variant %q images: %w", variant.SKU, err))
+		}
 		product.Variants = append(product.Variants, models.ProductVariant{
 			SKU:              variant.SKU,
 			Barcode:          strings.TrimSpace(variant.Barcode),
@@ -254,6 +268,7 @@ func (service *Service) CreateProduct(
 			Status:           input.Status,
 			Options:          options,
 			Attributes:       variantAttributes,
+			Images:           images,
 		})
 	}
 	if err := service.repository.CreateProduct(ctx, product, actorUserID); err != nil {
@@ -294,6 +309,7 @@ func (service *Service) UpdateProduct(
 	title, description *string,
 	status *models.ProductStatus,
 	attributes *models.JSONB,
+	images *models.JSONB,
 ) (*models.Product, error) {
 	current, err := service.repository.ProductByID(ctx, businessID, productID)
 	if err != nil {
@@ -329,10 +345,172 @@ func (service *Service) UpdateProduct(
 		}
 		updates["attributes"] = *attributes
 	}
+	if images != nil {
+		normalized, err := normalizeImages(*images)
+		if err != nil {
+			return nil, apperrors.Invalid(fmt.Errorf("product images: %w", err))
+		}
+		updates["images"] = normalized
+	}
 	if len(updates) == 0 {
 		return current, nil
 	}
 	return service.repository.UpdateProduct(ctx, businessID, productID, actorUserID, updates)
+}
+
+// UpdateProductVariant validates editable variant fields before updating the
+// variant and returning the refreshed product.
+func (service *Service) UpdateProductVariant(
+	ctx context.Context,
+	businessID, productID, variantID uuid.UUID,
+	actorUserID uuid.UUID,
+	sku, barcode *string,
+	normalPriceMinor *int64,
+	status *models.ProductStatus,
+	options, attributes *models.JSONB,
+	images *models.JSONB,
+) (*models.Product, error) {
+	if _, err := service.repository.ProductByID(ctx, businessID, productID); err != nil {
+		return nil, err
+	}
+	updates := make(map[string]any)
+	if sku != nil {
+		value := strings.TrimSpace(*sku)
+		if value == "" || utf8.RuneCountInString(value) > 100 {
+			return nil, apperrors.Invalid(fmt.Errorf("sku must contain 1 to 100 characters"))
+		}
+		updates["sku"] = value
+	}
+	if barcode != nil {
+		value := strings.TrimSpace(*barcode)
+		if utf8.RuneCountInString(value) > 100 {
+			return nil, apperrors.Invalid(fmt.Errorf("barcode must not exceed 100 characters"))
+		}
+		updates["barcode"] = value
+	}
+	if normalPriceMinor != nil {
+		if *normalPriceMinor < 0 {
+			return nil, apperrors.Invalid(fmt.Errorf("normal_price_minor must not be negative"))
+		}
+		updates["normal_price_minor"] = *normalPriceMinor
+	}
+	if status != nil {
+		if !validProductStatus(*status) {
+			return nil, apperrors.Invalid(fmt.Errorf("status must be draft, active, or archived"))
+		}
+		updates["status"] = *status
+	}
+	if options != nil {
+		updates["options"] = *options
+	}
+	if attributes != nil {
+		updates["attributes"] = *attributes
+	}
+	if images != nil {
+		normalized, err := normalizeImages(*images)
+		if err != nil {
+			return nil, apperrors.Invalid(fmt.Errorf("variant images: %w", err))
+		}
+		updates["images"] = normalized
+	}
+	if len(updates) == 0 {
+		return service.repository.ProductByID(ctx, businessID, productID)
+	}
+	return service.repository.UpdateProductVariant(
+		ctx, businessID, productID, variantID, actorUserID, updates,
+	)
+}
+
+// CreateProductVariant adds one purchasable variant to an existing product and
+// returns the refreshed product.
+func (service *Service) CreateProductVariant(
+	ctx context.Context,
+	businessID, productID uuid.UUID,
+	actorUserID uuid.UUID,
+	input VariantInput,
+) (*models.Product, error) {
+	product, err := service.repository.ProductByID(ctx, businessID, productID)
+	if err != nil {
+		return nil, err
+	}
+	input.SKU = strings.TrimSpace(input.SKU)
+	if input.SKU == "" || len(input.SKU) > 100 || input.NormalPriceMinor < 0 {
+		return nil, apperrors.Invalid(fmt.Errorf("variant requires a SKU and non-negative normal_price_minor"))
+	}
+	schema, err := service.repository.SchemaAttributesByVersion(ctx, businessID, product.SchemaVersionID)
+	if err != nil {
+		return nil, err
+	}
+	options := defaultObject(input.Options)
+	if err := validateJSONObject(options); err != nil {
+		return nil, apperrors.Invalid(fmt.Errorf("variant options: %w", err))
+	}
+	attributes := defaultObject(input.Attributes)
+	if err := ValidateAttributes(attributes, schema); err != nil {
+		return nil, apperrors.Invalid(fmt.Errorf("variant attributes: %w", err))
+	}
+	images, err := normalizeImages(input.Images)
+	if err != nil {
+		return nil, apperrors.Invalid(fmt.Errorf("variant images: %w", err))
+	}
+	variant := &models.ProductVariant{
+		BusinessID:       businessID,
+		ProductID:        productID,
+		SKU:              input.SKU,
+		Barcode:          strings.TrimSpace(input.Barcode),
+		NormalPriceMinor: input.NormalPriceMinor,
+		Status:           product.Status,
+		Options:          options,
+		Attributes:       attributes,
+		Images:           images,
+	}
+	if err := service.repository.CreateProductVariant(ctx, variant, actorUserID); err != nil {
+		return nil, err
+	}
+	return service.repository.ProductByID(ctx, businessID, productID)
+}
+
+// DeleteProductVariant removes one variant while keeping at least one variant
+// on the product.
+func (service *Service) DeleteProductVariant(
+	ctx context.Context,
+	businessID, productID, variantID uuid.UUID,
+) error {
+	product, err := service.repository.ProductByID(ctx, businessID, productID)
+	if err != nil {
+		return err
+	}
+	if len(product.Variants) <= 1 {
+		return apperrors.Invalid(fmt.Errorf("a product must keep at least one variant"))
+	}
+	return service.repository.DeleteProductVariant(ctx, businessID, productID, variantID)
+}
+
+// normalizeImages validates a JSON array of image URLs and stores an empty
+// array when no images are supplied.
+func normalizeImages(data models.JSONB) (models.JSONB, error) {
+	values := []string{}
+	if len(data) > 0 {
+		if err := json.Unmarshal(data, &values); err != nil {
+			return nil, fmt.Errorf("must be an array of image URLs")
+		}
+	}
+	if len(values) > 12 {
+		return nil, fmt.Errorf("cannot exceed 12 images")
+	}
+	clean := make([]string, 0, len(values))
+	for _, value := range values {
+		value = strings.TrimSpace(value)
+		if value == "" {
+			continue
+		}
+		if utf8.RuneCountInString(value) > 2048 {
+			return nil, fmt.Errorf("image URL exceeds 2048 characters")
+		}
+		clean = append(clean, value)
+	}
+	encoded, _ := json.Marshal(clean)
+	return encoded, nil
 }
 
 // DeleteProduct soft-deletes a product after business scoping is enforced by

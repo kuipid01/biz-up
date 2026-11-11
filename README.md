@@ -29,6 +29,16 @@ attribute schema; changing its name or status does not mutate that schema.
 Product writes validate JSONB attributes against their pinned schema and create
 one or more purchasable variants with exact integer minor-unit prices.
 
+Product and variant image uploads use `POST
+/api/v1/businesses/{businessID}/uploads/images` with a multipart `file` field
+(JPEG, PNG, GIF, or WebP, up to 5 MiB). Images are stored in DigitalOcean
+Spaces and the response returns the public `url`, which is then saved in the
+product or variant `images` array. Configure `DO_SPACES_KEY`,
+`DO_SPACES_SECRET`, `DO_SPACES_REGION`, and `DO_SPACES_BUCKET`; optionally set
+`DO_SPACES_ENDPOINT`, `DO_SPACES_CDN_ENDPOINT`, and `DO_SPACES_PREFIX`. The
+bucket must permit public reads (`public-read` object ACLs), and its CORS
+settings are not needed for simple image rendering.
+
 CSV uploads use the merchant-supplied `mapping` JSON multipart field and are
 stored privately under `IMPORT_STORAGE_DIR` (default `backend/var/imports`).
 The import API stages and previews rows, records validation/duplicate errors,

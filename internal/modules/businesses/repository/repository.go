@@ -46,6 +46,31 @@ func (repository *Repository) ActiveMembership(
 	return count != 0, nil
 }
 
+func (repository *Repository) CanManage(
+	ctx context.Context,
+	userID, businessID uuid.UUID,
+) (bool, error) {
+	var count int64
+	err := repository.db.WithContext(ctx).
+		Model(&models.BusinessMember{}).
+		Joins("JOIN businesses ON businesses.id = business_members.business_id AND businesses.deleted_at IS NULL").
+		Where(
+			"business_members.user_id = ? AND business_members.business_id = ? "+
+				"AND business_members.status = ? AND business_members.joined_at IS NOT NULL "+
+				"AND business_members.role IN ? AND businesses.status = ?",
+			userID,
+			businessID,
+			models.MembershipStatusActive,
+			[]models.BusinessRole{models.BusinessRoleOwner, models.BusinessRoleAdmin},
+			models.BusinessStatusActive,
+		).
+		Count(&count).Error
+	if err != nil {
+		return false, fmt.Errorf("check business admin membership: %w", err)
+	}
+	return count != 0, nil
+}
+
 func (repository *Repository) ByIDForUser(
 	ctx context.Context,
 	userID, businessID uuid.UUID,
@@ -70,6 +95,62 @@ func (repository *Repository) ByIDForUser(
 		return nil, fmt.Errorf("find business for member: %w", err)
 	}
 	return &business, nil
+}
+
+func (repository *Repository) ListForUser(
+	ctx context.Context,
+	userID uuid.UUID,
+) ([]models.Business, error) {
+	var businesses []models.Business
+	err := repository.db.WithContext(ctx).
+		Model(&models.Business{}).
+		Joins("JOIN business_members ON business_members.business_id = businesses.id").
+		Where(
+			"businesses.status = ? AND business_members.user_id = ? "+
+				"AND business_members.status = ? AND business_members.joined_at IS NOT NULL",
+			models.BusinessStatusActive,
+			userID,
+			models.MembershipStatusActive,
+		).
+		Order("businesses.created_at ASC, businesses.id ASC").
+		Find(&businesses).Error
+	if err != nil {
+		return nil, fmt.Errorf("find businesses for member: %w", err)
+	}
+	return businesses, nil
+}
+
+func (repository *Repository) UpdateBusiness(
+	ctx context.Context,
+	businessID uuid.UUID,
+	updates map[string]any,
+) (*models.Business, error) {
+	result := repository.db.WithContext(ctx).
+		Model(&models.Business{}).
+		Where("id = ?", businessID).
+		Updates(updates)
+	if result.Error != nil {
+		return nil, fmt.Errorf("update business fields: %w", result.Error)
+	}
+	if result.RowsAffected == 0 {
+		return nil, apperrors.NotFound(fmt.Errorf("business not found"))
+	}
+	var business models.Business
+	if err := repository.db.WithContext(ctx).First(&business, "id = ?", businessID).Error; err != nil {
+		return nil, fmt.Errorf("reload updated business: %w", err)
+	}
+	return &business, nil
+}
+
+func (repository *Repository) DeleteBusiness(ctx context.Context, businessID uuid.UUID) error {
+	result := repository.db.WithContext(ctx).Delete(&models.Business{}, "id = ?", businessID)
+	if result.Error != nil {
+		return fmt.Errorf("soft-delete business: %w", result.Error)
+	}
+	if result.RowsAffected == 0 {
+		return apperrors.NotFound(fmt.Errorf("business not found"))
+	}
+	return nil
 }
 
 // CreateOwned persists a business, its default hard pricing limits, and the

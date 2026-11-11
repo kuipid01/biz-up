@@ -1,0 +1,116 @@
+package orders
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/google/uuid"
+	"gorm.io/gorm"
+)
+
+type Repository struct {
+	db *gorm.DB
+}
+
+func NewRepository(db *gorm.DB) *Repository {
+	return &Repository{db: db}
+}
+
+func (r *Repository) CreateOrder(ctx context.Context, order *Order) error {
+	if order.ID == uuid.Nil {
+		order.ID = uuid.New()
+	}
+	for i := range order.Items {
+		if order.Items[i].ID == uuid.Nil {
+			order.Items[i].ID = uuid.New()
+		}
+		order.Items[i].OrderID = order.ID
+	}
+	if err := r.db.WithContext(ctx).Create(order).Error; err != nil {
+		return fmt.Errorf("create order: %w", err)
+	}
+	return nil
+}
+
+func (r *Repository) ListOrders(ctx context.Context, businessID uuid.UUID, filter OrderListFilter) ([]Order, int64, error) {
+	var orders []Order
+	var total int64
+
+	query := r.db.WithContext(ctx).Model(&Order{}).Where("business_id = ?", businessID)
+	if filter.OrderStatus != "" {
+		query = query.Where("order_status = ?", filter.OrderStatus)
+	}
+	if filter.PaymentStatus != "" {
+		query = query.Where("payment_status = ?", filter.PaymentStatus)
+	}
+	if filter.CustomerID != nil && *filter.CustomerID != uuid.Nil {
+		query = query.Where("customer_id = ?", *filter.CustomerID)
+	}
+
+	if err := query.Count(&total).Error; err != nil {
+		return nil, 0, fmt.Errorf("count orders: %w", err)
+	}
+
+	limit := filter.Limit
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 100 {
+		limit = 100
+	}
+
+	err := query.Preload("Items").
+		Order("created_at DESC").
+		Limit(limit).
+		Offset(filter.Offset).
+		Find(&orders).Error
+	if err != nil {
+		return nil, 0, fmt.Errorf("list orders: %w", err)
+	}
+	return orders, total, nil
+}
+
+func (r *Repository) GetOrderByID(ctx context.Context, businessID, orderID uuid.UUID) (*Order, error) {
+	var order Order
+	err := r.db.WithContext(ctx).
+		Preload("Items").
+		Where("id = ? AND business_id = ?", orderID, businessID).
+		First(&order).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, gorm.ErrRecordNotFound
+		}
+		return nil, fmt.Errorf("get order: %w", err)
+	}
+	return &order, nil
+}
+
+func (r *Repository) UpdateOrder(ctx context.Context, order *Order) error {
+	if err := r.db.WithContext(ctx).Save(order).Error; err != nil {
+		return fmt.Errorf("update order: %w", err)
+	}
+	return nil
+}
+
+func (r *Repository) ListOrdersByCustomer(ctx context.Context, businessID, customerID uuid.UUID, limit, offset int) ([]Order, int64, error) {
+	return r.ListOrders(ctx, businessID, OrderListFilter{
+		Limit:      limit,
+		Offset:     offset,
+		CustomerID: &customerID,
+	})
+}
+
+func (r *Repository) DeleteOrder(ctx context.Context, businessID, orderID uuid.UUID) error {
+	result := r.db.WithContext(ctx).
+		Where("id = ? AND business_id = ?", orderID, businessID).
+		Delete(&Order{})
+	if result.Error != nil {
+		return fmt.Errorf("delete order: %w", result.Error)
+	}
+	if result.RowsAffected == 0 {
+		return gorm.ErrRecordNotFound
+	}
+	return nil
+}
+

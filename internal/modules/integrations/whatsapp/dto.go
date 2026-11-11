@@ -1,0 +1,84 @@
+package whatsapp
+
+import (
+	"encoding/json"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+type ConnectTwilioRequest struct {
+	BusinessID     uuid.UUID      `json:"business_id"`
+	AccountSID     string         `json:"account_sid"`
+	AuthToken      string         `json:"auth_token"`
+	PhoneNumber    string         `json:"phone_number"`
+	DisplayName    string         `json:"display_name,omitempty"`
+	IsSandbox      bool           `json:"is_sandbox,omitempty"`
+	WebhookBaseURL string         `json:"webhook_base_url,omitempty"`
+	Metadata       map[string]any `json:"metadata,omitempty"`
+}
+
+type ConnectTwilioResponse struct {
+	ConnectionID uuid.UUID `json:"connection_id"`
+	BusinessID   uuid.UUID `json:"business_id"`
+	Provider     string    `json:"provider"`
+	PhoneNumber  string    `json:"phone_number"`
+	AccountSID   string    `json:"account_sid"`
+	WebhookURL   string    `json:"webhook_url"`
+	Status       string    `json:"status"`
+	IsSandbox    bool      `json:"is_sandbox"`
+	SetupGuide   string    `json:"setup_guide"`
+}
+
+type TwilioStatusResponse struct {
+	IsConnected  bool       `json:"is_connected"`
+	ConnectionID *uuid.UUID `json:"connection_id,omitempty"`
+	PhoneNumber  string     `json:"phone_number,omitempty"`
+	AccountSID   string     `json:"account_sid,omitempty"`
+	WebhookURL   string     `json:"webhook_url,omitempty"`
+	Status       string     `json:"status,omitempty"`
+	IsSandbox    bool       `json:"is_sandbox,omitempty"`
+	CreatedAt    *time.Time `json:"created_at,omitempty"`
+	UpdatedAt    *time.Time `json:"updated_at,omitempty"`
+}
+
+type TestTwilioRequest struct {
+	Recipient string `json:"recipient"`
+}
+
+type SendMessageRequest struct {
+	ConnectionID uuid.UUID `json:"connection_id"`
+	Recipient    string    `json:"recipient"`
+	Text         string    `json:"text,omitempty"`
+	MediaURL     string    `json:"media_url,omitempty"`
+	Caption      string    `json:"caption,omitempty"`
+}
+
+type NormalizedInboundMessage struct {
+	ConnectionID      uuid.UUID       `json:"connection_id"`
+	BusinessID        uuid.UUID       `json:"business_id"`
+	ProviderMessageID string          `json:"provider_message_id"`
+	CustomerID        *uuid.UUID      `json:"customer_id,omitempty"`
+	From              string          `json:"from"`
+	To                string          `json:"to"`
+	Text              string          `json:"text,omitempty"`
+	MediaType         string          `json:"media_type,omitempty"`
+	MediaURL          string          `json:"media_url,omitempty"`
+	Direction         string          `json:"direction"`
+	ReceivedAt        time.Time       `json:"received_at"`
+	RawPayload        json.RawMessage `json:"raw_payload"`
+}
+
+type ProvisionManagedRequest struct {
+	DisplayName string `json:"display_name,omitempty"`
+}
+
+type ProvisionManagedResponse struct {
+	ConnectionID uuid.UUID `json:"connection_id"`
+	BusinessID   uuid.UUID `json:"business_id"`
+	Provider     string    `json:"provider"`
+	PhoneNumber  string    `json:"phone_number"`
+	StoreLink    string    `json:"store_link"`
+	QRCodeURL    string    `json:"qr_code_url,omitempty"`
+	Status       string    `json:"status"`
+}

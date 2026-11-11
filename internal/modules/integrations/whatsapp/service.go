@@ -1,0 +1,742 @@
+package whatsapp
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"gorm.io/gorm"
+
+	"github.com/kuipid01/bizup/internal/database/models"
+	"github.com/kuipid01/bizup/internal/modules/integrations/whatsapp/twilio"
+	apperrors "github.com/kuipid01/bizup/internal/platform/errors"
+)
+
+const (
+	ProviderTwilio       = "twilio"
+	ProviderBizUpManaged = "bizup_managed"
+)
+
+type InboundHook func(ctx context.Context, msg *NormalizedInboundMessage) error
+
+type Repository interface {
+	CreateConnection(ctx context.Context, connection *models.ChannelConnection) error
+	UpdateConnection(ctx context.Context, connection *models.ChannelConnection) error
+	ByBusinessAndProvider(ctx context.Context, businessID uuid.UUID, provider string) (*models.ChannelConnection, error)
+	ListForBusiness(ctx context.Context, businessID uuid.UUID) ([]models.ChannelConnection, error)
+	ByID(ctx context.Context, connectionID uuid.UUID) (*models.ChannelConnection, error)
+	ByPhoneNumber(ctx context.Context, phoneNumber string) (*models.ChannelConnection, error)
+	DeleteConnection(ctx context.Context, connectionID uuid.UUID) error
+	CreateCredential(ctx context.Context, credential *models.ChannelCredential) error
+	UpdateCredential(ctx context.Context, credential *models.ChannelCredential) error
+	GetCredential(ctx context.Context, connectionID uuid.UUID, credentialType models.ChannelCredentialType) (*models.ChannelCredential, error)
+	CreateWebhookEvent(ctx context.Context, event *models.ChannelWebhookEvent) error
+	CreateDelivery(ctx context.Context, delivery *models.ChannelMessageDelivery) error
+	FindWebhookEventByProviderID(ctx context.Context, connectionID uuid.UUID, providerMessageID string) (*models.ChannelWebhookEvent, error)
+}
+
+type Service struct {
+	repository              Repository
+	twilioClient            *twilio.Client
+	inboundHook             InboundHook
+	managedTwilioAccountSID string
+	managedTwilioAuthToken  string
+	managedWhatsAppNumber   string
+	now                     func() time.Time
+}
+
+func NewService(repository Repository) *Service {
+	return &Service{
+		repository:   repository,
+		twilioClient: twilio.NewClient(nil),
+		now:          time.Now,
+	}
+}
+
+func NewServiceWithTwilioClient(repository Repository, client *twilio.Client) *Service {
+	return &Service{
+		repository:   repository,
+		twilioClient: client,
+		now:          time.Now,
+	}
+}
+
+func (s *Service) SetInboundHook(hook InboundHook) {
+	s.inboundHook = hook
+}
+
+func (s *Service) SetManagedConfig(accountSID, authToken, whatsappNumber string) {
+	s.managedTwilioAccountSID = strings.TrimSpace(accountSID)
+	s.managedTwilioAuthToken = strings.TrimSpace(authToken)
+	s.managedWhatsAppNumber = strings.TrimSpace(whatsappNumber)
+}
+
+// ConnectTwilio verifies merchant Twilio credentials with Twilio and saves the connection.
+func (s *Service) ConnectTwilio(ctx context.Context, req ConnectTwilioRequest) (*ConnectTwilioResponse, error) {
+	if req.BusinessID == uuid.Nil {
+		return nil, apperrors.Invalid(fmt.Errorf("business_id is required"))
+	}
+	accountSID := strings.TrimSpace(req.AccountSID)
+	authToken := strings.TrimSpace(req.AuthToken)
+	phoneNumber := strings.TrimSpace(req.PhoneNumber)
+
+	if accountSID == "" {
+		return nil, apperrors.Invalid(fmt.Errorf("account_sid is required"))
+	}
+	if !strings.HasPrefix(accountSID, "AC") {
+		return nil, apperrors.Invalid(fmt.Errorf("invalid account_sid: must begin with 'AC'"))
+	}
+	if authToken == "" {
+		return nil, apperrors.Invalid(fmt.Errorf("auth_token is required"))
+	}
+	if phoneNumber == "" {
+		return nil, apperrors.Invalid(fmt.Errorf("phone_number is required"))
+	}
+
+	// Step 1: Live verification of credentials with Twilio API
+	_, err := s.twilioClient.VerifyCredentials(ctx, accountSID, authToken)
+	if err != nil {
+		return nil, apperrors.Invalid(fmt.Errorf("could not verify twilio credentials: %w", err))
+	}
+
+	cleanNumber := twilio.CleanWhatsAppNumber(phoneNumber)
+	displayName := strings.TrimSpace(req.DisplayName)
+	if displayName == "" {
+		displayName = "WhatsApp (" + cleanNumber + ")"
+	}
+
+	connectionID := uuid.New()
+	webhookBase := strings.TrimRight(strings.TrimSpace(req.WebhookBaseURL), "/")
+	if webhookBase == "" {
+		webhookBase = "/api/v1/integrations/whatsapp/webhook"
+	} else {
+		webhookBase = webhookBase + "/api/v1/integrations/whatsapp/webhook"
+	}
+	webhookURL := fmt.Sprintf("%s/%s", webhookBase, connectionID.String())
+
+	metaMap := req.Metadata
+	if metaMap == nil {
+		metaMap = make(map[string]any)
+	}
+	metaMap["is_sandbox"] = req.IsSandbox
+	metadataBytes, _ := json.Marshal(metaMap)
+
+	// Step 2: Check if existing connection exists for this business
+	existingConn, _ := s.repository.ByBusinessAndProvider(ctx, req.BusinessID, ProviderTwilio)
+	var conn *models.ChannelConnection
+
+	if existingConn != nil {
+		conn = existingConn
+		conn.PhoneNumber = cleanNumber
+		conn.BusinessAccountID = accountSID
+		conn.DisplayName = displayName
+		conn.WebhookURL = webhookURL
+		conn.Status = models.ChannelConnectionStatusConnected
+		conn.Metadata = models.JSONB(metadataBytes)
+		if err := s.repository.UpdateConnection(ctx, conn); err != nil {
+			return nil, fmt.Errorf("update connection: %w", err)
+		}
+		connectionID = conn.ID
+	} else {
+		conn = &models.ChannelConnection{
+			ID:                connectionID,
+			BusinessID:        req.BusinessID,
+			ChannelType:       models.ChannelTypeWhatsApp,
+			Provider:          ProviderTwilio,
+			PhoneNumber:       cleanNumber,
+			BusinessAccountID: accountSID,
+			WebhookURL:        webhookURL,
+			DisplayName:       displayName,
+			Status:            models.ChannelConnectionStatusConnected,
+			Metadata:          models.JSONB(metadataBytes),
+		}
+		if err := s.repository.CreateConnection(ctx, conn); err != nil {
+			return nil, fmt.Errorf("create connection: %w", err)
+		}
+	}
+
+	// Step 3: Save credentials
+	last4 := ""
+	if len(authToken) >= 4 {
+		last4 = authToken[len(authToken)-4:]
+	}
+
+	cred, _ := s.repository.GetCredential(ctx, conn.ID, models.ChannelCredentialTypeAPIKey)
+	if cred != nil {
+		cred.ValueEncrypted = authToken
+		cred.Last4 = last4
+		if err := s.repository.UpdateCredential(ctx, cred); err != nil {
+			return nil, fmt.Errorf("update twilio credential: %w", err)
+		}
+	} else {
+		if err := s.repository.CreateCredential(ctx, &models.ChannelCredential{
+			ConnectionID:   conn.ID,
+			CredentialType: models.ChannelCredentialTypeAPIKey,
+			ValueEncrypted: authToken,
+			Last4:          last4,
+		}); err != nil {
+			return nil, fmt.Errorf("store twilio credential: %w", err)
+		}
+	}
+
+	setupGuide := fmt.Sprintf(
+		"Paste this Webhook URL into your Twilio Console under WhatsApp Sender settings for %s:\n%s",
+		cleanNumber,
+		webhookURL,
+	)
+
+	return &ConnectTwilioResponse{
+		ConnectionID: conn.ID,
+		BusinessID:   conn.BusinessID,
+		Provider:     conn.Provider,
+		PhoneNumber:  conn.PhoneNumber,
+		AccountSID:   conn.BusinessAccountID,
+		WebhookURL:   conn.WebhookURL,
+		Status:       string(conn.Status),
+		IsSandbox:    req.IsSandbox,
+		SetupGuide:   setupGuide,
+	}, nil
+}
+
+// GetTwilioStatus returns the current business Twilio WhatsApp connection status.
+func (s *Service) GetTwilioStatus(ctx context.Context, businessID uuid.UUID) (*TwilioStatusResponse, error) {
+	if businessID == uuid.Nil {
+		return nil, apperrors.Invalid(fmt.Errorf("business_id is required"))
+	}
+
+	conn, err := s.repository.ByBusinessAndProvider(ctx, businessID, ProviderTwilio)
+	if err != nil {
+		return nil, err
+	}
+	if conn == nil {
+		return &TwilioStatusResponse{IsConnected: false}, nil
+	}
+
+	var metaMap map[string]any
+	_ = json.Unmarshal([]byte(conn.Metadata), &metaMap)
+	isSandbox, _ := metaMap["is_sandbox"].(bool)
+
+	return &TwilioStatusResponse{
+		IsConnected:  conn.Status == models.ChannelConnectionStatusConnected,
+		ConnectionID: &conn.ID,
+		PhoneNumber:  conn.PhoneNumber,
+		AccountSID:   conn.BusinessAccountID,
+		WebhookURL:   conn.WebhookURL,
+		Status:       string(conn.Status),
+		IsSandbox:    isSandbox,
+		CreatedAt:    &conn.CreatedAt,
+		UpdatedAt:    &conn.UpdatedAt,
+	}, nil
+}
+
+// TestTwilioConnection sends a live test WhatsApp ping to verify outbound messaging.
+func (s *Service) TestTwilioConnection(ctx context.Context, businessID uuid.UUID, recipient string) (*models.ChannelMessageDelivery, error) {
+	if businessID == uuid.Nil {
+		return nil, apperrors.Invalid(fmt.Errorf("business_id is required"))
+	}
+	if strings.TrimSpace(recipient) == "" {
+		return nil, apperrors.Invalid(fmt.Errorf("recipient phone number is required"))
+	}
+
+	conn, err := s.repository.ByBusinessAndProvider(ctx, businessID, ProviderTwilio)
+	if err != nil {
+		return nil, err
+	}
+	if conn == nil || conn.Status != models.ChannelConnectionStatusConnected {
+		return nil, apperrors.Conflict(fmt.Errorf("no active twilio whatsapp connection found for this business"))
+	}
+
+	return s.SendMessage(ctx, SendMessageRequest{
+		ConnectionID: conn.ID,
+		Recipient:    recipient,
+		Text:         "Hello from BizUp! Your Twilio WhatsApp integration is verified and working.",
+	})
+}
+
+// DisconnectTwilio removes the business's Twilio connection.
+func (s *Service) DisconnectTwilio(ctx context.Context, businessID uuid.UUID) error {
+	if businessID == uuid.Nil {
+		return apperrors.Invalid(fmt.Errorf("business_id is required"))
+	}
+
+	conn, err := s.repository.ByBusinessAndProvider(ctx, businessID, ProviderTwilio)
+	if err != nil {
+		return err
+	}
+	if conn == nil {
+		return nil
+	}
+
+	return s.repository.DeleteConnection(ctx, conn.ID)
+}
+
+func extractBusinessRef(text string) (uuid.UUID, bool) {
+	lower := strings.ToLower(text)
+	idx := strings.Index(lower, "ref:")
+	if idx == -1 {
+		return uuid.Nil, false
+	}
+	sub := text[idx+4:]
+	sub = strings.TrimPrefix(sub, "b_")
+	end := strings.IndexAny(sub, "] ,;\n\r\t")
+	var rawID string
+	if end != -1 {
+		rawID = sub[:end]
+	} else {
+		rawID = sub
+	}
+	parsed, err := uuid.Parse(strings.TrimSpace(rawID))
+	if err == nil && parsed != uuid.Nil {
+		return parsed, true
+	}
+	return uuid.Nil, false
+}
+
+// ProvisionManagedNumber assigns/activates a BizUp-managed WhatsApp number for the business (Option 2).
+func (s *Service) ProvisionManagedNumber(ctx context.Context, businessID uuid.UUID, displayName string) (*ProvisionManagedResponse, error) {
+	if businessID == uuid.Nil {
+		return nil, apperrors.Invalid(fmt.Errorf("business_id is required"))
+	}
+
+	phone := s.managedWhatsAppNumber
+	if phone == "" {
+		phone = "+2348000BIZUP"
+	}
+
+	cleanNumber := twilio.CleanWhatsAppNumber(phone)
+	name := strings.TrimSpace(displayName)
+	if name == "" {
+		name = "BizUp Store"
+	}
+
+	welcomeText := fmt.Sprintf("Hi, I want to order from %s [ref:%s]", name, businessID.String())
+	linkDigits := strings.TrimPrefix(cleanNumber, "+")
+	storeLink := fmt.Sprintf("https://wa.me/%s?text=%s", linkDigits, url.QueryEscape(welcomeText))
+	qrCodeURL := fmt.Sprintf("https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=%s", url.QueryEscape(storeLink))
+
+	metaMap := map[string]any{
+		"is_managed":  true,
+		"store_link":  storeLink,
+		"qr_code_url": qrCodeURL,
+	}
+	metaBytes, _ := json.Marshal(metaMap)
+
+	existingConn, _ := s.repository.ByBusinessAndProvider(ctx, businessID, ProviderBizUpManaged)
+	var conn *models.ChannelConnection
+
+	if existingConn != nil {
+		conn = existingConn
+		conn.PhoneNumber = cleanNumber
+		conn.DisplayName = name
+		conn.Status = models.ChannelConnectionStatusConnected
+		conn.Metadata = models.JSONB(metaBytes)
+		if err := s.repository.UpdateConnection(ctx, conn); err != nil {
+			return nil, fmt.Errorf("update managed connection: %w", err)
+		}
+	} else {
+		conn = &models.ChannelConnection{
+			ID:          uuid.New(),
+			BusinessID:  businessID,
+			ChannelType: models.ChannelTypeWhatsApp,
+			Provider:    ProviderBizUpManaged,
+			PhoneNumber: cleanNumber,
+			DisplayName: name,
+			Status:      models.ChannelConnectionStatusConnected,
+			Metadata:    models.JSONB(metaBytes),
+		}
+		if err := s.repository.CreateConnection(ctx, conn); err != nil {
+			return nil, fmt.Errorf("create managed connection: %w", err)
+		}
+	}
+
+	return &ProvisionManagedResponse{
+		ConnectionID: conn.ID,
+		BusinessID:   conn.BusinessID,
+		Provider:     conn.Provider,
+		PhoneNumber:  conn.PhoneNumber,
+		StoreLink:    storeLink,
+		QRCodeURL:    qrCodeURL,
+		Status:       string(conn.Status),
+	}, nil
+}
+
+// SendMessage sends an outbound WhatsApp text or media message through Twilio or BizUp Managed.
+func (s *Service) SendMessage(ctx context.Context, req SendMessageRequest) (*models.ChannelMessageDelivery, error) {
+	if req.ConnectionID == uuid.Nil {
+		return nil, apperrors.Invalid(fmt.Errorf("connection_id is required"))
+	}
+	if strings.TrimSpace(req.Recipient) == "" {
+		return nil, apperrors.Invalid(fmt.Errorf("recipient is required"))
+	}
+	if strings.TrimSpace(req.Text) == "" && strings.TrimSpace(req.MediaURL) == "" {
+		return nil, apperrors.Invalid(fmt.Errorf("text or media_url is required"))
+	}
+
+	connection, err := s.repository.ByID(ctx, req.ConnectionID)
+	if err != nil {
+		return nil, err
+	}
+	if connection == nil {
+		return nil, apperrors.NotFound(fmt.Errorf("connection not found"))
+	}
+	if connection.Status != models.ChannelConnectionStatusConnected {
+		return nil, apperrors.Conflict(fmt.Errorf("whatsapp connection is not active"))
+	}
+
+	var accountSID, authToken string
+	if connection.Provider == ProviderBizUpManaged {
+		accountSID = s.managedTwilioAccountSID
+		authToken = s.managedTwilioAuthToken
+	} else {
+		credential, err := s.repository.GetCredential(ctx, req.ConnectionID, models.ChannelCredentialTypeAPIKey)
+		if err != nil {
+			return nil, fmt.Errorf("retrieve twilio credential: %w", err)
+		}
+		accountSID = connection.BusinessAccountID
+		authToken = credential.ValueEncrypted
+	}
+
+	body := strings.TrimSpace(req.Text)
+	if body == "" {
+		body = strings.TrimSpace(req.Caption)
+	}
+
+	providerMessageID := ""
+	if accountSID != "" && authToken != "" && s.twilioClient != nil {
+		twilioResp, err := s.twilioClient.SendWhatsAppMessage(ctx, twilio.SendMessageInput{
+			AccountSID: accountSID,
+			AuthToken:  authToken,
+			From:       connection.PhoneNumber,
+			To:         req.Recipient,
+			Body:       body,
+			MediaURL:   strings.TrimSpace(req.MediaURL),
+		})
+		if err != nil {
+			return nil, fmt.Errorf("send message via twilio: %w", err)
+		}
+		providerMessageID = twilioResp.SID
+	} else {
+		// Generated message ID for managed simulator / dev mode
+		providerMessageID = fmt.Sprintf("SM%s", strings.ReplaceAll(uuid.New().String(), "-", "")[:24])
+	}
+
+	delivery := &models.ChannelMessageDelivery{
+		ConnectionID:      connection.ID,
+		BusinessID:        connection.BusinessID,
+		Direction:         models.ChannelMessageDirectionOutbound,
+		Recipient:         twilio.CleanWhatsAppNumber(req.Recipient),
+		Text:              body,
+		MediaURL:          strings.TrimSpace(req.MediaURL),
+		Caption:           strings.TrimSpace(req.Caption),
+		ProviderMessageID: providerMessageID,
+		Status:            models.ChannelMessageDeliveryStatusSent,
+	}
+
+	if err := s.repository.CreateDelivery(ctx, delivery); err != nil {
+		return nil, fmt.Errorf("record message delivery: %w", err)
+	}
+
+	return delivery, nil
+}
+
+// ProcessTwilioWebhook verifies and processes an incoming Twilio WhatsApp message.
+func (s *Service) ProcessTwilioWebhook(
+	ctx context.Context,
+	connectionID uuid.UUID,
+	fullURL string,
+	formData map[string]string,
+	signature string,
+) (*NormalizedInboundMessage, error) {
+	var connection *models.ChannelConnection
+	if connectionID != uuid.Nil {
+		var err error
+		connection, err = s.repository.ByID(ctx, connectionID)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		// 1. Check if the message contains an explicit business ref (e.g. from wa.me link)
+		if refID, ok := extractBusinessRef(formData["Body"]); ok {
+			conn, err := s.repository.ByBusinessAndProvider(ctx, refID, ProviderBizUpManaged)
+			if err == nil && conn != nil {
+				connection = conn
+			}
+		}
+
+		// 2. Fall back to matching by destination phone number
+		if connection == nil {
+			toNum := twilio.CleanWhatsAppNumber(formData["To"])
+			if toNum != "" {
+				var err error
+				connection, err = s.repository.ByPhoneNumber(ctx, toNum)
+				if err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+	if connection == nil {
+		return nil, apperrors.NotFound(fmt.Errorf("connection not found"))
+	}
+
+	// Validate Twilio signature
+	if signature != "" {
+		secret := ""
+		if connection.Provider == ProviderBizUpManaged {
+			secret = s.managedTwilioAuthToken
+		} else {
+			cred, err := s.repository.GetCredential(ctx, connection.ID, models.ChannelCredentialTypeAPIKey)
+			if err == nil && cred != nil {
+				secret = cred.ValueEncrypted
+			}
+		}
+		if secret != "" {
+			if !twilio.ValidateSignature(fullURL, formData, signature, secret) {
+				return nil, apperrors.Invalid(fmt.Errorf("invalid twilio webhook signature"))
+			}
+		}
+	}
+
+	providerMessageID := formData["MessageSid"]
+	if providerMessageID == "" {
+		providerMessageID = formData["SmsSid"]
+	}
+	if providerMessageID == "" {
+		return nil, apperrors.Invalid(fmt.Errorf("webhook payload missing MessageSid"))
+	}
+
+	// Deduplication
+	existing, err := s.repository.FindWebhookEventByProviderID(ctx, connection.ID, providerMessageID)
+	if err == nil && existing != nil {
+		return nil, nil // Already processed
+	}
+
+	rawPayload, _ := json.Marshal(formData)
+	event := &models.ChannelWebhookEvent{
+		ConnectionID:      connection.ID,
+		Provider:          connection.Provider,
+		ProviderEventType: "incoming_message",
+		ProviderMessageID: providerMessageID,
+		SignatureValid:    true,
+		Status:            models.ChannelWebhookEventStatusProcessed,
+		RawPayload:        models.JSONB(rawPayload),
+	}
+	if err := s.repository.CreateWebhookEvent(ctx, event); err != nil {
+		return nil, fmt.Errorf("record webhook event: %w", err)
+	}
+
+	fromNum := twilio.CleanWhatsAppNumber(formData["From"])
+	toNum := twilio.CleanWhatsAppNumber(formData["To"])
+	text := formData["Body"]
+	mediaURL := formData["MediaUrl0"]
+	mediaType := formData["MediaContentType0"]
+
+	delivery := &models.ChannelMessageDelivery{
+		ConnectionID:      connection.ID,
+		BusinessID:        connection.BusinessID,
+		Direction:         models.ChannelMessageDirectionInbound,
+		Recipient:         toNum,
+		Text:              text,
+		MediaURL:          mediaURL,
+		MediaType:         mediaType,
+		ProviderMessageID: providerMessageID,
+		Status:            models.ChannelMessageDeliveryStatusDelivered,
+	}
+	_ = s.repository.CreateDelivery(ctx, delivery)
+
+	inboundMsg := &NormalizedInboundMessage{
+		ConnectionID:      connection.ID,
+		BusinessID:        connection.BusinessID,
+		ProviderMessageID: providerMessageID,
+		From:              fromNum,
+		To:                toNum,
+		Text:              text,
+		MediaType:         mediaType,
+		MediaURL:          mediaURL,
+		Direction:         "inbound",
+		ReceivedAt:        s.now().UTC(),
+		RawPayload:        rawPayload,
+	}
+
+	if s.inboundHook != nil {
+		_ = s.inboundHook(ctx, inboundMsg)
+	}
+
+	return inboundMsg, nil
+}
+
+// Status returns WhatsApp connections for a business.
+func (s *Service) Status(ctx context.Context, businessID uuid.UUID) ([]models.ChannelConnection, error) {
+	if businessID == uuid.Nil {
+		return nil, apperrors.Invalid(fmt.Errorf("business_id is required"))
+	}
+	return s.repository.ListForBusiness(ctx, businessID)
+}
+
+// DeleteConnection removes a WhatsApp connection.
+func (s *Service) DeleteConnection(ctx context.Context, businessID, connectionID uuid.UUID) error {
+	if businessID == uuid.Nil || connectionID == uuid.Nil {
+		return apperrors.Invalid(fmt.Errorf("business_id and connection_id are required"))
+	}
+	connection, err := s.repository.ByID(ctx, connectionID)
+	if err != nil {
+		return err
+	}
+	if connection == nil {
+		return apperrors.NotFound(fmt.Errorf("connection not found"))
+	}
+	if connection.BusinessID != businessID {
+		return apperrors.Forbidden(fmt.Errorf("connection does not belong to this business"))
+	}
+	return s.repository.DeleteConnection(ctx, connectionID)
+}
+
+// --- GORM Repository Implementation ---
+
+type GormRepository struct {
+	db *gorm.DB
+}
+
+func NewRepository(db *gorm.DB) *GormRepository {
+	return &GormRepository{db: db}
+}
+
+func (r *GormRepository) CreateConnection(ctx context.Context, connection *models.ChannelConnection) error {
+	if err := r.db.WithContext(ctx).Create(connection).Error; err != nil {
+		return fmt.Errorf("create channel connection: %w", err)
+	}
+	return nil
+}
+
+func (r *GormRepository) UpdateConnection(ctx context.Context, connection *models.ChannelConnection) error {
+	if err := r.db.WithContext(ctx).Save(connection).Error; err != nil {
+		return fmt.Errorf("update channel connection: %w", err)
+	}
+	return nil
+}
+
+func (r *GormRepository) ByBusinessAndProvider(ctx context.Context, businessID uuid.UUID, provider string) (*models.ChannelConnection, error) {
+	var connection models.ChannelConnection
+	err := r.db.WithContext(ctx).
+		Where("business_id = ? AND provider = ?", businessID, provider).
+		First(&connection).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("load connection: %w", err)
+	}
+	return &connection, nil
+}
+
+func (r *GormRepository) ListForBusiness(ctx context.Context, businessID uuid.UUID) ([]models.ChannelConnection, error) {
+	var connections []models.ChannelConnection
+	err := r.db.WithContext(ctx).
+		Where("business_id = ?", businessID).
+		Order("created_at DESC").
+		Find(&connections).Error
+	if err != nil {
+		return nil, fmt.Errorf("list connections: %w", err)
+	}
+	return connections, nil
+}
+
+func (r *GormRepository) ByID(ctx context.Context, connectionID uuid.UUID) (*models.ChannelConnection, error) {
+	var connection models.ChannelConnection
+	err := r.db.WithContext(ctx).First(&connection, "id = ?", connectionID).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("load connection: %w", err)
+	}
+	return &connection, nil
+}
+
+func (r *GormRepository) ByPhoneNumber(ctx context.Context, phoneNumber string) (*models.ChannelConnection, error) {
+	var connection models.ChannelConnection
+	clean := strings.TrimPrefix(strings.TrimSpace(phoneNumber), "+")
+	withPlus := "+" + clean
+	err := r.db.WithContext(ctx).
+		Where("(phone_number = ? OR phone_number = ? OR phone_number = ?) AND status = ?", phoneNumber, clean, withPlus, models.ChannelConnectionStatusConnected).
+		First(&connection).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("load connection by phone: %w", err)
+	}
+	return &connection, nil
+}
+
+func (r *GormRepository) DeleteConnection(ctx context.Context, connectionID uuid.UUID) error {
+	result := r.db.WithContext(ctx).Delete(&models.ChannelConnection{}, "id = ?", connectionID)
+	if result.Error != nil {
+		return fmt.Errorf("delete connection: %w", result.Error)
+	}
+	if result.RowsAffected == 0 {
+		return apperrors.NotFound(fmt.Errorf("connection not found"))
+	}
+	return nil
+}
+
+func (r *GormRepository) CreateCredential(ctx context.Context, credential *models.ChannelCredential) error {
+	if err := r.db.WithContext(ctx).Create(credential).Error; err != nil {
+		return fmt.Errorf("create credential: %w", err)
+	}
+	return nil
+}
+
+func (r *GormRepository) UpdateCredential(ctx context.Context, credential *models.ChannelCredential) error {
+	if err := r.db.WithContext(ctx).Save(credential).Error; err != nil {
+		return fmt.Errorf("update credential: %w", err)
+	}
+	return nil
+}
+
+func (r *GormRepository) GetCredential(ctx context.Context, connectionID uuid.UUID, credentialType models.ChannelCredentialType) (*models.ChannelCredential, error) {
+	var credential models.ChannelCredential
+	err := r.db.WithContext(ctx).
+		Where("connection_id = ? AND credential_type = ?", connectionID, credentialType).
+		First(&credential).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, apperrors.NotFound(fmt.Errorf("credential not found"))
+		}
+		return nil, fmt.Errorf("load credential: %w", err)
+	}
+	return &credential, nil
+}
+
+func (r *GormRepository) CreateWebhookEvent(ctx context.Context, event *models.ChannelWebhookEvent) error {
+	if err := r.db.WithContext(ctx).Create(event).Error; err != nil {
+		return fmt.Errorf("create webhook event: %w", err)
+	}
+	return nil
+}
+
+func (r *GormRepository) CreateDelivery(ctx context.Context, delivery *models.ChannelMessageDelivery) error {
+	if err := r.db.WithContext(ctx).Create(delivery).Error; err != nil {
+		return fmt.Errorf("create delivery: %w", err)
+	}
+	return nil
+}
+
+func (r *GormRepository) FindWebhookEventByProviderID(ctx context.Context, connectionID uuid.UUID, providerMessageID string) (*models.ChannelWebhookEvent, error) {
+	var event models.ChannelWebhookEvent
+	err := r.db.WithContext(ctx).
+		Where("connection_id = ? AND provider_message_id = ?", connectionID, providerMessageID).
+		First(&event).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("load webhook event: %w", err)
+	}
+	return &event, nil
+}

@@ -353,6 +353,7 @@ func (repository *Repository) CreateProduct(
 			{ProductID: &product.ID, FieldKey: "title", Source: "merchant_input", NewValue: jsonValue(product.Title), ReviewStatus: "not_required", ActorUserID: &actorUserID},
 			{ProductID: &product.ID, FieldKey: "description", Source: "merchant_input", NewValue: jsonValue(product.Description), ReviewStatus: "not_required", ActorUserID: &actorUserID},
 			{ProductID: &product.ID, FieldKey: "attributes", Source: "merchant_input", NewValue: product.Attributes, ReviewStatus: "not_required", ActorUserID: &actorUserID},
+			{ProductID: &product.ID, FieldKey: "images", Source: "merchant_input", NewValue: product.Images, ReviewStatus: "not_required", ActorUserID: &actorUserID},
 		}
 		for index := range product.Variants {
 			variant := &product.Variants[index]
@@ -372,6 +373,10 @@ func (repository *Repository) CreateProduct(
 				models.ProductDataProvenance{
 					ProductVariantID: &variant.ID, FieldKey: "attributes", Source: "merchant_input",
 					NewValue: variant.Attributes, ReviewStatus: "not_required", ActorUserID: &actorUserID,
+				},
+				models.ProductDataProvenance{
+					ProductVariantID: &variant.ID, FieldKey: "images", Source: "merchant_input",
+					NewValue: variant.Images, ReviewStatus: "not_required", ActorUserID: &actorUserID,
 				},
 			)
 		}
@@ -451,6 +456,8 @@ func (repository *Repository) UpdateProduct(
 				previous = product.Status
 			case "attributes":
 				previous = product.Attributes
+			case "images":
+				previous = product.Images
 			default:
 				return fmt.Errorf("unsupported product update field %q", field)
 			}
@@ -474,6 +481,51 @@ func (repository *Repository) UpdateProduct(
 	return repository.ProductByID(ctx, businessID, productID)
 }
 
+// CreateProductVariant adds one variant to an existing product and records
+// provenance for its merchant-editable fields.
+func (repository *Repository) CreateProductVariant(
+	ctx context.Context,
+	variant *models.ProductVariant,
+	actorUserID uuid.UUID,
+) error {
+	return repository.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(variant).Error; err != nil {
+			if errors.Is(err, gorm.ErrDuplicatedKey) {
+				return apperrors.Conflict(fmt.Errorf("variant SKU already exists"))
+			}
+			return fmt.Errorf("create product variant: %w", err)
+		}
+		provenance := []models.ProductDataProvenance{
+			{ProductVariantID: &variant.ID, FieldKey: "sku", Source: "merchant_input", NewValue: jsonValue(variant.SKU), ReviewStatus: "not_required", ActorUserID: &actorUserID},
+			{ProductVariantID: &variant.ID, FieldKey: "normal_price_minor", Source: "merchant_input", NewValue: jsonValue(variant.NormalPriceMinor), ReviewStatus: "not_required", ActorUserID: &actorUserID},
+			{ProductVariantID: &variant.ID, FieldKey: "options", Source: "merchant_input", NewValue: variant.Options, ReviewStatus: "not_required", ActorUserID: &actorUserID},
+			{ProductVariantID: &variant.ID, FieldKey: "attributes", Source: "merchant_input", NewValue: variant.Attributes, ReviewStatus: "not_required", ActorUserID: &actorUserID},
+			{ProductVariantID: &variant.ID, FieldKey: "images", Source: "merchant_input", NewValue: variant.Images, ReviewStatus: "not_required", ActorUserID: &actorUserID},
+		}
+		if err := tx.Create(&provenance).Error; err != nil {
+			return fmt.Errorf("record product variant provenance: %w", err)
+		}
+		return nil
+	})
+}
+
+// DeleteProductVariant soft-deletes one variant within the business scope.
+func (repository *Repository) DeleteProductVariant(
+	ctx context.Context,
+	businessID, productID, variantID uuid.UUID,
+) error {
+	result := repository.db.WithContext(ctx).
+		Where("business_id = ? AND product_id = ? AND id = ?", businessID, productID, variantID).
+		Delete(&models.ProductVariant{})
+	if result.Error != nil {
+		return fmt.Errorf("delete product variant: %w", result.Error)
+	}
+	if result.RowsAffected == 0 {
+		return apperrors.NotFound(fmt.Errorf("product variant not found"))
+	}
+	return nil
+}
+
 // jsonValue converts one changed field into a JSON provenance snapshot.
 func jsonValue(value any) models.JSONB {
 	data, _ := json.Marshal(value)
@@ -495,6 +547,70 @@ func (repository *Repository) DeleteProduct(
 		return apperrors.NotFound(fmt.Errorf("product not found"))
 	}
 	return nil
+}
+
+// UpdateProductVariant changes one variant owned by the business and records
+// provenance for every changed field. It returns the refreshed product.
+func (repository *Repository) UpdateProductVariant(
+	ctx context.Context,
+	businessID uuid.UUID,
+	productID uuid.UUID,
+	variantID uuid.UUID,
+	actorUserID uuid.UUID,
+	updates map[string]any,
+) (*models.Product, error) {
+	err := repository.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var variant models.ProductVariant
+		if err := tx.
+			Where("business_id = ? AND product_id = ? AND id = ?", businessID, productID, variantID).
+			First(&variant).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return apperrors.NotFound(fmt.Errorf("product variant not found"))
+			}
+			return fmt.Errorf("load product variant before update: %w", err)
+		}
+		provenance := make([]models.ProductDataProvenance, 0, len(updates))
+		for field, next := range updates {
+			var previous any
+			switch field {
+			case "sku":
+				previous = variant.SKU
+			case "barcode":
+				previous = variant.Barcode
+			case "normal_price_minor":
+				previous = variant.NormalPriceMinor
+			case "status":
+				previous = variant.Status
+			case "options":
+				previous = variant.Options
+			case "attributes":
+				previous = variant.Attributes
+			case "images":
+				previous = variant.Images
+			default:
+				return fmt.Errorf("unsupported product variant update field %q", field)
+			}
+			provenance = append(provenance, models.ProductDataProvenance{
+				ProductVariantID: &variant.ID, FieldKey: field, Source: "merchant_input",
+				PreviousValue: jsonValue(previous), NewValue: jsonValue(next),
+				ReviewStatus: "not_required", ActorUserID: &actorUserID,
+			})
+		}
+		if err := tx.Model(&variant).Updates(updates).Error; err != nil {
+			if errors.Is(err, gorm.ErrDuplicatedKey) {
+				return apperrors.Conflict(fmt.Errorf("variant SKU already exists"))
+			}
+			return fmt.Errorf("update product variant: %w", err)
+		}
+		if err := tx.Create(&provenance).Error; err != nil {
+			return fmt.Errorf("record product variant update provenance: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return repository.ProductByID(ctx, businessID, productID)
 }
 
 // SchemaAttribute describes one dynamic field accepted by a published schema.

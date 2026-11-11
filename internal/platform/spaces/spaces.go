@@ -1,0 +1,103 @@
+package spaces
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"strings"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/google/uuid"
+)
+
+// Config describes a DigitalOcean Spaces bucket and its public URL.
+type Config struct {
+	Key         string
+	Secret      string
+	Region      string
+	Bucket      string
+	Endpoint    string
+	CDNEndpoint string
+	Prefix      string
+}
+
+// Store uploads public catalogue images to a DigitalOcean Spaces bucket.
+type Store struct {
+	client     *s3.Client
+	bucket     string
+	prefix     string
+	publicBase string
+}
+
+// New returns nil when Spaces is not configured, so image uploads can be
+// disabled without preventing the API from starting.
+func New(cfg Config) (*Store, error) {
+	configured := cfg.Key != "" || cfg.Secret != "" || cfg.Bucket != "" || cfg.Region != ""
+	if !configured {
+		return nil, nil
+	}
+	if cfg.Key == "" || cfg.Secret == "" || cfg.Bucket == "" || cfg.Region == "" {
+		return nil, fmt.Errorf("DO_SPACES_KEY, DO_SPACES_SECRET, DO_SPACES_REGION, and DO_SPACES_BUCKET must all be set")
+	}
+
+	endpoint := strings.TrimSpace(cfg.Endpoint)
+	if endpoint == "" {
+		endpoint = fmt.Sprintf("https://%s.digitaloceanspaces.com", cfg.Region)
+	}
+	endpoint = strings.TrimRight(endpoint, "/")
+	if !strings.HasPrefix(endpoint, "http://") && !strings.HasPrefix(endpoint, "https://") {
+		endpoint = "https://" + endpoint
+	}
+
+	publicBase := strings.TrimRight(strings.TrimSpace(cfg.CDNEndpoint), "/")
+	if publicBase == "" {
+		publicBase = fmt.Sprintf("https://%s.%s.digitaloceanspaces.com", cfg.Bucket, cfg.Region)
+	}
+	if !strings.HasPrefix(publicBase, "http://") && !strings.HasPrefix(publicBase, "https://") {
+		publicBase = "https://" + publicBase
+	}
+
+	client := s3.New(s3.Options{
+		Region:       cfg.Region,
+		Credentials:  credentials.NewStaticCredentialsProvider(cfg.Key, cfg.Secret, ""),
+		BaseEndpoint: aws.String(endpoint),
+	})
+
+	return &Store{
+		client:     client,
+		bucket:     cfg.Bucket,
+		prefix:     strings.Trim(cfg.Prefix, "/"),
+		publicBase: publicBase,
+	}, nil
+}
+
+// Upload stores image bytes under a business-scoped key and returns the public
+// URL. Objects are immutable and cached for a year.
+func (store *Store) Upload(
+	ctx context.Context,
+	businessID uuid.UUID,
+	data []byte,
+	contentType string,
+	extension string,
+) (string, error) {
+	key := fmt.Sprintf("businesses/%s/products/%s%s", businessID, uuid.NewString(), extension)
+	if store.prefix != "" {
+		key = store.prefix + "/" + key
+	}
+
+	_, err := store.client.PutObject(ctx, &s3.PutObjectInput{
+		Bucket:       aws.String(store.bucket),
+		Key:          aws.String(key),
+		Body:         bytes.NewReader(data),
+		ContentType:  aws.String(contentType),
+		CacheControl: aws.String("public, max-age=31536000, immutable"),
+		ACL:          types.ObjectCannedACLPublicRead,
+	})
+	if err != nil {
+		return "", fmt.Errorf("upload image to spaces: %w", err)
+	}
+	return store.publicBase + "/" + key, nil
+}
