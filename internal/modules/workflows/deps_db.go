@@ -312,10 +312,26 @@ func (d *DBDeps) connectedProviders(ctx context.Context, businessID uuid.UUID) (
 	return providers, nil
 }
 
+// providerConfigMap merges the platform-held credentials with whatever the
+// business saved. Platform keys come first so a merchant who configured their
+// own account keeps using it, and empty saved strings never blank a key out.
 func providerConfigMap(provider Provider) map[string]any {
 	config := map[string]any{}
+	if platform, ok := platformProviderCredentials(provider.Slug); ok {
+		for key, value := range platform {
+			config[key] = value
+		}
+	}
 	if len(provider.Config) > 0 {
-		_ = json.Unmarshal(provider.Config, &config)
+		stored := map[string]any{}
+		if err := json.Unmarshal(provider.Config, &stored); err == nil {
+			for key, value := range stored {
+				if text, isText := value.(string); isText && strings.TrimSpace(text) == "" {
+					continue
+				}
+				config[key] = value
+			}
+		}
 	}
 	return config
 }

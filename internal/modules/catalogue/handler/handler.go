@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/google/uuid"
@@ -44,6 +45,37 @@ func (handler *Handler) UploadImage(c fiber.Ctx) error {
 // UploadVideo stores a product or variant video and returns its public URL.
 func (handler *Handler) UploadVideo(c fiber.Ctx) error {
 	return handler.upload(c, media.Video)
+}
+
+// DeleteMedia removes an upload that never made it onto a product, so a failed
+// save does not leave paid-for assets behind.
+func (handler *Handler) DeleteMedia(c fiber.Ctx) error {
+	businessID, ok := c.Locals("business_id").(uuid.UUID)
+	if !ok {
+		return apperrors.Unauthenticated(nil)
+	}
+	var in struct {
+		URL string `json:"url"`
+	}
+	if err := c.Bind().JSON(&in); err != nil {
+		return apperrors.Invalid(fmt.Errorf("a media url is required"))
+	}
+	target := strings.TrimSpace(in.URL)
+	if target == "" {
+		return apperrors.Invalid(fmt.Errorf("a media url is required"))
+	}
+	// Only assets this business uploaded may be removed.
+	if !strings.Contains(target, "/businesses/"+businessID.String()+"/") {
+		return apperrors.Invalid(fmt.Errorf("that upload does not belong to this business"))
+	}
+	store, ok := handler.media.(media.Deleter)
+	if !ok {
+		return apperrors.Unavailable(fmt.Errorf("media storage cannot delete uploads"))
+	}
+	if err := store.Delete(c.Context(), target); err != nil {
+		return fmt.Errorf("delete upload: %w", err)
+	}
+	return c.JSON(fiber.Map{"ok": true})
 }
 
 func (handler *Handler) upload(c fiber.Ctx, kind media.Kind) error {

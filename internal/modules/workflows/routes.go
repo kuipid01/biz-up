@@ -2,6 +2,21 @@ package workflows
 
 import "github.com/gofiber/fiber/v3"
 
+// RegisterShippingRoutes mounts the shipping surface. It sits beside automations
+// so the page and the builder read the same provider catalogue.
+func RegisterShippingRoutes(router fiber.Router, h *Handler) {
+	router.Get("/shipping/providers", h.ShippingProviders)
+	router.Post("/shipping/providers/:slug/activate", h.ActivateProvider)
+	router.Get("/shipping/providers/:slug/setup", h.ProviderSetupOptions)
+	router.Post("/shipping/providers/:slug/setup", h.SaveProviderSetup)
+	router.Post("/shipping/providers/:slug/addresses", h.CreateProviderAddress)
+	router.Get("/shipping/addresses", h.ShippingAddresses)
+	router.Post("/shipping/addresses", h.CreateShippingAddress)
+	router.Patch("/shipping/addresses/:addressId", h.UpdateShippingAddress)
+	router.Delete("/shipping/addresses/:addressId", h.DeleteShippingAddress)
+	router.Post("/shipping/providers/:slug/deactivate", h.DeactivateProvider)
+}
+
 // RegisterRoutes mounts graph workflow routes under the protected business group.
 func RegisterRoutes(router fiber.Router, h *Handler) {
 	g := router.Group("/automations")

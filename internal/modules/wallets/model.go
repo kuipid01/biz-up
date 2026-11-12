@@ -12,6 +12,9 @@ const (
 	TransactionPending   = "pending"
 	TransactionCompleted = "completed"
 	TransactionFailed    = "failed"
+	// TransactionExpired is a funding intent that was never paid and has been
+	// closed by the janitor. A late verified payment can still settle it.
+	TransactionExpired = "expired"
 
 	KindFunding        = "funding"
 	KindDeliveryCharge = "delivery_charge"

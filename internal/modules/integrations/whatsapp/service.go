@@ -13,13 +13,16 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/kuipid01/bizup/internal/database/models"
+	"github.com/kuipid01/bizup/internal/modules/integrations/whatsapp/meta"
 	"github.com/kuipid01/bizup/internal/modules/integrations/whatsapp/twilio"
 	apperrors "github.com/kuipid01/bizup/internal/platform/errors"
+	"github.com/kuipid01/bizup/internal/platform/media"
 )
 
 const (
 	ProviderTwilio       = "twilio"
 	ProviderBizUpManaged = "bizup_managed"
+	ProviderMetaCloud    = "meta_cloud"
 )
 
 type InboundHook func(ctx context.Context, msg *NormalizedInboundMessage) error
@@ -29,31 +32,43 @@ type Repository interface {
 	UpdateConnection(ctx context.Context, connection *models.ChannelConnection) error
 	ByBusinessAndProvider(ctx context.Context, businessID uuid.UUID, provider string) (*models.ChannelConnection, error)
 	ListForBusiness(ctx context.Context, businessID uuid.UUID) ([]models.ChannelConnection, error)
+	ListByProvider(ctx context.Context, provider string) ([]models.ChannelConnection, error)
 	ByID(ctx context.Context, connectionID uuid.UUID) (*models.ChannelConnection, error)
 	ByPhoneNumber(ctx context.Context, phoneNumber string) (*models.ChannelConnection, error)
+	ByPhoneNumberID(ctx context.Context, phoneNumberID string) (*models.ChannelConnection, error)
 	DeleteConnection(ctx context.Context, connectionID uuid.UUID) error
 	CreateCredential(ctx context.Context, credential *models.ChannelCredential) error
 	UpdateCredential(ctx context.Context, credential *models.ChannelCredential) error
 	GetCredential(ctx context.Context, connectionID uuid.UUID, credentialType models.ChannelCredentialType) (*models.ChannelCredential, error)
 	CreateWebhookEvent(ctx context.Context, event *models.ChannelWebhookEvent) error
 	CreateDelivery(ctx context.Context, delivery *models.ChannelMessageDelivery) error
+	UpdateDeliveryStatusByProviderID(ctx context.Context, connectionID uuid.UUID, providerMessageID string, status models.ChannelMessageDeliveryStatus, lastError string) error
 	FindWebhookEventByProviderID(ctx context.Context, connectionID uuid.UUID, providerMessageID string) (*models.ChannelWebhookEvent, error)
 }
 
 type Service struct {
-	repository              Repository
-	twilioClient            *twilio.Client
-	inboundHook             InboundHook
-	managedTwilioAccountSID string
-	managedTwilioAuthToken  string
-	managedWhatsAppNumber   string
-	now                     func() time.Time
+	repository                 Repository
+	twilioClient               *twilio.Client
+	metaClient                 *meta.Client
+	inboundHook                InboundHook
+	managedTwilioAccountSID    string
+	managedTwilioAuthToken     string
+	managedWhatsAppNumber      string
+	metaAppID                  string
+	metaAppSecret              string
+	metaEmbeddedSignupConfigID string
+	metaVerifyToken            string
+	metaDefaultBusinessID      string
+	publicBaseURL              string
+	mediaStore                 media.Store
+	now                        func() time.Time
 }
 
 func NewService(repository Repository) *Service {
 	return &Service{
 		repository:   repository,
 		twilioClient: twilio.NewClient(nil),
+		metaClient:   meta.NewClient(nil),
 		now:          time.Now,
 	}
 }
@@ -62,6 +77,17 @@ func NewServiceWithTwilioClient(repository Repository, client *twilio.Client) *S
 	return &Service{
 		repository:   repository,
 		twilioClient: client,
+		metaClient:   meta.NewClient(nil),
+		now:          time.Now,
+	}
+}
+
+// NewServiceWithClients lets tests inject both provider clients.
+func NewServiceWithClients(repository Repository, twilioClient *twilio.Client, metaClient *meta.Client) *Service {
+	return &Service{
+		repository:   repository,
+		twilioClient: twilioClient,
+		metaClient:   metaClient,
 		now:          time.Now,
 	}
 }
@@ -373,8 +399,10 @@ func (s *Service) SendMessage(ctx context.Context, req SendMessageRequest) (*mod
 	if strings.TrimSpace(req.Recipient) == "" {
 		return nil, apperrors.Invalid(fmt.Errorf("recipient is required"))
 	}
-	if strings.TrimSpace(req.Text) == "" && strings.TrimSpace(req.MediaURL) == "" {
-		return nil, apperrors.Invalid(fmt.Errorf("text or media_url is required"))
+	if strings.TrimSpace(req.Text) == "" &&
+		strings.TrimSpace(req.MediaURL) == "" &&
+		strings.TrimSpace(req.TemplateName) == "" {
+		return nil, apperrors.Invalid(fmt.Errorf("text, media_url or template_name is required"))
 	}
 
 	connection, err := s.repository.ByID(ctx, req.ConnectionID)
@@ -386,6 +414,10 @@ func (s *Service) SendMessage(ctx context.Context, req SendMessageRequest) (*mod
 	}
 	if connection.Status != models.ChannelConnectionStatusConnected {
 		return nil, apperrors.Conflict(fmt.Errorf("whatsapp connection is not active"))
+	}
+
+	if connection.Provider == ProviderMetaCloud {
+		return s.sendMetaMessage(ctx, connection, req)
 	}
 
 	var accountSID, authToken string
@@ -646,6 +678,17 @@ func (r *GormRepository) ListForBusiness(ctx context.Context, businessID uuid.UU
 	return connections, nil
 }
 
+func (r *GormRepository) ListByProvider(ctx context.Context, provider string) ([]models.ChannelConnection, error) {
+	var connections []models.ChannelConnection
+	err := r.db.WithContext(ctx).
+		Where("provider = ?", provider).
+		Find(&connections).Error
+	if err != nil {
+		return nil, fmt.Errorf("list connections by provider: %w", err)
+	}
+	return connections, nil
+}
+
 func (r *GormRepository) ByID(ctx context.Context, connectionID uuid.UUID) (*models.ChannelConnection, error) {
 	var connection models.ChannelConnection
 	err := r.db.WithContext(ctx).First(&connection, "id = ?", connectionID).Error
@@ -739,4 +782,48 @@ func (r *GormRepository) FindWebhookEventByProviderID(ctx context.Context, conne
 		return nil, fmt.Errorf("load webhook event: %w", err)
 	}
 	return &event, nil
+}
+
+func (r *GormRepository) ByPhoneNumberID(ctx context.Context, phoneNumberID string) (*models.ChannelConnection, error) {
+	var connection models.ChannelConnection
+	err := r.db.WithContext(ctx).
+		Where("phone_number_id = ?", strings.TrimSpace(phoneNumberID)).
+		Order("created_at ASC").
+		First(&connection).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("load connection by phone number id: %w", err)
+	}
+	return &connection, nil
+}
+
+func (r *GormRepository) UpdateDeliveryStatusByProviderID(ctx context.Context, connectionID uuid.UUID, providerMessageID string, status models.ChannelMessageDeliveryStatus, lastError string) error {
+	result := r.db.WithContext(ctx).
+		Model(&models.ChannelMessageDelivery{}).
+		Where("connection_id = ? AND provider_message_id = ?", connectionID, providerMessageID).
+		Updates(map[string]any{
+			"status":     status,
+			"last_error": lastError,
+			"updated_at": time.Now().UTC(),
+		})
+	if result.Error != nil {
+		return fmt.Errorf("update message delivery status: %w", result.Error)
+	}
+	return nil
+}
+
+// FirstBusinessID returns the oldest business. It is only used to attach a
+// local Meta test number when no explicit business ID is configured.
+func (r *GormRepository) FirstBusinessID(ctx context.Context) (uuid.UUID, error) {
+	var business models.Business
+	err := r.db.WithContext(ctx).Order("created_at ASC").First(&business).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return uuid.Nil, nil
+		}
+		return uuid.Nil, fmt.Errorf("load first business: %w", err)
+	}
+	return business.ID, nil
 }

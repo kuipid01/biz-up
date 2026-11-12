@@ -70,6 +70,16 @@ func (m *mockRepository) ListForBusiness(ctx context.Context, businessID uuid.UU
 	return list, nil
 }
 
+func (m *mockRepository) ListByProvider(ctx context.Context, provider string) ([]models.ChannelConnection, error) {
+	var list []models.ChannelConnection
+	for _, c := range m.connections {
+		if c.Provider == provider {
+			list = append(list, *c)
+		}
+	}
+	return list, nil
+}
+
 func (m *mockRepository) ByID(ctx context.Context, connectionID uuid.UUID) (*models.ChannelConnection, error) {
 	if c, ok := m.connections[connectionID]; ok {
 		return c, nil
@@ -81,6 +91,15 @@ func (m *mockRepository) ByPhoneNumber(ctx context.Context, phoneNumber string) 
 	clean := twilio.CleanWhatsAppNumber(phoneNumber)
 	for _, c := range m.connections {
 		if c.PhoneNumber == clean || c.PhoneNumber == phoneNumber {
+			return c, nil
+		}
+	}
+	return nil, nil
+}
+
+func (m *mockRepository) ByPhoneNumberID(ctx context.Context, phoneNumberID string) (*models.ChannelConnection, error) {
+	for _, c := range m.connections {
+		if c.PhoneNumberID == phoneNumberID {
 			return c, nil
 		}
 	}
@@ -127,6 +146,16 @@ func (m *mockRepository) FindWebhookEventByProviderID(ctx context.Context, conne
 		return e, nil
 	}
 	return nil, nil
+}
+
+func (m *mockRepository) UpdateDeliveryStatusByProviderID(ctx context.Context, connectionID uuid.UUID, providerMessageID string, status models.ChannelMessageDeliveryStatus, lastError string) error {
+	for _, delivery := range m.deliveries {
+		if delivery.ConnectionID == connectionID && delivery.ProviderMessageID == providerMessageID {
+			delivery.Status = status
+			delivery.LastError = lastError
+		}
+	}
+	return nil
 }
 
 func newMockTwilioClient() *twilio.Client {

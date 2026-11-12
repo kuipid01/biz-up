@@ -87,6 +87,36 @@ func (r *Repository) CreatePendingFunding(ctx context.Context, businessID uuid.U
 	return result, nil
 }
 
+// StalePendingFunding lists funding intents created before the cutoff, oldest
+// first. The janitor uses it to close intents nobody ever paid.
+func (r *Repository) StalePendingFunding(ctx context.Context, before time.Time, limit int) ([]Transaction, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	var rows []Transaction
+	err := r.db.WithContext(ctx).
+		Where("kind = ? AND direction = ? AND status = ? AND created_at < ?", KindFunding, DirectionCredit, TransactionPending, before).
+		Order("created_at ASC").
+		Limit(limit).
+		Find(&rows).Error
+	if err != nil {
+		return nil, fmt.Errorf("list stale funding intents: %w", err)
+	}
+	return rows, nil
+}
+
+// ExpireFunding closes a pending funding intent. It is a no-op once the intent
+// has settled, so a race with a real payment can never drop a credit.
+func (r *Repository) ExpireFunding(ctx context.Context, id uuid.UUID) (bool, error) {
+	result := r.db.WithContext(ctx).Model(&Transaction{}).
+		Where("id = ? AND status = ?", id, TransactionPending).
+		Update("status", TransactionExpired)
+	if result.Error != nil {
+		return false, fmt.Errorf("expire funding intent: %w", result.Error)
+	}
+	return result.RowsAffected > 0, nil
+}
+
 // SettleFunding credits the wallet exactly once for a funding reference.
 func (r *Repository) SettleFunding(ctx context.Context, reference, providerReference string, paidMinor int64, currency string) (*Wallet, *Transaction, bool, error) {
 	var wallet Wallet
@@ -104,7 +134,9 @@ func (r *Repository) SettleFunding(ctx context.Context, reference, providerRefer
 		if row.Status == TransactionCompleted {
 			return nil
 		}
-		if row.Status != TransactionPending || row.Kind != KindFunding || row.Direction != DirectionCredit {
+		// An expired intent can still settle: money that actually reached the
+		// provider must reach the wallet even if the janitor closed the intent first.
+		if (row.Status != TransactionPending && row.Status != TransactionExpired) || row.Kind != KindFunding || row.Direction != DirectionCredit {
 			return fmt.Errorf("transaction %s cannot be settled", reference)
 		}
 		if paidMinor > 0 && paidMinor != row.AmountMinor {

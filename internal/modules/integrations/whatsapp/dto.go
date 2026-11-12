@@ -51,7 +51,13 @@ type SendMessageRequest struct {
 	Recipient    string    `json:"recipient"`
 	Text         string    `json:"text,omitempty"`
 	MediaURL     string    `json:"media_url,omitempty"`
+	MediaType    string    `json:"media_type,omitempty"`
 	Caption      string    `json:"caption,omitempty"`
+	// Template fields are used when the 24 hour service window is closed and
+	// Meta only allows an approved template.
+	TemplateName     string   `json:"template_name,omitempty"`
+	TemplateLanguage string   `json:"template_language,omitempty"`
+	TemplateParams   []string `json:"template_params,omitempty"`
 }
 
 type NormalizedInboundMessage struct {

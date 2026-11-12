@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/kuipid01/bizup/internal/platform/email"
+	apperrors "github.com/kuipid01/bizup/internal/platform/errors"
 )
 
 func withShipbubbleServer(t *testing.T, handler http.HandlerFunc) {
@@ -141,21 +142,29 @@ func TestShipbubbleAdapterRejectsBadKey(t *testing.T) {
 	}
 }
 
+// Only the credential gates adapter construction: platform activation must be
+// able to verify the account before the merchant adds addresses and categories.
 func TestShipbubbleConfigValidation(t *testing.T) {
+	if _, err := newDeliveryAdapter(ProviderShipbubble, map[string]any{"sender_address_code": 1, "receiver_address_code": 2, "category_id": 3}, nil); err == nil || !strings.Contains(strings.ToLower(err.Error()), "api token") {
+		t.Fatalf("expected a missing API token error, got %v", err)
+	}
+
 	cases := []struct {
 		name string
 		cfg  map[string]any
 		want string
 	}{
-		{"missing token", map[string]any{"sender_address_code": 1, "receiver_address_code": 2, "category_id": 3}, "api token"},
 		{"missing sender", map[string]any{"api_token": "x", "receiver_address_code": 2, "category_id": 3}, "sender_address_code"},
 		{"missing receiver", map[string]any{"api_token": "x", "sender_address_code": 1, "category_id": 3}, "receiver_address_code"},
 		{"missing category", map[string]any{"api_token": "x", "sender_address_code": 1, "receiver_address_code": 2}, "category_id"},
 	}
 	for _, tc := range cases {
-		_, err := newDeliveryAdapter(ProviderShipbubble, tc.cfg, nil)
-		if err == nil || !strings.Contains(strings.ToLower(err.Error()), tc.want) {
-			t.Errorf("%s: expected error containing %q, got %v", tc.name, tc.want, err)
+		adapter, err := newDeliveryAdapter(ProviderShipbubble, tc.cfg, nil)
+		if err != nil {
+			t.Fatalf("%s: the token alone should build the adapter, got %v", tc.name, err)
+		}
+		if _, err := adapter.Quote(context.Background(), uuid.New(), DeliveryQuoteRequest{Zone: "Lekki"}); err == nil || !strings.Contains(strings.ToLower(err.Error()), tc.want) {
+			t.Errorf("%s: expected quote error containing %q, got %v", tc.name, tc.want, err)
 		}
 	}
 }
@@ -446,9 +455,18 @@ func TestTerminalAfricaRejectsBadKeyAndConfig(t *testing.T) {
 		{"bad pickup option", map[string]any{"api_token": "x", "pickup_address": "a", "delivery_address": "b", "parcel_id": "p", "pickup_option": "teleport"}, "pickup_option"},
 	}
 	for _, tc := range cases {
-		_, err := newDeliveryAdapter(ProviderTerminalAfrica, tc.cfg, nil)
-		if err == nil || !strings.Contains(strings.ToLower(err.Error()), tc.want) {
-			t.Errorf("%s: expected error containing %q, got %v", tc.name, tc.want, err)
+		if tc.name == "missing token" {
+			if _, err := newDeliveryAdapter(ProviderTerminalAfrica, tc.cfg, nil); err == nil || !strings.Contains(strings.ToLower(err.Error()), tc.want) {
+				t.Errorf("%s: expected construction error containing %q, got %v", tc.name, tc.want, err)
+			}
+			continue
+		}
+		adapter, err := newDeliveryAdapter(ProviderTerminalAfrica, tc.cfg, nil)
+		if err != nil {
+			t.Fatalf("%s: the token alone should build the adapter, got %v", tc.name, err)
+		}
+		if _, err := adapter.Quote(context.Background(), uuid.New(), DeliveryQuoteRequest{Zone: "Lekki"}); err == nil || !strings.Contains(strings.ToLower(err.Error()), tc.want) {
+			t.Errorf("%s: expected quote error containing %q, got %v", tc.name, tc.want, err)
 		}
 	}
 }
@@ -493,5 +511,193 @@ func TestChannelNotifierRoutesAndRejectsUnknown(t *testing.T) {
 	}
 	if _, err := notifier.Send(context.Background(), uuid.New(), "sms", "+2348000000000", "Hello"); err == nil {
 		t.Fatal("expected unconfigured channel to fail")
+	}
+}
+
+func TestShippingLockReasonsCoverActivationCurrencyAndAdapter(t *testing.T) {
+	entries := map[string]ProviderCatalogueEntry{}
+	for _, entry := range ProviderCatalogue() {
+		entries[entry.Slug] = entry
+	}
+	shipbubble := entries[ProviderShipbubble]
+
+	if reasons := shippingLockReasons(shipbubble, true, "NGN"); len(reasons) != 0 {
+		t.Fatalf("activated provider in the wallet currency should be eligible, got %v", reasons)
+	}
+	if reasons := shippingLockReasons(shipbubble, false, "NGN"); len(reasons) != 1 || reasons[0] != "Not activated yet" {
+		t.Fatalf("inactive provider should ask to activate, got %v", reasons)
+	}
+	if reasons := shippingLockReasons(shipbubble, true, "ZAR"); len(reasons) != 1 || !strings.Contains(reasons[0], "Quotes in NGN") {
+		t.Fatalf("currency mismatch should be explained, got %v", reasons)
+	}
+	bobgo := entries["bobgo"]
+	reasons := shippingLockReasons(bobgo, true, "NGN")
+	if len(reasons) != 2 {
+		t.Fatalf("listed ZAR provider on an NGN wallet should be locked twice, got %v", reasons)
+	}
+	joined := strings.Join(reasons, " | ")
+	if !strings.Contains(joined, "Adapter not available yet") || !strings.Contains(joined, "Quotes in ZAR") {
+		t.Fatalf("unexpected lock reasons: %v", reasons)
+	}
+}
+
+func TestShippingFilteringDropsProvidersOutsideTheStoreCountry(t *testing.T) {
+	entries := map[string]ProviderCatalogueEntry{}
+	for _, entry := range ProviderCatalogue() {
+		entries[entry.Slug] = entry
+	}
+	if !coversLane(entries[ProviderShipbubble], "NG", "NG") {
+		t.Fatal("Shipbubble should cover an NG store")
+	}
+	for _, slug := range []string{"bobgo", "pargo", "shaq_express", "swoove", "glovo", "wells_fargo"} {
+		if coversLane(entries[slug], "NG", "NG") {
+			t.Errorf("%s does not serve NG and must be filtered out", slug)
+		}
+	}
+	if !coversLane(entries["dhl_express"], "NG", "NG") {
+		t.Fatal("international carriers that list NG should stay visible")
+	}
+}
+
+func TestShippingCoverageOnlyCountsReadyAdapters(t *testing.T) {
+	coverage := buildCoverage(ProviderCatalogue())
+	if !containsCountry(coverage.OriginCountries, "NG") {
+		t.Fatalf("expected NG to be bookable, got %v", coverage.OriginCountries)
+	}
+	for _, country := range []string{"ZA", "GH", "KE"} {
+		if containsCountry(coverage.OriginCountries, country) {
+			t.Errorf("%s has no adapter ready but was advertised as bookable", country)
+		}
+	}
+	if !containsCountry(coverage.Lanes["NG"], "NG") {
+		t.Fatalf("expected an NG to NG lane, got %v", coverage.Lanes)
+	}
+}
+
+func TestShipbubbleCreateAddressFallsBackToTextWhenPointFails(t *testing.T) {
+	var attempts int
+	var sawCoords, sawText bool
+	withShipbubbleServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/shipping/address/validate" {
+			t.Errorf("unexpected path %s", r.URL.Path)
+		}
+		attempts++
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatalf("decode body: %v", err)
+		}
+		if _, ok := body["latitude"]; ok {
+			sawCoords = true
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			_, _ = w.Write([]byte(`{"status":"failed","message":"Invalid request parameters","errors":["No matching address found"]}`))
+			return
+		}
+		sawText = true
+		if address, _ := body["address"].(string); !strings.Contains(address, "Lagos State") {
+			t.Errorf("address string missing city/state/country: %q", address)
+		}
+		_, _ = w.Write([]byte(`{"status":"success","message":"Validation successful","data":{"name":"Stephen Adegoke","phone":"08026643200","formatted_address":"Abule Egba, Lagos, Nigeria","address_code":55566677}}`))
+	})
+
+	adapter := &shipbubbleAdapter{
+		cfg:    shipbubbleConfig{APIToken: "sb_test_token"},
+		client: &http.Client{},
+		base:   shipbubbleAPIBase,
+	}
+	address, err := adapter.CreateAddress(context.Background(), AddressInput{
+		Name:      "Stephen Adegoke",
+		Phone:     "08026643200",
+		Email:     "kuipid01@gmail.com",
+		Address:   "Abule Egba",
+		City:      "Abule Egba",
+		State:     "Lagos State",
+		Country:   "NG",
+		Latitude:  6.65785038428363,
+		Longitude: 3.275501269606301,
+	})
+	if err != nil {
+		t.Fatalf("CreateAddress: %v", err)
+	}
+	if address.AddressCode != 55566677 {
+		t.Errorf("address code = %d, want 55566677", address.AddressCode)
+	}
+	if attempts != 2 || !sawCoords || !sawText {
+		t.Errorf("attempts=%d coords=%v text=%v, want a point attempt then a text attempt", attempts, sawCoords, sawText)
+	}
+}
+
+func TestShipbubbleCreateAddressReportsUnverifiableAddressAsInvalid(t *testing.T) {
+	withShipbubbleServer(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"status":"success","message":"Validation successful","data":null}`))
+	})
+
+	adapter := &shipbubbleAdapter{
+		cfg:    shipbubbleConfig{APIToken: "sb_test_token"},
+		client: &http.Client{},
+		base:   shipbubbleAPIBase,
+	}
+	_, err := adapter.CreateAddress(context.Background(), AddressInput{
+		Name: "Stephen Adegoke", Phone: "08026643200", Email: "kuipid01@gmail.com",
+		Address: "Abule Egba", City: "Abule Egba", State: "Lagos State", Country: "NG",
+	})
+	if err == nil {
+		t.Fatal("expected an error when Shipbubble returns no address code")
+	}
+	status, ok := apperrors.HTTPStatus(err)
+	if !ok || status != http.StatusBadRequest {
+		t.Fatalf("status = %d (classified=%v), want 400 so the merchant sees the reason", status, ok)
+	}
+}
+
+func TestCarrierAddressUpdatesUseEachProviderShape(t *testing.T) {
+	var shipbubbleBody map[string]any
+	withShipbubbleServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPatch || r.URL.Path != "/shipping/address/987654" {
+			t.Errorf("shipbubble update hit %s %s", r.Method, r.URL.Path)
+		}
+		_ = json.NewDecoder(r.Body).Decode(&shipbubbleBody)
+		_, _ = w.Write([]byte(`{"status":"success","message":"Address updated successfully","data":{}}`))
+	})
+	shipbubble := &shipbubbleAdapter{
+		cfg:    shipbubbleConfig{APIToken: "sb_test_token"},
+		client: &http.Client{},
+		base:   shipbubbleAPIBase,
+	}
+	if err := shipbubble.UpdateAddress(context.Background(), "987654", AddressInput{
+		Name: "Stephen Warehouse", Phone: "08026643200", Email: "kuipid01@gmail.com",
+		Address: "1 Marina Road", City: "Lagos Island", State: "Lagos State", Country: "NG",
+	}); err != nil {
+		t.Fatalf("shipbubble UpdateAddress: %v", err)
+	}
+	for _, key := range []string{"name", "phone", "email"} {
+		if shipbubbleBody[key] == nil {
+			t.Errorf("shipbubble payload missing %q: %v", key, shipbubbleBody)
+		}
+	}
+
+	var taMethod, taPath string
+	var taBody map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		taMethod, taPath = r.Method, r.URL.Path
+		_ = json.NewDecoder(r.Body).Decode(&taBody)
+		_, _ = w.Write([]byte(`{"status":true,"message":"Address updated successfully","data":{}}`))
+	}))
+	defer server.Close()
+
+	terminal := &terminalAfricaAdapter{
+		cfg:    terminalAfricaConfig{APIToken: "ta_test_token", BaseURL: server.URL},
+		client: &http.Client{},
+	}
+	if err := terminal.UpdateAddress(context.Background(), "AD-1", AddressInput{
+		Name: "Stephen Warehouse", Phone: "08026643200",
+		Address: "1 Marina Road", City: "Lagos Island", State: "Lagos State", Country: "NG",
+	}); err != nil {
+		t.Fatalf("terminal africa UpdateAddress: %v", err)
+	}
+	if taMethod != http.MethodPut || taPath != "/addresses/AD-1" {
+		t.Errorf("terminal africa update hit %s %s", taMethod, taPath)
+	}
+	if taBody["line1"] != "1 Marina Road" || taBody["city"] != "Lagos Island" || taBody["first_name"] != "Stephen" {
+		t.Errorf("terminal africa payload wrong: %v", taBody)
 	}
 }

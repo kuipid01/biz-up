@@ -9,6 +9,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/joho/godotenv"
 )
@@ -38,41 +39,57 @@ func (cfg DbConfig) URL() string {
 }
 
 type Config struct {
-	AppName               string   `json:"app_name"`
-	Environment           string   `json:"environment"`
-	Port                  int      `json:"port"`
-	JWTSecret             string   `json:"-"`
-	GoogleClientID        string   `json:"-"`
-	GoogleClientSecret    string   `json:"-"`
-	GoogleRedirectURL     string   `json:"-"`
-	ImportStorageDir      string   `json:"-"`
-	MediaProvider         string   `json:"-"`
-	SpacesKey             string   `json:"-"`
-	SpacesSecret          string   `json:"-"`
-	SpacesRegion          string   `json:"-"`
-	SpacesBucket          string   `json:"-"`
-	SpacesEndpoint        string   `json:"-"`
-	SpacesCDNEndpoint     string   `json:"-"`
-	SpacesPrefix          string   `json:"-"`
-	CloudinaryCloudName   string   `json:"-"`
-	CloudinaryAPIKey      string   `json:"-"`
-	CloudinaryAPISecret   string   `json:"-"`
-	CloudinaryFolder      string   `json:"-"`
-	MailProvider          string   `json:"-"`
-	BrevoAPIKey           string   `json:"-"`
-	MailFrom              string   `json:"-"`
-	MailFromName          string   `json:"-"`
-	PaystackSecretKey     string   `json:"-"`
-	PaystackBaseURL       string   `json:"-"`
-	WalletMinFundingMinor int64    `json:"wallet_min_funding_minor"`
-	WalletAlertEmail      string   `json:"-"`
-	WalletCallbackURL     string   `json:"-"`
-	GeminiAPIKey          string   `json:"-"`
-	GeminiModel           string   `json:"-"`
-	GeminiBaseURL         string   `json:"-"`
-	DatabaseConfig        DbConfig `json:"database_config"`
-	LogLevel              string   `json:"log_level"`
-	CORSAllowedOrigins    []string `json:"cors_allowed_origins"`
+	AppName               string `json:"app_name"`
+	Environment           string `json:"environment"`
+	Port                  int    `json:"port"`
+	JWTSecret             string `json:"-"`
+	GoogleClientID        string `json:"-"`
+	GoogleClientSecret    string `json:"-"`
+	GoogleRedirectURL     string `json:"-"`
+	ImportStorageDir      string `json:"-"`
+	MediaProvider         string `json:"-"`
+	SpacesKey             string `json:"-"`
+	SpacesSecret          string `json:"-"`
+	SpacesRegion          string `json:"-"`
+	SpacesBucket          string `json:"-"`
+	SpacesEndpoint        string `json:"-"`
+	SpacesCDNEndpoint     string `json:"-"`
+	SpacesPrefix          string `json:"-"`
+	CloudinaryCloudName   string `json:"-"`
+	CloudinaryAPIKey      string `json:"-"`
+	CloudinaryAPISecret   string `json:"-"`
+	CloudinaryFolder      string `json:"-"`
+	MailProvider          string `json:"-"`
+	BrevoAPIKey           string `json:"-"`
+	MailFrom              string `json:"-"`
+	MailFromName          string `json:"-"`
+	PaystackSecretKey     string `json:"-"`
+	PaystackBaseURL       string `json:"-"`
+	WalletMinFundingMinor int64  `json:"wallet_min_funding_minor"`
+	WalletAlertEmail      string `json:"-"`
+	WalletCallbackURL     string `json:"-"`
+	// WalletIntentTTL closes unpaid funding intents after this long.
+	WalletIntentTTL time.Duration `json:"-"`
+	// WalletJanitorInterval is how often the expiry pass runs.
+	WalletJanitorInterval time.Duration `json:"-"`
+	GeminiAPIKey          string        `json:"-"`
+	GeminiModel           string        `json:"-"`
+	GeminiBaseURL         string        `json:"-"`
+	// Meta WhatsApp Cloud API. Phase 1 uses a Meta test number; the same
+	// settings carry over to a production number after app review.
+	MetaAppID                  string   `json:"-"`
+	MetaAppSecret              string   `json:"-"`
+	MetaGraphVersion           string   `json:"-"`
+	MetaWhatsAppVerifyToken    string   `json:"-"`
+	MetaWhatsAppToken          string   `json:"-"`
+	MetaWhatsAppPhoneNumberID  string   `json:"-"`
+	MetaWhatsAppBusinessID     string   `json:"-"`
+	MetaEmbeddedSignupConfigID string   `json:"-"`
+	MetaWhatsAppDisplayName    string   `json:"-"`
+	PublicAPIBaseURL           string   `json:"-"`
+	DatabaseConfig             DbConfig `json:"database_config"`
+	LogLevel                   string   `json:"log_level"`
+	CORSAllowedOrigins         []string `json:"cors_allowed_origins"`
 }
 
 func Load() (*Config, error) {
@@ -109,39 +126,53 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("WALLET_MIN_FUNDING_MINOR must be an integer: %w", err)
 	}
+	walletIntentTTL := parseDuration(os.Getenv("WALLET_INTENT_TTL"), 24*time.Hour)
+	walletJanitorInterval := parseDuration(os.Getenv("WALLET_JANITOR_INTERVAL"), 15*time.Minute)
 	cfg := &Config{
-		AppName:               GetEnv(os.Getenv("APP_NAME"), "MyApp"),
-		Environment:           environment,
-		Port:                  port,
-		JWTSecret:             os.Getenv("JWT_SECRET"),
-		GoogleClientID:        os.Getenv("GOOGLE_CLIENT_ID"),
-		GoogleClientSecret:    os.Getenv("GOOGLE_CLIENT_SECRET"),
-		GoogleRedirectURL:     os.Getenv("GOOGLE_REDIRECT_URL"),
-		ImportStorageDir:      GetEnv(os.Getenv("IMPORT_STORAGE_DIR"), "var/imports"),
-		MediaProvider:         strings.ToLower(strings.TrimSpace(GetEnv(os.Getenv("MEDIA_PROVIDER"), "cloudinary"))),
-		SpacesKey:             strings.TrimSpace(os.Getenv("DO_SPACES_KEY")),
-		SpacesSecret:          strings.TrimSpace(os.Getenv("DO_SPACES_SECRET")),
-		SpacesRegion:          strings.TrimSpace(os.Getenv("DO_SPACES_REGION")),
-		SpacesBucket:          strings.TrimSpace(os.Getenv("DO_SPACES_BUCKET")),
-		SpacesEndpoint:        strings.TrimSpace(os.Getenv("DO_SPACES_ENDPOINT")),
-		SpacesCDNEndpoint:     strings.TrimSpace(os.Getenv("DO_SPACES_CDN_ENDPOINT")),
-		SpacesPrefix:          strings.TrimSpace(os.Getenv("DO_SPACES_PREFIX")),
-		CloudinaryCloudName:   strings.TrimSpace(os.Getenv("CLOUDINARY_CLOUD_NAME")),
-		CloudinaryAPIKey:      strings.TrimSpace(os.Getenv("CLOUDINARY_API_KEY")),
-		CloudinaryAPISecret:   strings.TrimSpace(os.Getenv("CLOUDINARY_API_SECRET")),
-		CloudinaryFolder:      GetEnv(strings.TrimSpace(os.Getenv("CLOUDINARY_FOLDER")), "bizup"),
-		MailProvider:          strings.ToLower(strings.TrimSpace(GetEnv(os.Getenv("MAIL_PROVIDER"), defaultMailProvider))),
-		BrevoAPIKey:           strings.TrimSpace(os.Getenv("BREVO_API_KEY")),
-		MailFrom:              strings.TrimSpace(os.Getenv("MAIL_FROM")),
-		MailFromName:          GetEnv(os.Getenv("MAIL_FROM_NAME"), GetEnv(os.Getenv("APP_NAME"), "MyApp")),
-		PaystackSecretKey:     paystackSecretKey(),
-		PaystackBaseURL:       GetEnv(strings.TrimSpace(os.Getenv("PAYSTACK_BASE_URL")), "https://api.paystack.co"),
-		WalletMinFundingMinor: walletMin,
-		WalletAlertEmail:      strings.TrimSpace(os.Getenv("WALLET_ALERT_EMAIL")),
-		WalletCallbackURL:     strings.TrimSpace(os.Getenv("WALLET_CALLBACK_URL")),
-		GeminiAPIKey:          strings.TrimSpace(os.Getenv("GEMINI_API_KEY")),
-		GeminiModel:           GetEnv(strings.TrimSpace(os.Getenv("GEMINI_MODEL")), "gemini-3.8-flash"),
-		GeminiBaseURL:         GetEnv(strings.TrimSpace(os.Getenv("GEMINI_BASE_URL")), "https://generativelanguage.googleapis.com/v1beta"),
+		AppName:                    GetEnv(os.Getenv("APP_NAME"), "MyApp"),
+		Environment:                environment,
+		Port:                       port,
+		JWTSecret:                  os.Getenv("JWT_SECRET"),
+		GoogleClientID:             os.Getenv("GOOGLE_CLIENT_ID"),
+		GoogleClientSecret:         os.Getenv("GOOGLE_CLIENT_SECRET"),
+		GoogleRedirectURL:          os.Getenv("GOOGLE_REDIRECT_URL"),
+		ImportStorageDir:           GetEnv(os.Getenv("IMPORT_STORAGE_DIR"), "var/imports"),
+		MediaProvider:              strings.ToLower(strings.TrimSpace(GetEnv(os.Getenv("MEDIA_PROVIDER"), "cloudinary"))),
+		SpacesKey:                  strings.TrimSpace(os.Getenv("DO_SPACES_KEY")),
+		SpacesSecret:               strings.TrimSpace(os.Getenv("DO_SPACES_SECRET")),
+		SpacesRegion:               strings.TrimSpace(os.Getenv("DO_SPACES_REGION")),
+		SpacesBucket:               strings.TrimSpace(os.Getenv("DO_SPACES_BUCKET")),
+		SpacesEndpoint:             strings.TrimSpace(os.Getenv("DO_SPACES_ENDPOINT")),
+		SpacesCDNEndpoint:          strings.TrimSpace(os.Getenv("DO_SPACES_CDN_ENDPOINT")),
+		SpacesPrefix:               strings.TrimSpace(os.Getenv("DO_SPACES_PREFIX")),
+		CloudinaryCloudName:        strings.TrimSpace(os.Getenv("CLOUDINARY_CLOUD_NAME")),
+		CloudinaryAPIKey:           strings.TrimSpace(os.Getenv("CLOUDINARY_API_KEY")),
+		CloudinaryAPISecret:        strings.TrimSpace(os.Getenv("CLOUDINARY_API_SECRET")),
+		CloudinaryFolder:           GetEnv(strings.TrimSpace(os.Getenv("CLOUDINARY_FOLDER")), "bizup"),
+		MailProvider:               strings.ToLower(strings.TrimSpace(GetEnv(os.Getenv("MAIL_PROVIDER"), defaultMailProvider))),
+		BrevoAPIKey:                strings.TrimSpace(os.Getenv("BREVO_API_KEY")),
+		MailFrom:                   strings.TrimSpace(os.Getenv("MAIL_FROM")),
+		MailFromName:               GetEnv(os.Getenv("MAIL_FROM_NAME"), GetEnv(os.Getenv("APP_NAME"), "MyApp")),
+		PaystackSecretKey:          paystackSecretKey(),
+		PaystackBaseURL:            GetEnv(strings.TrimSpace(os.Getenv("PAYSTACK_BASE_URL")), "https://api.paystack.co"),
+		WalletMinFundingMinor:      walletMin,
+		WalletAlertEmail:           strings.TrimSpace(os.Getenv("WALLET_ALERT_EMAIL")),
+		WalletCallbackURL:          strings.TrimSpace(os.Getenv("WALLET_CALLBACK_URL")),
+		WalletIntentTTL:            walletIntentTTL,
+		WalletJanitorInterval:      walletJanitorInterval,
+		GeminiAPIKey:               strings.TrimSpace(os.Getenv("GEMINI_API_KEY")),
+		GeminiModel:                GetEnv(strings.TrimSpace(os.Getenv("GEMINI_MODEL")), "gemini-3.8-flash"),
+		GeminiBaseURL:              GetEnv(strings.TrimSpace(os.Getenv("GEMINI_BASE_URL")), "https://generativelanguage.googleapis.com/v1beta"),
+		MetaAppID:                  strings.TrimSpace(os.Getenv("META_APP_ID")),
+		MetaAppSecret:              strings.TrimSpace(os.Getenv("META_APP_SECRET")),
+		MetaGraphVersion:           GetEnv(strings.TrimSpace(os.Getenv("META_GRAPH_VERSION")), "v21.0"),
+		MetaWhatsAppVerifyToken:    strings.TrimSpace(os.Getenv("META_WHATSAPP_VERIFY_TOKEN")),
+		MetaWhatsAppToken:          strings.TrimSpace(os.Getenv("META_WHATSAPP_TOKEN")),
+		MetaWhatsAppPhoneNumberID:  strings.TrimSpace(os.Getenv("META_WHATSAPP_PHONE_NUMBER_ID")),
+		MetaWhatsAppBusinessID:     strings.TrimSpace(os.Getenv("META_WHATSAPP_BUSINESS_ID")),
+		MetaEmbeddedSignupConfigID: strings.TrimSpace(os.Getenv("META_EMBEDDED_SIGNUP_CONFIG_ID")),
+		MetaWhatsAppDisplayName:    strings.TrimSpace(os.Getenv("META_WHATSAPP_DISPLAY_NAME")),
+		PublicAPIBaseURL:           strings.TrimRight(strings.TrimSpace(os.Getenv("PUBLIC_API_BASE_URL")), "/"),
 		DatabaseConfig: DbConfig{
 			Host:     GetEnv(os.Getenv("DB_HOST"), "localhost"),
 			Port:     dbPort,
@@ -325,6 +356,15 @@ func parseCORSOrigins(value string) ([]string, error) {
 		origins = append(origins, origin)
 	}
 	return origins, nil
+}
+
+// parseDuration reads a Go duration ("24h", "15m") and falls back when blank
+// or invalid, so a typo never disables a background job.
+func parseDuration(value string, fallback time.Duration) time.Duration {
+	if parsed, err := time.ParseDuration(strings.TrimSpace(value)); err == nil && parsed > 0 {
+		return parsed
+	}
+	return fallback
 }
 
 // paystackSecretKey returns the Paystack secret for the active mode. PAYSTACK_MODE

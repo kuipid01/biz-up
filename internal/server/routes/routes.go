@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/google/uuid"
 	"gorm.io/gorm"
 
 	"github.com/kuipid01/bizup/internal/config"
@@ -188,6 +189,34 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 	whatsapp.RegisterProtectedRoutes(protectedCatalogue.Group("/integrations/whatsapp"), whatsappHandler)
 	whatsapp.RegisterPublicRoutes(api.Group("/integrations/whatsapp"), whatsappHandler)
 
+	whatsappService.SetMetaConfig(
+		cfg.MetaAppSecret,
+		cfg.MetaWhatsAppVerifyToken,
+		cfg.MetaGraphVersion,
+		cfg.MetaWhatsAppBusinessID,
+		cfg.PublicAPIBaseURL,
+	)
+	whatsappService.SetMetaApp(cfg.MetaAppID, cfg.MetaEmbeddedSignupConfigID)
+	go refreshMetaTokens(whatsappService, logger)
+	if mediaStore != nil {
+		whatsappService.SetMediaStore(mediaStore)
+	}
+	if cfg.MetaWhatsAppToken != "" && cfg.MetaWhatsAppPhoneNumberID != "" {
+		// Connecting talks to Meta, so it runs after the routes are live and
+		// never blocks startup.
+		go connectMetaTestNumber(whatsappService, whatsappRepo, cfg, logger)
+	} else {
+		logger.Info("meta whatsapp not configured",
+			"hint", "set META_WHATSAPP_TOKEN and META_WHATSAPP_PHONE_NUMBER_ID to attach a Meta test number",
+		)
+	}
+	logger.Info("meta whatsapp webhook ready",
+		"path", "/api/v1/integrations/whatsapp/webhook/meta",
+		"verify_token_configured", cfg.MetaWhatsAppVerifyToken != "",
+		"app_secret_configured", cfg.MetaAppSecret != "",
+		"public_base_url", cfg.PublicAPIBaseURL,
+	)
+
 	conversationRepo := conversations.NewRepository(db)
 	conversationService := conversations.NewService(conversationRepo, customerRepo, whatsappService)
 	conversationHandler := conversations.NewHandler(conversationService)
@@ -204,13 +233,24 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 			MinFundingMinor: cfg.WalletMinFundingMinor,
 			AlertEmail:      cfg.WalletAlertEmail,
 			CallbackURL:     cfg.WalletCallbackURL,
+			IntentTTL:       cfg.WalletIntentTTL,
 		},
 		logger,
 	)
 	walletHandler := wallets.NewHandler(walletService)
 	wallets.RegisterProtectedRoutes(protectedCatalogue, walletHandler)
 	wallets.RegisterPublicRoutes(api, walletHandler)
-	logger.Info("wallet routes registered", "payments_configured", cfg.PaystackSecretKey != "")
+	walletJanitorCtx, stopWalletJanitor := context.WithCancel(context.Background())
+	walletService.StartFundingJanitor(walletJanitorCtx, cfg.WalletJanitorInterval)
+	app.Hooks().OnPreShutdown(func() error {
+		stopWalletJanitor()
+		return nil
+	})
+	logger.Info("wallet routes registered",
+		"payments_configured", cfg.PaystackSecretKey != "",
+		"intent_ttl", cfg.WalletIntentTTL.String(),
+		"janitor_interval", cfg.WalletJanitorInterval.String(),
+	)
 
 	workflowRepo := workflows.NewRepository(db)
 	workflowNotifier := workflows.ChannelNotifier{
@@ -224,6 +264,7 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 	)
 	workflowHandler := workflows.NewHandler(workflowService)
 	workflows.RegisterRoutes(protectedCatalogue, workflowHandler)
+	workflows.RegisterShippingRoutes(protectedCatalogue, workflowHandler)
 	orderService.SetEventSink(workflowService)
 	dispatcherCtx, stopDispatcher := context.WithCancel(context.Background())
 	workflowService.StartDispatcher(dispatcherCtx, 2*time.Second)
@@ -259,6 +300,69 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 	userhandler.RegisterRoutes(protectedUsers, userHandler)
 	logger.Info("authentication and business routes registered")
 	return nil
+}
+
+// connectMetaTestNumber attaches the Meta test number from env to a business,
+// so running the API with four values copied from Meta is enough to receive
+// real WhatsApp messages end to end.
+// refreshMetaTokens renews merchant business tokens before they expire. Meta
+// still requires a fresh Embedded Signup when a token has already lapsed, so
+// failures only mark the connection for reconnect instead of retrying forever.
+func refreshMetaTokens(service *whatsapp.Service, logger *slog.Logger) {
+	time.Sleep(30 * time.Second)
+	for {
+		refreshed, failed := service.RefreshExpiringMetaTokens(context.Background())
+		if refreshed > 0 || failed > 0 {
+			logger.Info("meta token maintenance", "refreshed", refreshed, "failed", failed)
+		}
+		time.Sleep(6 * time.Hour)
+	}
+}
+
+func connectMetaTestNumber(
+	service *whatsapp.Service,
+	repo *whatsapp.GormRepository,
+	cfg *config.Config,
+	logger *slog.Logger,
+) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	businessID, err := uuid.Parse(strings.TrimSpace(cfg.MetaWhatsAppBusinessID))
+	if err != nil || businessID == uuid.Nil {
+		if strings.EqualFold(cfg.Environment, "production") {
+			logger.Warn("meta whatsapp auto-connect skipped",
+				"reason", "META_WHATSAPP_BUSINESS_ID is required in production",
+			)
+			return
+		}
+		businessID, err = repo.FirstBusinessID(ctx)
+		if err != nil || businessID == uuid.Nil {
+			logger.Warn("meta whatsapp auto-connect skipped",
+				"reason", "META_WHATSAPP_BUSINESS_ID is unset and no business exists to attach the test number",
+			)
+			return
+		}
+		logger.Info("meta whatsapp auto-connect using oldest business", "business_id", businessID)
+	}
+
+	response, err := service.ConnectMeta(ctx, whatsapp.ConnectMetaRequest{
+		BusinessID:    businessID,
+		PhoneNumberID: cfg.MetaWhatsAppPhoneNumberID,
+		AccessToken:   cfg.MetaWhatsAppToken,
+		DisplayName:   cfg.MetaWhatsAppDisplayName,
+	})
+	if err != nil {
+		logger.Warn("meta whatsapp auto-connect failed", "error", err)
+		return
+	}
+
+	logger.Info("meta whatsapp connected",
+		"business_id", response.BusinessID,
+		"phone_number", response.PhoneNumber,
+		"phone_number_id", response.PhoneNumberID,
+		"webhook_url", response.WebhookURL,
+	)
 }
 
 func newMailSender(cfg *config.Config, logger *slog.Logger) (email.Sender, error) {

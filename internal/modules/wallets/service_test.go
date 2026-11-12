@@ -15,6 +15,7 @@ import (
 	"os"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"gorm.io/gorm"
@@ -54,8 +55,9 @@ func cleanupWallet(t *testing.T, db *gorm.DB, businessID uuid.UUID) {
 }
 
 type stubGateway struct {
-	payment *Payment
-	fail    bool
+	payment  *Payment
+	fail     bool
+	notFound bool
 }
 
 func (g *stubGateway) Configured() bool { return true }
@@ -63,6 +65,9 @@ func (g *stubGateway) Initialize(context.Context, InitializeRequest) (*Initializ
 	return &InitializeResult{AuthorizationURL: "https://checkout.paystack.test/abc", Reference: "ref"}, nil
 }
 func (g *stubGateway) Verify(context.Context, string) (*Payment, error) {
+	if g.notFound {
+		return nil, fmt.Errorf("paystack: Transaction reference not found. (HTTP 400): %w", ErrPaymentNotFound)
+	}
 	if g.fail {
 		return nil, errors.New("paystack unavailable")
 	}
@@ -145,6 +150,115 @@ func TestWalletFundingAndLedger(t *testing.T) {
 	}
 	if len(sender.messages) != 1 {
 		t.Fatalf("unexpected extra alerts: %d", len(sender.messages))
+	}
+}
+
+func TestFundingJanitorExpiresUnpaidIntents(t *testing.T) {
+	db := testDB(t)
+	ctx := context.Background()
+	businessID := uuid.New()
+	t.Cleanup(func() { cleanupWallet(t, db, businessID) })
+
+	repo := NewRepository(db)
+	// The janitor is global, so close intents left behind by earlier runs (the
+	// shared dev database can hold backdated rows) to keep the counts meaningful.
+	if err := db.Exec("UPDATE wallet_transactions SET status = ? WHERE kind = ? AND direction = ? AND status = ? AND created_at < now() - interval '1 hour'",
+		TransactionExpired, KindFunding, DirectionCredit, TransactionPending).Error; err != nil {
+		t.Fatalf("clear stale intents: %v", err)
+	}
+	gateway := &stubGateway{payment: &Payment{Status: "abandoned", Reference: "stale"}}
+	service := NewService(repo, gateway, nil, Config{Currency: "NGN", MinFundingMinor: 1000000, IntentTTL: time.Hour}, slog.Default())
+
+	backdate := func(id uuid.UUID) {
+		t.Helper()
+		if err := db.Exec("UPDATE wallet_transactions SET created_at = now() - interval '2 days' WHERE id = ?", id).Error; err != nil {
+			t.Fatalf("backdate intent: %v", err)
+		}
+	}
+	status := func(reference string) string {
+		t.Helper()
+		var row Transaction
+		if err := db.Where("reference = ?", reference).First(&row).Error; err != nil {
+			t.Fatalf("load %s: %v", reference, err)
+		}
+		return row.Status
+	}
+
+	stale, err := repo.CreatePendingFunding(ctx, businessID, "wal_stale", 2000000, "paystack", "Wallet funding")
+	if err != nil {
+		t.Fatalf("create stale intent: %v", err)
+	}
+	backdate(stale.ID)
+	fresh, err := repo.CreatePendingFunding(ctx, businessID, "wal_fresh", 2000000, "paystack", "Wallet funding")
+	if err != nil {
+		t.Fatalf("create fresh intent: %v", err)
+	}
+
+	result, err := service.ExpireStaleFunding(ctx, time.Now().UTC().Add(-time.Hour), 50)
+	if err != nil {
+		t.Fatalf("expire stale funding: %v", err)
+	}
+	if result.Expired != 1 {
+		t.Fatalf("expected one expired intent, got %+v", result)
+	}
+	if got := status("wal_stale"); got != TransactionExpired {
+		t.Fatalf("expected the stale intent to expire, got %s", got)
+	}
+	if got := status("wal_fresh"); got != TransactionPending {
+		t.Fatalf("expected the fresh intent to stay pending, got %s", got)
+	}
+	if balance, _, err := service.Balance(ctx, businessID); err != nil || balance != 0 {
+		t.Fatalf("expiring must not move money: balance=%d err=%v", balance, err)
+	}
+	if fresh.ID == uuid.Nil {
+		t.Fatal("fresh intent was not created")
+	}
+
+	// A payment that landed after the expiry still credits the wallet.
+	gateway.payment = &Payment{Status: "success", Reference: "wal_stale", Amount: 2000000, Currency: "NGN", ID: 99}
+	wallet, txn, err := service.VerifyFunding(ctx, businessID, "wal_stale")
+	if err != nil {
+		t.Fatalf("settle expired intent: %v", err)
+	}
+	if wallet.BalanceMinor != 2000000 || txn.Status != TransactionCompleted {
+		t.Fatalf("late payment not credited: balance=%d status=%s", wallet.BalanceMinor, txn.Status)
+	}
+
+	// An intent whose payment state cannot be checked stays pending for a retry.
+	unchecked, err := repo.CreatePendingFunding(ctx, businessID, "wal_unchecked", 2000000, "paystack", "Wallet funding")
+	if err != nil {
+		t.Fatalf("create unchecked intent: %v", err)
+	}
+	backdate(unchecked.ID)
+	gateway.fail = true
+	result, err = service.ExpireStaleFunding(ctx, time.Now().UTC().Add(-time.Hour), 50)
+	if err != nil {
+		t.Fatalf("second pass: %v", err)
+	}
+	if result.Skipped != 1 || result.Expired != 0 {
+		t.Fatalf("expected the unverifiable intent to be skipped, got %+v", result)
+	}
+	if got := status("wal_unchecked"); got != TransactionPending {
+		t.Fatalf("expected the unchecked intent to stay pending, got %s", got)
+	}
+
+	// A reference the provider has never seen can never be paid: it expires.
+	unknown, err := repo.CreatePendingFunding(ctx, businessID, "wal_unknown", 2000000, "paystack", "Wallet funding")
+	if err != nil {
+		t.Fatalf("create unknown intent: %v", err)
+	}
+	backdate(unknown.ID)
+	gateway.fail = false
+	gateway.notFound = true
+	result, err = service.ExpireStaleFunding(ctx, time.Now().UTC().Add(-time.Hour), 50)
+	if err != nil {
+		t.Fatalf("third pass: %v", err)
+	}
+	if result.Expired != 2 {
+		t.Fatalf("expected the unknown reference to expire, got %+v", result)
+	}
+	if got := status("wal_unknown"); got != TransactionExpired {
+		t.Fatalf("expected an unknown reference to expire, got %s", got)
 	}
 }
 

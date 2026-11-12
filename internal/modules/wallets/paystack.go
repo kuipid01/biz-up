@@ -7,6 +7,7 @@ import (
 	"crypto/sha512"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -26,6 +27,10 @@ type Gateway interface {
 	Verify(ctx context.Context, reference string) (*Payment, error)
 	VerifySignature(body []byte, signature string) bool
 }
+
+// ErrPaymentNotFound reports that the provider has no record of a reference,
+// which means the intent can never be paid and may be closed immediately.
+var ErrPaymentNotFound = errors.New("payment not found")
 
 type InitializeRequest struct {
 	Email       string
@@ -105,10 +110,16 @@ func (g *PaystackGateway) do(ctx context.Context, method, path string, body any,
 	if resp.StatusCode == http.StatusUnauthorized {
 		return fmt.Errorf("paystack rejected the secret key (HTTP 401)")
 	}
+
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 || !envelope.Status {
 		message := strings.TrimSpace(envelope.Message)
 		if message == "" {
 			message = http.StatusText(resp.StatusCode)
+		}
+		// A reference Paystack has never seen can never be paid, so callers can
+		// close the intent instead of retrying it forever.
+		if resp.StatusCode == http.StatusNotFound || strings.Contains(strings.ToLower(message), "not found") {
+			return fmt.Errorf("paystack: %s (HTTP %d): %w", message, resp.StatusCode, ErrPaymentNotFound)
 		}
 		return fmt.Errorf("paystack: %s (HTTP %d)", message, resp.StatusCode)
 	}

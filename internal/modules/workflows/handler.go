@@ -360,6 +360,152 @@ func (h *Handler) ProviderCatalogue(c fiber.Ctx) error {
 	return c.JSON(fiber.Map{"providers": ProviderCatalogue()})
 }
 
+// ShippingProviders reports which carriers can serve a lane, with the reason
+// every locked provider is locked.
+func (h *Handler) ShippingProviders(c fiber.Ctx) error {
+	businessID, err := businessFrom(c)
+	if err != nil {
+		return err
+	}
+	view, err := h.service.ShippingProviders(c.Context(), businessID, c.Query("origin"), c.Query("destination"))
+	if err != nil {
+		return mapError(err)
+	}
+	return c.JSON(view)
+}
+
+// ActivateProvider switches on a carrier paid for by BizUp's own account.
+func (h *Handler) ActivateProvider(c fiber.Ctx) error {
+	businessID, err := businessFrom(c)
+	if err != nil {
+		return err
+	}
+	provider, message, warnings, err := h.service.ActivateProvider(c.Context(), businessID, c.Params("slug"))
+	if err != nil {
+		return mapError(err)
+	}
+	return c.JSON(fiber.Map{"provider": provider, "message": message, "warnings": warnings})
+}
+
+// ProviderSetupOptions lists the carrier's saved addresses and packages.
+func (h *Handler) ProviderSetupOptions(c fiber.Ctx) error {
+	businessID, err := businessFrom(c)
+	if err != nil {
+		return err
+	}
+	setup, err := h.service.ProviderSetupOptions(c.Context(), businessID, c.Params("slug"))
+	if err != nil {
+		return mapError(err)
+	}
+	return c.JSON(setup)
+}
+
+// ShippingAddresses lists the addresses the merchant saved in BizUp.
+func (h *Handler) ShippingAddresses(c fiber.Ctx) error {
+	businessID, err := businessFrom(c)
+	if err != nil {
+		return err
+	}
+	addresses, err := h.service.ShippingAddresses(c.Context(), businessID)
+	if err != nil {
+		return mapError(err)
+	}
+	return c.JSON(fiber.Map{"addresses": addresses})
+}
+
+// CreateShippingAddress saves an address in BizUp so every carrier can use it.
+func (h *Handler) CreateShippingAddress(c fiber.Ctx) error {
+	businessID, err := businessFrom(c)
+	if err != nil {
+		return err
+	}
+	var in AddressInput
+	if err := c.Bind().JSON(&in); err != nil {
+		return fiber.NewError(http.StatusBadRequest, "invalid request body")
+	}
+	address, err := h.service.CreateShippingAddress(c.Context(), businessID, in)
+	if err != nil {
+		return mapError(err)
+	}
+	return c.JSON(fiber.Map{"address": address})
+}
+
+// UpdateShippingAddress edits a saved address in BizUp.
+func (h *Handler) UpdateShippingAddress(c fiber.Ctx) error {
+	businessID, err := businessFrom(c)
+	if err != nil {
+		return err
+	}
+	var in AddressInput
+	if err := c.Bind().JSON(&in); err != nil {
+		return fiber.NewError(http.StatusBadRequest, "invalid request body")
+	}
+	address, notes, err := h.service.UpdateShippingAddress(c.Context(), businessID, c.Params("addressId"), in)
+	if err != nil {
+		return mapError(err)
+	}
+	return c.JSON(fiber.Map{"address": address, "notes": notes})
+}
+
+// DeleteShippingAddress removes a saved address from BizUp.
+func (h *Handler) DeleteShippingAddress(c fiber.Ctx) error {
+	businessID, err := businessFrom(c)
+	if err != nil {
+		return err
+	}
+	if err := h.service.DeleteShippingAddress(c.Context(), businessID, c.Params("addressId")); err != nil {
+		return mapError(err)
+	}
+	return c.JSON(fiber.Map{"ok": true})
+}
+
+// CreateProviderAddress adds a pickup/delivery address on the carrier account.
+func (h *Handler) CreateProviderAddress(c fiber.Ctx) error {
+	businessID, err := businessFrom(c)
+	if err != nil {
+		return err
+	}
+	var in AddressInput
+	if err := c.Bind().JSON(&in); err != nil {
+		return fiber.NewError(http.StatusBadRequest, "invalid request body")
+	}
+	address, err := h.service.CreateProviderAddress(c.Context(), businessID, c.Params("slug"), in)
+	if err != nil {
+		return mapError(err)
+	}
+	return c.JSON(fiber.Map{"address": address})
+}
+
+// SaveProviderSetup stores the merchant's pickup address, package and zone map.
+func (h *Handler) SaveProviderSetup(c fiber.Ctx) error {
+	businessID, err := businessFrom(c)
+	if err != nil {
+		return err
+	}
+	var in ShippingSetupInput
+	if err := c.Bind().JSON(&in); err != nil {
+		return fiber.NewError(http.StatusBadRequest, "invalid request body")
+	}
+	provider, warnings, err := h.service.SaveProviderSetup(c.Context(), businessID, c.Params("slug"), in)
+	if err != nil {
+		return mapError(err)
+	}
+	return c.JSON(fiber.Map{"provider": provider, "warnings": warnings})
+}
+
+// DeactivateProvider switches a carrier off without deleting its settings.
+func (h *Handler) DeactivateProvider(c fiber.Ctx) error {
+	businessID, err := businessFrom(c)
+	if err != nil {
+		return err
+	}
+	provider, err := h.service.DeactivateProvider(c.Context(), businessID, c.Params("slug"))
+	if err != nil {
+		return mapError(err)
+	}
+	return c.JSON(fiber.Map{"provider": provider})
+}
+
 func (h *Handler) DiscoverProvider(c fiber.Ctx) error {
 	businessID, err := businessFrom(c)
 	if err != nil {

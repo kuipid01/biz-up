@@ -58,8 +58,9 @@ type CustomerAddress struct {
 	Recipient string  `gorm:"type:varchar(100);not null;default:''" json:"recipient"`
 	Phone     *string `gorm:"type:varchar(50)" json:"phone,omitempty"`
 
-	AddressLine1 string  `gorm:"type:varchar(255);not null" json:"address_line_1"`
-	AddressLine2 *string `gorm:"type:varchar(255)" json:"address_line_2,omitempty"`
+	// The table spells these with an underscore, which GORM would not infer.
+	AddressLine1 string  `gorm:"column:address_line_1;type:varchar(255);not null" json:"address_line_1"`
+	AddressLine2 *string `gorm:"column:address_line_2;type:varchar(255)" json:"address_line_2,omitempty"`
 	City         string  `gorm:"type:varchar(100);not null;default:''" json:"city"`
 	State        string  `gorm:"type:varchar(100);not null;default:''" json:"state"`
 	Country      string  `gorm:"type:varchar(100);not null;default:''" json:"country"`

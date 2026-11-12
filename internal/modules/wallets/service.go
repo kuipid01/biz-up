@@ -3,6 +3,7 @@ package wallets
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -14,13 +15,18 @@ import (
 	apperrors "github.com/kuipid01/bizup/internal/platform/errors"
 )
 
-// Config controls funding limits and operations alerts.
+// Config controls funding limits, intent expiry and operations alerts.
 type Config struct {
 	Currency        string
 	MinFundingMinor int64
 	AlertEmail      string
 	CallbackURL     string
+	// IntentTTL is how long an unpaid funding intent stays pending before the
+	// janitor closes it. Zero means the default (24h).
+	IntentTTL time.Duration
 }
+
+const defaultIntentTTL = 24 * time.Hour
 
 type Service struct {
 	repo    *Repository
@@ -203,6 +209,98 @@ func (s *Service) ChargeDelivery(ctx context.Context, businessID uuid.UUID, amou
 		return nil, err
 	}
 	return wallet, nil
+}
+
+// JanitorResult summarises one expiry pass.
+type JanitorResult struct {
+	Expired int `json:"expired"`
+	Settled int `json:"settled"`
+	Skipped int `json:"skipped"`
+}
+
+// ExpireStaleFunding closes funding intents that were opened but never paid.
+// Each candidate is checked with the provider first, because a reference that
+// did get paid must be credited rather than discarded; intents that cannot be
+// checked (provider unreachable) stay pending and are retried on the next pass.
+func (s *Service) ExpireStaleFunding(ctx context.Context, before time.Time, limit int) (JanitorResult, error) {
+	var result JanitorResult
+	intents, err := s.repo.StalePendingFunding(ctx, before, limit)
+	if err != nil {
+		return result, err
+	}
+	for _, intent := range intents {
+		if s.gateway != nil && s.gateway.Configured() {
+			payment, err := s.gateway.Verify(ctx, intent.Reference)
+			// An unknown reference can never be paid; any other error means the
+			// provider could not answer, so the intent keeps its pending state.
+			if err != nil && !errors.Is(err, ErrPaymentNotFound) {
+				s.logger.Error("funding janitor could not verify an intent; leaving it pending",
+					"reference", intent.Reference, "error", err)
+				result.Skipped++
+				continue
+			}
+			if err == nil && payment != nil && payment.Status == "success" {
+				if _, _, err := s.settle(ctx, intent.Reference, payment); err != nil {
+					s.logger.Error("funding janitor could not settle a paid intent",
+						"reference", intent.Reference, "error", err)
+					result.Skipped++
+					continue
+				}
+				s.logger.Info("funding janitor settled a late payment", "reference", intent.Reference)
+				result.Settled++
+				continue
+			}
+		}
+		expired, err := s.repo.ExpireFunding(ctx, intent.ID)
+		if err != nil {
+			s.logger.Error("funding janitor could not expire an intent",
+				"reference", intent.Reference, "error", err)
+			result.Skipped++
+			continue
+		}
+		if expired {
+			result.Expired++
+		}
+	}
+	return result, nil
+}
+
+// StartFundingJanitor runs the expiry pass until ctx is cancelled.
+func (s *Service) StartFundingJanitor(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		interval = 15 * time.Minute
+	}
+	ttl := s.cfg.IntentTTL
+	if ttl <= 0 {
+		ttl = defaultIntentTTL
+	}
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				func() {
+					defer func() {
+						if r := recover(); r != nil {
+							s.logger.Error("funding janitor panic", "error", fmt.Sprint(r))
+						}
+					}()
+					result, err := s.ExpireStaleFunding(ctx, time.Now().UTC().Add(-ttl), 50)
+					if err != nil {
+						s.logger.Error("funding janitor pass failed", "error", err)
+						return
+					}
+					if result.Expired > 0 || result.Settled > 0 || result.Skipped > 0 {
+						s.logger.Info("funding janitor pass",
+							"expired", result.Expired, "settled", result.Settled, "skipped", result.Skipped)
+					}
+				}()
+			}
+		}
+	}()
 }
 
 func (s *Service) Balance(ctx context.Context, businessID uuid.UUID) (int64, string, error) {

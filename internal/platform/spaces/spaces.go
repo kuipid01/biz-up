@@ -79,6 +79,26 @@ func New(cfg Config) (*Store, error) {
 // Upload stores media bytes under a business-scoped key and returns the public
 // URL. Objects are immutable and cached for a year. Spaces remains available as
 // a legacy fallback when Cloudinary is not configured.
+// Delete removes an object by its public URL, refusing URLs from another bucket
+// or outside this store's prefix.
+func (store *Store) Delete(ctx context.Context, publicURL string) error {
+	publicBase := strings.TrimRight(store.publicBase, "/")
+	key := strings.TrimPrefix(strings.TrimSpace(publicURL), publicBase+"/")
+	if key == "" || key == publicURL {
+		return fmt.Errorf("media URL is outside this bucket")
+	}
+	if store.prefix != "" && !strings.HasPrefix(key, store.prefix+"/") {
+		return fmt.Errorf("media URL is outside this store's prefix")
+	}
+	if _, err := store.client.DeleteObject(ctx, &s3.DeleteObjectInput{
+		Bucket: aws.String(store.bucket),
+		Key:    aws.String(key),
+	}); err != nil {
+		return fmt.Errorf("delete media from spaces: %w", err)
+	}
+	return nil
+}
+
 func (store *Store) Upload(
 	ctx context.Context,
 	businessID uuid.UUID,

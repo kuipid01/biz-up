@@ -16,16 +16,24 @@ func RegisterProtectedRoutes(router fiber.Router, handler *Handler) {
 	router.Post("/twilio/test", handler.TestTwilio)
 	router.Delete("/twilio", handler.DisconnectTwilio)
 
+	// Option 3: Meta WhatsApp Cloud API (test number now, production later)
+	router.Post("/meta", handler.ConnectMeta)
+	router.Post("/meta/embedded", handler.ConnectMetaEmbedded)
+	router.Get("/meta", handler.GetMetaStatus)
+	router.Delete("/meta", handler.DisconnectMeta)
+	router.Post("/meta/test", handler.TestMeta)
+
 	// Send messages
 	router.Post("/messages", handler.SendMessage)
-
-	// Test webhook endpoint with auth context
-	router.Post("/webhook/:connectionId", handler.Webhook)
-	router.Post("/webhook", handler.Webhook)
 }
 
 // RegisterPublicRoutes registers unauthenticated callbacks (e.g. from Twilio servers).
 func RegisterPublicRoutes(router fiber.Router, handler *Handler) {
+	// Meta's callback. Registered before the parameterised Twilio webhook so
+	// GET/POST /webhook/meta can never be swallowed by /webhook/:connectionId.
+	router.Get("/webhook/meta", handler.MetaWebhookVerify)
+	router.Post("/webhook/meta", handler.MetaWebhook)
+
 	router.Post("/webhook/:connectionId", handler.Webhook)
 	router.Post("/webhook", handler.Webhook)
 }

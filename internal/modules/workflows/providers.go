@@ -64,32 +64,88 @@ type deliveryAdapter interface {
 
 // ProviderCatalogueEntry lists a carrier or aggregator we can offer. Listing a
 // provider is not the same as having an adapter: only AdapterReady entries can
-// be connected and booked.
+// be connected and booked. Coverage is split by lane so the UI can answer
+// "can this provider move a parcel from A to B" instead of guessing from a
+// single country list.
 type ProviderCatalogueEntry struct {
-	Slug         string   `json:"slug"`
-	Name         string   `json:"name"`
-	Type         string   `json:"type"`
-	Countries    []string `json:"countries"`
-	AdapterReady bool     `json:"adapter_ready"`
-	Notes        string   `json:"notes,omitempty"`
+	Slug                 string   `json:"slug"`
+	Name                 string   `json:"name"`
+	Type                 string   `json:"type"`
+	Countries            []string `json:"countries"`
+	OriginCountries      []string `json:"origin_countries"`
+	DestinationCountries []string `json:"destination_countries"`
+	Capabilities         []string `json:"capabilities"`
+	Currencies           []string `json:"currencies"`
+	IntegrationStatus    string   `json:"integration_status"`
+	AdapterReady         bool     `json:"adapter_ready"`
+	RequiresCredentials  bool     `json:"requires_credentials"`
+	Notes                string   `json:"notes,omitempty"`
 }
 
+const (
+	IntegrationLive    = "live"
+	IntegrationSandbox = "sandbox"
+	IntegrationListed  = "listed"
+)
+
 func ProviderCatalogue() []ProviderCatalogueEntry {
+	ng := []string{"NG"}
+	za := []string{"ZA"}
+	gh := []string{"GH"}
+	ke := []string{"KE"}
+	panAfrican := []string{"NG", "GH", "KE", "ZA"}
 	return []ProviderCatalogueEntry{
-		{Slug: ProviderShipbubble, Name: "Shipbubble", Type: "aggregator", Countries: []string{"NG"}, AdapterReady: true, Notes: "Live rates and labels; wallet-funded account."},
-		{Slug: ProviderBizUp, Name: "BizUp Riders", Type: "own_fleet", Countries: []string{"NG"}, AdapterReady: true, Notes: "Merchant-managed riders."},
-		{Slug: ProviderTerminalAfrica, Name: "Terminal Africa", Type: "aggregator", Countries: []string{"NG"}, AdapterReady: true, Notes: "Live rates, pickup booking and tracking; DHL, GIGL, Fez, UPS and local riders."},
-		{Slug: "sendbox", Name: "Sendbox", Type: "aggregator", Countries: []string{"NG"}, Notes: "Local and international couriers."},
-		{Slug: "bobgo", Name: "Bob Go (uAfrica)", Type: "aggregator", Countries: []string{"ZA"}, Notes: "The Courier Guy, Fastway, Internet Express and Pargo."},
-		{Slug: "courier_guy", Name: "The Courier Guy", Type: "courier", Countries: []string{"ZA"}, Notes: "Direct courier API."},
-		{Slug: "pargo", Name: "Pargo", Type: "pudo", Countries: []string{"ZA"}, Notes: "Click-and-collect pickup points."},
-		{Slug: "shaq_express", Name: "ShaQ Express", Type: "courier", Countries: []string{"GH"}, Notes: "Nationwide courier with merchant API."},
-		{Slug: "swoove", Name: "Swoove", Type: "aggregator", Countries: []string{"GH"}, Notes: "Bike and van courier aggregation."},
-		{Slug: "pickup_mtaani", Name: "Pickup Mtaani", Type: "pudo", Countries: []string{"KE"}, Notes: "Agent drop-off and pickup network."},
-		{Slug: "glovo", Name: "Glovo On-Demand", Type: "on_demand", Countries: []string{"KE"}, Notes: "Instant intra-city delivery."},
-		{Slug: "wells_fargo", Name: "Wells Fargo Courier", Type: "courier", Countries: []string{"KE"}, Notes: "Nationwide inter-county shipping."},
-		{Slug: "dhl_express", Name: "DHL Express", Type: "international", Countries: []string{"NG", "GH", "KE", "ZA"}, Notes: "Unified developer API; premium rates."},
-		{Slug: "aramex", Name: "Aramex", Type: "international", Countries: []string{"NG", "GH", "KE", "ZA"}, Notes: "Unified developer API; premium rates."},
+		{Slug: ProviderShipbubble, Name: "Shipbubble", Type: "aggregator", Countries: ng,
+			OriginCountries: ng, DestinationCountries: ng,
+			Capabilities: []string{"quote", "book"}, Currencies: []string{"NGN"},
+			IntegrationStatus: IntegrationSandbox, AdapterReady: true, RequiresCredentials: true,
+			Notes: "Live rates and labels; wallet-funded account. Nigeria only."},
+		{Slug: ProviderBizUp, Name: "Your riders", Type: "own_fleet", Countries: ng,
+			OriginCountries: ng, DestinationCountries: ng,
+			Capabilities: []string{"quote", "book"}, Currencies: []string{"NGN"},
+			IntegrationStatus: IntegrationLive, AdapterReady: true,
+			Notes: "You add the riders and set what each zone costs; no external account."},
+		{Slug: ProviderTerminalAfrica, Name: "Terminal Africa", Type: "aggregator", Countries: ng,
+			OriginCountries: ng, DestinationCountries: ng,
+			Capabilities: []string{"quote", "book", "track"}, Currencies: []string{"NGN"},
+			IntegrationStatus: IntegrationSandbox, AdapterReady: true, RequiresCredentials: true,
+			Notes: "Live rates, pickup booking and tracking; DHL, GIGL, Fez, UPS and local riders."},
+		{Slug: "sendbox", Name: "Sendbox", Type: "aggregator", Countries: ng,
+			OriginCountries: ng, DestinationCountries: ng, Currencies: []string{"NGN"},
+			IntegrationStatus: IntegrationListed, Notes: "Local and international couriers."},
+		{Slug: "bobgo", Name: "Bob Go (uAfrica)", Type: "aggregator", Countries: za,
+			OriginCountries: za, DestinationCountries: za, Currencies: []string{"ZAR"},
+			IntegrationStatus: IntegrationListed,
+			Notes:             "The Courier Guy, Fastway, Internet Express and Pargo."},
+		{Slug: "courier_guy", Name: "The Courier Guy", Type: "courier", Countries: za,
+			OriginCountries: za, DestinationCountries: za, Currencies: []string{"ZAR"},
+			IntegrationStatus: IntegrationListed, Notes: "Direct courier API."},
+		{Slug: "pargo", Name: "Pargo", Type: "pudo", Countries: za,
+			OriginCountries: za, DestinationCountries: za, Currencies: []string{"ZAR"},
+			IntegrationStatus: IntegrationListed, Notes: "Click-and-collect pickup points."},
+		{Slug: "shaq_express", Name: "ShaQ Express", Type: "courier", Countries: gh,
+			OriginCountries: gh, DestinationCountries: gh, Currencies: []string{"GHS"},
+			IntegrationStatus: IntegrationListed, Notes: "Nationwide courier with merchant API."},
+		{Slug: "swoove", Name: "Swoove", Type: "aggregator", Countries: gh,
+			OriginCountries: gh, DestinationCountries: gh, Currencies: []string{"GHS"},
+			IntegrationStatus: IntegrationListed, Notes: "Bike and van courier aggregation."},
+		{Slug: "pickup_mtaani", Name: "Pickup Mtaani", Type: "pudo", Countries: ke,
+			OriginCountries: ke, DestinationCountries: ke, Currencies: []string{"KES"},
+			IntegrationStatus: IntegrationListed, Notes: "Agent drop-off and pickup network."},
+		{Slug: "glovo", Name: "Glovo On-Demand", Type: "on_demand", Countries: ke,
+			OriginCountries: ke, DestinationCountries: ke, Currencies: []string{"KES"},
+			IntegrationStatus: IntegrationListed, Notes: "Instant intra-city delivery."},
+		{Slug: "wells_fargo", Name: "Wells Fargo Courier", Type: "courier", Countries: ke,
+			OriginCountries: ke, DestinationCountries: ke, Currencies: []string{"KES"},
+			IntegrationStatus: IntegrationListed, Notes: "Nationwide inter-county shipping."},
+		{Slug: "dhl_express", Name: "DHL Express", Type: "international", Countries: panAfrican,
+			OriginCountries: panAfrican, DestinationCountries: []string{"NG", "GH", "KE", "ZA"},
+			Currencies:        []string{"NGN", "GHS", "KES", "ZAR"},
+			IntegrationStatus: IntegrationListed, Notes: "Unified developer API; premium rates."},
+		{Slug: "aramex", Name: "Aramex", Type: "international", Countries: panAfrican,
+			OriginCountries: panAfrican, DestinationCountries: []string{"NG", "GH", "KE", "ZA"},
+			Currencies:        []string{"NGN", "GHS", "KES", "ZAR"},
+			IntegrationStatus: IntegrationListed, Notes: "Unified developer API; premium rates."},
 	}
 }
 
@@ -118,6 +174,73 @@ type ProviderSetup struct {
 	Addresses  []ProviderAddress  `json:"addresses"`
 	Categories []ProviderCategory `json:"categories"`
 	Parcels    []ProviderParcel   `json:"parcels,omitempty"`
+}
+
+func joinAddressParts(parts ...string) string {
+	kept := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			kept = append(kept, trimmed)
+		}
+	}
+	return strings.Join(kept, ", ")
+}
+
+// countryLabel turns an ISO code into the country name some carriers require in
+// the address string.
+func countryLabel(code string) string {
+	switch strings.ToUpper(strings.TrimSpace(code)) {
+	case "NG":
+		return "Nigeria"
+	case "GH":
+		return "Ghana"
+	case "KE":
+		return "Kenya"
+	case "ZA":
+		return "South Africa"
+	default:
+		return strings.TrimSpace(code)
+	}
+}
+
+func splitPersonName(name string) (string, string) {
+	parts := strings.Fields(strings.TrimSpace(name))
+	switch len(parts) {
+	case 0:
+		return "", ""
+	case 1:
+		return parts[0], ""
+	default:
+		return parts[0], strings.Join(parts[1:], " ")
+	}
+}
+
+// addressUpdater is implemented by adapters that can edit an address they
+// already hold, so a BizUp edit can reach the carrier's copy.
+type addressUpdater interface {
+	UpdateAddress(ctx context.Context, ref string, input AddressInput) error
+}
+
+// AddressInput is a merchant-entered pickup or delivery address. Latitude and
+// longitude are optional but make validation much more accurate where the
+// provider supports them.
+type AddressInput struct {
+	Name      string  `json:"name"`
+	Phone     string  `json:"phone"`
+	Email     string  `json:"email"`
+	Address   string  `json:"address"`
+	City      string  `json:"city"`
+	State     string  `json:"state"`
+	Country   string  `json:"country"`
+	Zip       string  `json:"zip"`
+	Latitude  float64 `json:"latitude"`
+	Longitude float64 `json:"longitude"`
+}
+
+// addressCreator is implemented by adapters that can register a new address on
+// the carrier account, so merchants never have to leave BizUp to add one.
+type addressCreator interface {
+	CreateAddress(ctx context.Context, input AddressInput) (ProviderAddress, error)
 }
 
 // setupDiscoverer is implemented by adapters that can list the account's saved
@@ -255,10 +378,17 @@ func parseShipbubbleConfig(raw map[string]any) (shipbubbleConfig, error) {
 	return cfg, nil
 }
 
+// validate only checks the credential. Platform activation succeeds with the
+// platform token alone; the booking fields are checked when a quote is asked
+// for, so a merchant is never told a carrier is broken when it is just unset.
 func (c shipbubbleConfig) validate() error {
 	if c.APIToken == "" {
 		return fmt.Errorf("shipbubble API token is required")
 	}
+	return nil
+}
+
+func (c *shipbubbleConfig) validateBooking() error {
 	if c.SenderAddressCode <= 0 {
 		return fmt.Errorf("shipbubble sender_address_code is required")
 	}
@@ -309,6 +439,7 @@ func (a *shipbubbleAdapter) Slug() string { return ProviderShipbubble }
 type shipbubbleEnvelope struct {
 	Status  string          `json:"status"`
 	Message string          `json:"message"`
+	Errors  []string        `json:"errors"`
 	Data    json.RawMessage `json:"data"`
 }
 
@@ -339,14 +470,26 @@ func (a *shipbubbleAdapter) do(ctx context.Context, method, path string, body an
 	var envelope shipbubbleEnvelope
 	_ = json.Unmarshal(raw, &envelope)
 	if resp.StatusCode == http.StatusUnauthorized {
-		return fmt.Errorf("shipbubble rejected the API key (HTTP 401)")
+		return apperrors.Invalid(fmt.Errorf("shipbubble rejected the API key (HTTP 401)"))
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 || strings.EqualFold(envelope.Status, "failed") {
 		message := strings.TrimSpace(envelope.Message)
 		if message == "" {
 			message = http.StatusText(resp.StatusCode)
 		}
-		return fmt.Errorf("shipbubble: %s (HTTP %d)", message, resp.StatusCode)
+		if len(envelope.Errors) > 0 {
+			// Shipbubble puts the actionable reason ("Recipient valid email address
+			// is required", …) in errors, not in message.
+			message = strings.TrimSpace(message + ": " + strings.Join(envelope.Errors, "; "))
+		}
+		providerErr := fmt.Errorf("shipbubble: %s (HTTP %d)", message, resp.StatusCode)
+		// A rejected address or key is the merchant's to fix, so it must not look
+		// like the provider is down. Shipbubble reports a failed validation as
+		// HTTP 200 with status "failed".
+		if (resp.StatusCode >= 400 && resp.StatusCode < 500) || strings.EqualFold(envelope.Status, "failed") {
+			return apperrors.Invalid(providerErr)
+		}
+		return providerErr
 	}
 	if out != nil {
 		payload := envelope.Data
@@ -406,6 +549,79 @@ func (a *shipbubbleAdapter) Discover(ctx context.Context) (ProviderSetup, error)
 	return setup, nil
 }
 
+// CreateAddress registers a pickup/delivery address on Shipbubble. Their API
+// creates addresses through validation, which returns the address_code.
+func (a *shipbubbleAdapter) CreateAddress(ctx context.Context, in AddressInput) (ProviderAddress, error) {
+	// Shipbubble only validates an address string that carries the city, state
+	// and country, so the form's parts are joined into one line.
+	payload := map[string]any{
+		"name":    in.Name,
+		"email":   in.Email,
+		"phone":   in.Phone,
+		"address": joinAddressParts(in.Address, in.City, in.State, countryLabel(in.Country)),
+	}
+
+	// Coordinates take precedence over the address string in Shipbubble's
+	// validator, so a point it cannot resolve would otherwise hide a perfectly
+	// good typed address. Try the point first, then the text on its own.
+	attempts := []map[string]any{payload}
+	if in.Latitude != 0 && in.Longitude != 0 {
+		withPoint := map[string]any{"latitude": in.Latitude, "longitude": in.Longitude}
+		for key, value := range payload {
+			withPoint[key] = value
+		}
+		attempts = []map[string]any{withPoint, payload}
+	}
+
+	var reason error
+	for _, attempt := range attempts {
+		// do() already unwraps the envelope's data, so this is the address itself.
+		var out struct {
+			AddressCode      int    `json:"address_code"`
+			FormattedAddress string `json:"formatted_address"`
+			Name             string `json:"name"`
+			Phone            string `json:"phone"`
+		}
+		if err := a.do(ctx, http.MethodPost, "/shipping/address/validate", attempt, &out); err != nil {
+			reason = err
+			continue
+		}
+		if out.AddressCode <= 0 {
+			reason = fmt.Errorf("we could not find a verified address there")
+			continue
+		}
+		return ProviderAddress{
+			AddressCode: out.AddressCode,
+			Name:        defaultString(out.Name, in.Name),
+			Address:     out.FormattedAddress,
+			Phone:       defaultString(out.Phone, in.Phone),
+		}, nil
+	}
+	if reason == nil {
+		reason = fmt.Errorf("we could not find a verified address there")
+	}
+	// A rejected address is something the merchant can fix, so it must read as
+	// their input being wrong, not as the carrier being down.
+	return ProviderAddress{}, apperrors.Invalid(fmt.Errorf(
+		"%v — add a street or landmark with the area, then the city and state", reason))
+}
+
+// UpdateAddress edits the contact details of a validated Shipbubble address.
+// Shipbubble refuses to re-geocode an existing address, so the street it
+// verified stays as it is.
+func (a *shipbubbleAdapter) UpdateAddress(ctx context.Context, ref string, in AddressInput) error {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return fmt.Errorf("shipbubble address id is missing")
+	}
+	payload := map[string]any{
+		"name":  in.Name,
+		"email": in.Email,
+		"phone": in.Phone,
+	}
+	return a.do(ctx, http.MethodPatch, "/shipping/address/"+ref, payload, nil)
+}
+
 func (a *shipbubbleAdapter) Test(ctx context.Context) (string, error) {
 	var out struct {
 		Balance  float64 `json:"balance"`
@@ -445,6 +661,9 @@ type shipbubbleCourier struct {
 }
 
 func (a *shipbubbleAdapter) Quote(ctx context.Context, businessID uuid.UUID, req DeliveryQuoteRequest) ([]Quote, error) {
+	if err := a.cfg.validateBooking(); err != nil {
+		return nil, err
+	}
 	receiver, err := a.cfg.receiverCode(req.Zone)
 	if err != nil {
 		return nil, err
@@ -590,10 +809,16 @@ func parseTerminalAfricaConfig(raw map[string]any) (terminalAfricaConfig, error)
 	return cfg, nil
 }
 
+// validate only checks the credential so platform activation can verify the
+// account before the merchant has supplied pickup/delivery addresses.
 func (c *terminalAfricaConfig) validate() error {
 	if c.APIToken == "" {
 		return fmt.Errorf("terminal africa API token is required")
 	}
+	return nil
+}
+
+func (c *terminalAfricaConfig) validateBooking() error {
 	if c.PickupAddress == "" {
 		return fmt.Errorf("terminal africa pickup_address is required")
 	}
@@ -708,7 +933,9 @@ func (a *terminalAfricaAdapter) do(ctx context.Context, method, path string, bod
 	var envelope terminalAfricaEnvelope
 	_ = json.Unmarshal(raw, &envelope)
 	if resp.StatusCode == http.StatusUnauthorized {
-		return fmt.Errorf("terminal africa rejected the API key (HTTP 401)")
+		// A key that is missing KYC or belongs to the other environment is a
+		// credential problem, not an outage — say so instead of a bare 503.
+		return apperrors.Invalid(fmt.Errorf("terminal africa rejected the API key (HTTP 401) — check that the key matches the environment (live vs sandbox) and that its account completed KYC"))
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 || (len(envelope.Data) > 0 && !envelope.Status) {
 		message := strings.TrimSpace(envelope.Message)
@@ -802,6 +1029,81 @@ func (a *terminalAfricaAdapter) Discover(ctx context.Context) (ProviderSetup, er
 	return setup, nil
 }
 
+// CreateAddress registers an address on Terminal Africa. City and state are
+// required by them; the rest is passed through when present.
+func (a *terminalAfricaAdapter) CreateAddress(ctx context.Context, in AddressInput) (ProviderAddress, error) {
+	first, last := splitPersonName(in.Name)
+	payload := map[string]any{
+		"name":           in.Name,
+		"first_name":     first,
+		"last_name":      last,
+		"phone":          in.Phone,
+		"line1":          in.Address,
+		"city":           in.City,
+		"state":          in.State,
+		"country":        strings.ToUpper(in.Country),
+		"is_residential": true,
+	}
+	if in.Email != "" {
+		payload["email"] = in.Email
+	}
+	if in.Zip != "" {
+		payload["zip"] = in.Zip
+	}
+	if in.Latitude != 0 && in.Longitude != 0 {
+		payload["coordinates"] = map[string]any{"lat": in.Latitude, "lng": in.Longitude}
+	}
+	var out struct {
+		AddressID string `json:"address_id"`
+		Name      string `json:"name"`
+		Line1     string `json:"line1"`
+		City      string `json:"city"`
+		State     string `json:"state"`
+		Phone     string `json:"phone"`
+	}
+	if err := a.do(ctx, http.MethodPost, "/addresses", payload, &out); err != nil {
+		return ProviderAddress{}, err
+	}
+	if strings.TrimSpace(out.AddressID) == "" {
+		return ProviderAddress{}, fmt.Errorf("terminal africa did not return an address id")
+	}
+	formatted := strings.TrimSpace(strings.Join([]string{out.Line1, out.City, out.State}, ", "))
+	return ProviderAddress{
+		ID:      out.AddressID,
+		Name:    defaultString(out.Name, in.Name),
+		Address: formatted,
+		Phone:   defaultString(out.Phone, in.Phone),
+	}, nil
+}
+
+// UpdateAddress rewrites a Terminal Africa address in place.
+func (a *terminalAfricaAdapter) UpdateAddress(ctx context.Context, ref string, in AddressInput) error {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return fmt.Errorf("terminal africa address id is missing")
+	}
+	first, last := splitPersonName(in.Name)
+	payload := map[string]any{
+		"first_name":     first,
+		"last_name":      last,
+		"line1":          in.Address,
+		"city":           in.City,
+		"state":          in.State,
+		"country":        strings.ToUpper(in.Country),
+		"is_residential": true,
+	}
+	if in.Phone != "" {
+		payload["phone"] = in.Phone
+	}
+	if in.Email != "" {
+		payload["email"] = in.Email
+	}
+	if in.Zip != "" {
+		payload["zip"] = in.Zip
+	}
+	return a.do(ctx, http.MethodPut, "/addresses/"+ref, payload, nil)
+}
+
 func (a *terminalAfricaAdapter) Test(ctx context.Context) (string, error) {
 	var out struct {
 		Pagination struct {
@@ -815,6 +1117,9 @@ func (a *terminalAfricaAdapter) Test(ctx context.Context) (string, error) {
 }
 
 func (a *terminalAfricaAdapter) Quote(ctx context.Context, businessID uuid.UUID, req DeliveryQuoteRequest) ([]Quote, error) {
+	if err := a.cfg.validateBooking(); err != nil {
+		return nil, err
+	}
 	delivery, err := a.cfg.deliveryAddress(req.Zone)
 	if err != nil {
 		return nil, err
@@ -877,6 +1182,9 @@ func (a *terminalAfricaAdapter) Quote(ctx context.Context, businessID uuid.UUID,
 }
 
 func (a *terminalAfricaAdapter) Book(ctx context.Context, businessID uuid.UUID, quote quotePayload) (map[string]any, error) {
+	if err := a.cfg.validateBooking(); err != nil {
+		return nil, err
+	}
 	if quote.RateID == "" {
 		return nil, fmt.Errorf("the selected terminal africa quote is incomplete; request a fresh quote")
 	}

@@ -197,6 +197,104 @@ func (store *Store) Upload(
 	return result.SecureURL, nil
 }
 
+// Delete destroys an asset that was uploaded but never attached to a product.
+// The public id and resource kind are read back from the public URL, and only
+// URLs inside this environment's own folder are touched.
+func (store *Store) Delete(ctx context.Context, publicURL string) error {
+	kind, publicID, err := store.assetFromURL(publicURL)
+	if err != nil {
+		return err
+	}
+	timestamp := time.Now().Unix()
+	params := map[string]string{
+		"public_id":  publicID,
+		"timestamp":  strconv.FormatInt(timestamp, 10),
+		"invalidate": "true",
+	}
+
+	form := url.Values{}
+	form.Set("public_id", publicID)
+	form.Set("timestamp", params["timestamp"])
+	form.Set("invalidate", "true")
+	form.Set("api_key", store.apiKey)
+	form.Set("signature", signParams(params, store.apiSecret))
+
+	endpoint := store.baseURL + "/" + url.PathEscape(store.cloudName) + "/" + string(kind) + "/destroy"
+	request, err := http.NewRequestWithContext(
+		ctx,
+		http.MethodPost,
+		endpoint,
+		strings.NewReader(form.Encode()),
+	)
+	if err != nil {
+		return fmt.Errorf("build Cloudinary delete request: %w", err)
+	}
+	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	request.Header.Set("Accept", "application/json")
+
+	response, err := store.client.Do(request)
+	if err != nil {
+		return fmt.Errorf("call Cloudinary delete: %w", err)
+	}
+	defer response.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(response.Body, maxResponseBytes))
+
+	var result struct {
+		Result string `json:"result"`
+		Error  struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	_ = json.Unmarshal(raw, &result)
+	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
+		message := strings.TrimSpace(result.Error.Message)
+		if message == "" {
+			message = http.StatusText(response.StatusCode)
+		}
+		return fmt.Errorf("Cloudinary delete failed (%d): %s", response.StatusCode, truncate(message, 300))
+	}
+	return nil
+}
+
+// assetFromURL extracts the resource kind and public id from a Cloudinary URL,
+// refusing anything outside the folder this store writes to.
+func (store *Store) assetFromURL(publicURL string) (media.Kind, string, error) {
+	parsed, err := url.Parse(strings.TrimSpace(publicURL))
+	if err != nil {
+		return "", "", fmt.Errorf("invalid media URL")
+	}
+	path := strings.TrimPrefix(parsed.Path, "/")
+	index := strings.LastIndex(path, "/upload/")
+	if index < 0 {
+		return "", "", fmt.Errorf("media URL is not a Cloudinary asset")
+	}
+	// The resource kind is the path segment right before /upload/.
+	prefix := path[:index]
+	segment := prefix
+	if slash := strings.LastIndex(prefix, "/"); slash >= 0 {
+		segment = prefix[slash+1:]
+	}
+	kind := media.Kind(segment)
+	if err := media.ValidateKind(kind); err != nil {
+		return "", "", err
+	}
+	asset := path[index+len("/upload/"):]
+	// Drop a transformation/version segment such as `v1794485337/`.
+	if segment, rest, found := strings.Cut(asset, "/"); found && strings.HasPrefix(segment, "v") {
+		if _, convErr := strconv.Atoi(strings.TrimPrefix(segment, "v")); convErr == nil {
+			asset = rest
+		}
+	}
+	if dot := strings.LastIndex(asset, "."); dot > strings.LastIndex(asset, "/") {
+		asset = asset[:dot]
+	}
+	folder := store.folder + "/"
+	if !strings.HasPrefix(asset, folder) {
+		return "", "", fmt.Errorf("media URL is outside this store's folder")
+	}
+	return kind, asset, nil
+}
+
 func signParams(params map[string]string, apiSecret string) string {
 	keys := make([]string, 0, len(params))
 	for key := range params {
