@@ -31,13 +31,57 @@ one or more purchasable variants with exact integer minor-unit prices.
 
 Product and variant image uploads use `POST
 /api/v1/businesses/{businessID}/uploads/images` with a multipart `file` field
-(JPEG, PNG, GIF, or WebP, up to 5 MiB). Images are stored in DigitalOcean
-Spaces and the response returns the public `url`, which is then saved in the
-product or variant `images` array. Configure `DO_SPACES_KEY`,
-`DO_SPACES_SECRET`, `DO_SPACES_REGION`, and `DO_SPACES_BUCKET`; optionally set
-`DO_SPACES_ENDPOINT`, `DO_SPACES_CDN_ENDPOINT`, and `DO_SPACES_PREFIX`. The
-bucket must permit public reads (`public-read` object ACLs), and its CORS
-settings are not needed for simple image rendering.
+(JPEG, PNG, GIF, or WebP, up to 5 MiB). Video uploads use `POST
+/api/v1/businesses/{businessID}/uploads/videos` with MP4, WebM, or MOV files up
+to 100 MiB. Both endpoints return the public `url` and `media_type`.
+Product and variant records store up to 12 image URLs in `images` and up to four
+video URLs in `videos`.
+
+`MEDIA_PROVIDER` defaults to `cloudinary`. Configure `CLOUDINARY_CLOUD_NAME`,
+`CLOUDINARY_API_KEY`, and `CLOUDINARY_API_SECRET`; uploads are signed server-side
+with a timestamp and scoped under `CLOUDINARY_FOLDER` (default `bizup`). Image
+and video assets use Cloudinary's corresponding resource type. DigitalOcean
+Spaces remains in the codebase as a legacy adapter but is never selected
+implicitly: set `MEDIA_PROVIDER=spaces` to use it. Without provider credentials,
+uploads return `503` and the rest of the API continues to run.
+
+## AI product drafts
+
+`POST /api/v1/businesses/{businessID}/products/draft` turns a merchant's
+natural-language description into the fields the product wizard edits:
+
+```json
+{
+  "prompt": "White linen shirt, sizes S to XL, in white and navy, 15k",
+  "categories": ["Menswear", "Womenswear"],
+  "currency": "NGN"
+}
+```
+
+The response is `{title, description, category, price, options[]}`, where
+`price` is in major currency units and each option is `{name, values[]}`. The
+server validates and normalizes the model output before returning it. The
+route requires business membership and never writes a product by itself; the
+merchant still reviews the draft and submits the normal create-product request.
+
+Set `GEMINI_API_KEY` to enable the Gemini adapter. `GEMINI_MODEL` defaults to
+`gemini-3.8-flash`, and `GEMINI_BASE_URL` defaults to the public Gemini API.
+When no key is configured the endpoint returns `503`; the frontend then uses
+its small local parser and tells the merchant that AI was unavailable. The
+provider-neutral interface lives in `internal/platform/ai`; the product-specific
+schema, prompt, and normalization live in
+`internal/modules/catalogue/service/drafter.go`, so another model can be added
+as an adapter without changing the product endpoint.
+
+CSV column mapping uses the same harness. `POST
+/api/v1/businesses/{businessID}/imports/suggest-mapping` accepts a multipart
+`file` and a `category_id`, reads only the headers and a few sample rows, and
+returns `{headers, sample_rows, attributes, mapping, source, notice}`. The
+mapping covers title, description, SKU, price, barcode, grouping, category
+schema attributes, and variant option columns. Gemini is used when configured;
+otherwise the importer falls back to common header names such as `Name`,
+`Variant SKU`, and `Handle`. The merchant reviews the mapping in the import
+modal before any rows are staged, approved, or committed.
 
 CSV uploads use the merchant-supplied `mapping` JSON multipart field and are
 stored privately under `IMPORT_STORAGE_DIR` (default `backend/var/imports`).
@@ -147,3 +191,43 @@ Apply the Google identity schema change with `make migrate` before enabling
 Google sign-in. It permits a null password hash for Google-only users and stores
 the unique Google subject; Google provider access tokens are not stored.# biz-up
 # biz-up
+
+## Workflow automation engine
+
+Graph workflows live under `/api/v1/businesses/{businessID}/automations/workflows`.
+The engine persists an editable draft and immutable published versions, validates graphs
+server-side with structured node-level errors, and executes them from order lifecycle
+events (`order.created`, `order.paid`, `payment.successful`, `order.cancelled`,
+`order.shipped`, `order.delivered`).
+
+Events are written to the `automation_events` outbox in the orders service after the order
+transaction commits. An in-process dispatcher polls every two seconds with
+`FOR UPDATE SKIP LOCKED`; the unique `(event_id, workflow_id)` index makes duplicate events
+idempotent. Riders (`automation_riders`) and provider connections
+(`automation_providers`) are business-scoped. Shipping zones reuse the existing
+`shipping_zones`/`shipping_rates` API. `POST /workflows/:id/test` uses safe dependencies
+and performs no external side effects.
+
+Delivery providers run through adapters: `shipbubble` uses the live rates and shipping
+label API (with a wallet-balance credential check and per-business credentials) and
+`bizup` quotes and books your own riders. Quote and booking remain separate operations.
+GIG and Kwik have no adapter and are rejected at connect time. Email notifications use
+the platform mail sender. See
+`docs/automation-architecture.md`, `docs/automation-api-contracts.md`, and
+`docs/automation-end-to-end-verification.md`.
+
+## Delivery wallet and funding
+
+Businesses have a prepaid delivery wallet (`business_wallets`) with an append-only
+ledger (`wallet_transactions`). Card funding uses Paystack: `POST
+/businesses/:id/wallet/fund` creates a pending intent and returns an authorization URL;
+the wallet is credited only after `/wallet/fund/verify` or a signature-checked
+`/webhooks/paystack` charge. The minimum top-up defaults to ₦10,000
+(`WALLET_MIN_FUNDING_MINOR`). A successful top-up emails `WALLET_ALERT_EMAIL` so
+operations can prefund the carrier account.
+
+Carrier bookings require the wallet to cover the quote before a label is requested, then
+debit the final carrier fee once per provider order id. The provider catalogue
+(`/automations/providers/catalogue`) lists carriers by country and distinguishes
+adapter-ready providers from carriers that are only planned. See
+`docs/wallet-and-provider-rollout.md`.

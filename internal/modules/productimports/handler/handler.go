@@ -113,6 +113,43 @@ func (handler *Handler) StageCSV(c fiber.Ctx) error {
 	return c.Status(fiber.StatusCreated).JSON(previewResponse(job))
 }
 
+// SuggestMapping returns an AI or name-based column mapping for merchant
+// review. It intentionally does not stage the import or write any rows.
+func (handler *Handler) SuggestMapping(c fiber.Ctx) error {
+	businessID, _, err := requestIDs(c)
+	if err != nil {
+		return err
+	}
+	fileHeader, err := c.FormFile("file")
+	if err != nil {
+		return apperrors.Invalid(fmt.Errorf("multipart field file is required"))
+	}
+	if fileHeader.Size < 1 || fileHeader.Size > requestFileLimit {
+		return apperrors.Invalid(fmt.Errorf("CSV file must be between 1 byte and 20 MiB"))
+	}
+	file, err := fileHeader.Open()
+	if err != nil {
+		return fmt.Errorf("open uploaded CSV: %w", err)
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, requestFileLimit+1))
+	if err != nil {
+		return fmt.Errorf("read uploaded CSV: %w", err)
+	}
+	if len(data) > requestFileLimit {
+		return apperrors.Invalid(fmt.Errorf("CSV file exceeds the 20 MiB limit"))
+	}
+	categoryID, err := uuid.Parse(strings.TrimSpace(c.FormValue("category_id")))
+	if err != nil {
+		return apperrors.Invalid(fmt.Errorf("category_id must be a UUID"))
+	}
+	suggestion, err := handler.imports.SuggestMapping(c.Context(), businessID, categoryID, data)
+	if err != nil {
+		return err
+	}
+	return c.JSON(suggestion)
+}
+
 // GetPreview returns staged rows and validation messages for a business-owned
 // import without disclosing the private file-store path.
 func (handler *Handler) GetPreview(c fiber.Ctx) error {

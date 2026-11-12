@@ -1,0 +1,179 @@
+package workflows
+
+import (
+	"time"
+
+	"github.com/google/uuid"
+	"gorm.io/gorm"
+
+	"github.com/kuipid01/bizup/internal/database/models"
+)
+
+type Status string
+
+const (
+	StatusDraft          Status = "draft"
+	StatusActive         Status = "active"
+	StatusPaused         Status = "paused"
+	StatusNeedsAttention Status = "needs_attention"
+)
+
+type ExecutionStatus string
+
+const (
+	ExecutionPending   ExecutionStatus = "pending"
+	ExecutionQueued    ExecutionStatus = "queued"
+	ExecutionRunning   ExecutionStatus = "running"
+	ExecutionWaiting   ExecutionStatus = "waiting"
+	ExecutionCompleted ExecutionStatus = "completed"
+	ExecutionFailed    ExecutionStatus = "failed"
+	ExecutionCancelled ExecutionStatus = "cancelled"
+)
+
+type NodeStatus string
+
+const (
+	NodePending   NodeStatus = "pending"
+	NodeRunning   NodeStatus = "running"
+	NodeCompleted NodeStatus = "completed"
+	NodeSkipped   NodeStatus = "skipped"
+	NodeFailed    NodeStatus = "failed"
+	NodeRetrying  NodeStatus = "retrying"
+	NodeWaiting   NodeStatus = "waiting"
+)
+
+// Workflow stores the editable draft and the last published graph.
+type Workflow struct {
+	ID               uuid.UUID    `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
+	BusinessID       uuid.UUID    `gorm:"type:uuid;not null;index" json:"business_id"`
+	Name             string       `gorm:"type:varchar(180);not null" json:"name"`
+	Description      string       `gorm:"type:text;not null;default:''" json:"description"`
+	Status           Status       `gorm:"type:varchar(32);not null;default:'draft'" json:"status"`
+	Category         string       `gorm:"type:varchar(64);not null;default:'general'" json:"category"`
+	DraftGraph       models.JSONB `gorm:"type:jsonb;not null;default:'{\"nodes\":[],\"edges\":[]}'" json:"-"`
+	Version          int          `gorm:"not null;default:1" json:"version"`
+	PublishedVersion int          `gorm:"not null;default:0" json:"published_version"`
+	PublishedGraph   models.JSONB `gorm:"type:jsonb;not null;default:'{\"nodes\":[],\"edges\":[]}'" json:"-"`
+	LastRunAt        *time.Time   `gorm:"type:timestamptz" json:"last_run_at,omitempty"`
+	ExecutionCount   int64        `gorm:"not null;default:0" json:"execution_count"`
+	CreatedBy        *uuid.UUID   `gorm:"type:uuid" json:"created_by,omitempty"`
+	CreatedAt        time.Time    `gorm:"not null;default:now()" json:"created_at"`
+	UpdatedAt        time.Time    `gorm:"not null;default:now()" json:"updated_at"`
+	DeletedAt        gorm.DeletedAt `gorm:"index" json:"-"`
+
+	Graph       Graph `gorm:"-" json:"graph"`
+	Published   Graph `gorm:"-" json:"published_graph,omitempty"`
+}
+
+func (Workflow) TableName() string { return "automation_workflows" }
+
+// WorkflowVersion is an immutable snapshot of a published graph.
+type WorkflowVersion struct {
+	ID         uuid.UUID    `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
+	WorkflowID uuid.UUID    `gorm:"type:uuid;not null;index" json:"workflow_id"`
+	BusinessID uuid.UUID    `gorm:"type:uuid;not null;index" json:"business_id"`
+	Version    int          `gorm:"not null" json:"version"`
+	Graph      models.JSONB `gorm:"type:jsonb;not null" json:"-"`
+	CreatedBy  *uuid.UUID   `gorm:"type:uuid" json:"created_by,omitempty"`
+	CreatedAt  time.Time    `gorm:"not null;default:now()" json:"created_at"`
+
+	GraphData Graph `gorm:"-" json:"graph"`
+}
+
+func (WorkflowVersion) TableName() string { return "automation_workflow_versions" }
+
+// Rider is a merchant-managed delivery resource.
+type Rider struct {
+	ID          uuid.UUID    `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
+	BusinessID  uuid.UUID    `gorm:"type:uuid;not null;index" json:"business_id"`
+	Name        string       `gorm:"type:varchar(120);not null" json:"name"`
+	Phone       string       `gorm:"type:varchar(40);not null;default:''" json:"phone"`
+	Email       string       `gorm:"type:varchar(255);not null;default:''" json:"email"`
+	ZoneIDs     models.JSONB `gorm:"type:jsonb;not null;default:'[]'" json:"-"`
+	Zones       models.JSONB `gorm:"type:jsonb;not null;default:'[]'" json:"-"`
+	FeeMinor    int64        `gorm:"not null;default:0" json:"fee_minor"`
+	Channel     string       `gorm:"type:varchar(20);not null;default:'whatsapp'" json:"channel"`
+	IsActive    bool         `gorm:"not null;default:true" json:"is_active"`
+	IsAvailable bool         `gorm:"not null;default:true" json:"is_available"`
+	CreatedAt   time.Time    `gorm:"not null;default:now()" json:"created_at"`
+	UpdatedAt   time.Time    `gorm:"not null;default:now()" json:"updated_at"`
+	DeletedAt   gorm.DeletedAt `gorm:"index" json:"-"`
+
+	ZoneIDList   []string `gorm:"-" json:"zone_ids"`
+	ZoneNameList []string `gorm:"-" json:"zones"`
+}
+
+func (Rider) TableName() string { return "automation_riders" }
+
+// Provider is an external delivery integration for a business.
+type Provider struct {
+	ID           uuid.UUID    `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
+	BusinessID   uuid.UUID    `gorm:"type:uuid;not null;index" json:"business_id"`
+	Slug         string       `gorm:"type:varchar(64);not null" json:"slug"`
+	Name         string       `gorm:"type:varchar(120);not null" json:"name"`
+	IsConnected  bool         `gorm:"not null;default:false" json:"is_connected"`
+	Config       models.JSONB `gorm:"type:jsonb;not null;default:'{}'" json:"-"`
+	LastTestedAt *time.Time   `gorm:"type:timestamptz" json:"last_tested_at,omitempty"`
+	CreatedAt    time.Time    `gorm:"not null;default:now()" json:"created_at"`
+	UpdatedAt    time.Time    `gorm:"not null;default:now()" json:"updated_at"`
+}
+
+func (Provider) TableName() string { return "automation_providers" }
+
+// Event is an outbox row written in the same transaction as a business change.
+type Event struct {
+	ID          uuid.UUID    `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
+	BusinessID  uuid.UUID    `gorm:"type:uuid;not null;index" json:"business_id"`
+	EventType   string       `gorm:"type:varchar(64);not null;index" json:"event_type"`
+	Payload     models.JSONB `gorm:"type:jsonb;not null;default:'{}'" json:"payload"`
+	DedupeKey   string       `gorm:"type:varchar(255);not null;uniqueIndex" json:"dedupe_key"`
+	Status      string       `gorm:"type:varchar(20);not null;default:'pending'" json:"status"`
+	Attempts    int          `gorm:"not null;default:0" json:"attempts"`
+	AvailableAt time.Time    `gorm:"not null;default:now()" json:"available_at"`
+	ProcessedAt *time.Time   `gorm:"type:timestamptz" json:"processed_at,omitempty"`
+	LastError   string       `gorm:"type:text;not null;default:''" json:"last_error,omitempty"`
+	CreatedAt   time.Time    `gorm:"not null;default:now()" json:"created_at"`
+}
+
+func (Event) TableName() string { return "automation_events" }
+
+type Execution struct {
+	ID              uuid.UUID    `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
+	BusinessID      uuid.UUID    `gorm:"type:uuid;not null;index" json:"business_id"`
+	WorkflowID      uuid.UUID    `gorm:"type:uuid;not null;index" json:"workflow_id"`
+	WorkflowVersion int          `gorm:"not null" json:"workflow_version"`
+	EventID         *uuid.UUID   `gorm:"type:uuid" json:"event_id,omitempty"`
+	TriggerType     string       `gorm:"type:varchar(64);not null;default:''" json:"trigger_type"`
+	Status          ExecutionStatus `gorm:"type:varchar(20);not null;default:'pending'" json:"status"`
+	Mode            string       `gorm:"type:varchar(20);not null;default:'live'" json:"mode"`
+	Context         models.JSONB `gorm:"type:jsonb;not null;default:'{}'" json:"-"`
+	Error           string       `gorm:"type:text;not null;default:''" json:"error,omitempty"`
+	CorrelationID   string       `gorm:"type:varchar(64);not null;default:''" json:"correlation_id"`
+	StartedAt       *time.Time   `gorm:"type:timestamptz" json:"started_at,omitempty"`
+	FinishedAt      *time.Time   `gorm:"type:timestamptz" json:"finished_at,omitempty"`
+	CreatedAt       time.Time    `gorm:"not null;default:now()" json:"created_at"`
+
+	WorkflowName string          `gorm:"-" json:"workflow_name,omitempty"`
+	NodeRuns     []NodeExecution `gorm:"-" json:"node_runs,omitempty"`
+}
+
+func (Execution) TableName() string { return "automation_executions" }
+
+type NodeExecution struct {
+	ID          uuid.UUID    `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
+	ExecutionID uuid.UUID    `gorm:"type:uuid;not null;index" json:"execution_id"`
+	BusinessID  uuid.UUID    `gorm:"type:uuid;not null;index" json:"business_id"`
+	NodeID      string       `gorm:"type:varchar(120);not null" json:"node_id"`
+	NodeType    string       `gorm:"type:varchar(80);not null" json:"node_type"`
+	Status      NodeStatus   `gorm:"type:varchar(20);not null;default:'pending'" json:"status"`
+	Branch      string       `gorm:"type:varchar(20);not null;default:''" json:"branch,omitempty"`
+	Input       models.JSONB `gorm:"type:jsonb;not null;default:'{}'" json:"input"`
+	Output      models.JSONB `gorm:"type:jsonb;not null;default:'{}'" json:"output"`
+	Error       string       `gorm:"type:text;not null;default:''" json:"error,omitempty"`
+	Attempt     int          `gorm:"not null;default:1" json:"attempt"`
+	StartedAt   *time.Time   `gorm:"type:timestamptz" json:"started_at,omitempty"`
+	FinishedAt  *time.Time   `gorm:"type:timestamptz" json:"finished_at,omitempty"`
+}
+
+func (NodeExecution) TableName() string { return "automation_node_executions" }
+

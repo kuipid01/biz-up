@@ -19,6 +19,7 @@ type Customer struct {
 	Notes     *string `gorm:"type:text" json:"notes,omitempty"`
 
 	Status string `gorm:"type:varchar(32);not null;default:'active'" json:"status"`
+	Tags   []string `gorm:"type:jsonb;serializer:json;not null;default:'[]'" json:"tags"`
 
 	CreatedAt time.Time `gorm:"not null;default:now()" json:"created_at"`
 	UpdatedAt time.Time `gorm:"not null;default:now()" json:"updated_at"`

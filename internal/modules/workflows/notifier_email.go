@@ -1,0 +1,65 @@
+package workflows
+
+import (
+	"context"
+	"fmt"
+	"strings"
+
+	"github.com/google/uuid"
+
+	"github.com/kuipid01/bizup/internal/platform/email"
+)
+
+// EmailNotifier adapts the platform mail sender to the engine's Notifier
+// interface. It uses the same provider (demo or Brevo) as transactional mail,
+// so no separate email configuration is required.
+type EmailNotifier struct {
+	Sender email.Sender
+}
+
+func (n EmailNotifier) Send(ctx context.Context, businessID uuid.UUID, channel, recipient, text string) (string, error) {
+	if channel != "email" {
+		return "", fmt.Errorf("the %s channel is not configured for email", channel)
+	}
+	if strings.TrimSpace(recipient) == "" {
+		return "", fmt.Errorf("no recipient is available for this notification")
+	}
+	if n.Sender == nil {
+		return "", fmt.Errorf("email delivery is not configured on this server")
+	}
+	message := email.Message{
+		To:      strings.TrimSpace(recipient),
+		Subject: emailSubject(text),
+		Text:    text,
+	}
+	if err := n.Sender.Send(ctx, message); err != nil {
+		return "", fmt.Errorf("send email: %w", err)
+	}
+	return "email-" + uuid.NewString()[:8], nil
+}
+
+func emailSubject(text string) string {
+	line := strings.TrimSpace(text)
+	if idx := strings.IndexByte(line, '\n'); idx >= 0 {
+		line = strings.TrimSpace(line[:idx])
+	}
+	if line == "" {
+		return "BizUp notification"
+	}
+	if len(line) > 120 {
+		line = line[:120]
+	}
+	return line
+}
+
+// ChannelNotifier routes a notification to the adapter for its channel. An
+// unknown channel is an explicit error rather than a silent no-op.
+type ChannelNotifier map[string]Notifier
+
+func (n ChannelNotifier) Send(ctx context.Context, businessID uuid.UUID, channel, recipient, text string) (string, error) {
+	adapter, ok := n[strings.ToLower(strings.TrimSpace(channel))]
+	if !ok || adapter == nil {
+		return "", fmt.Errorf("the %s channel is not configured", channel)
+	}
+	return adapter.Send(ctx, businessID, strings.ToLower(strings.TrimSpace(channel)), recipient, text)
+}

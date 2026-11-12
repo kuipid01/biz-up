@@ -60,7 +60,7 @@ func TestGoogleStartUsesStatePKCEAndNonce(t *testing.T) {
 		GoogleClientID:     "client-id",
 		GoogleClientSecret: "client-secret",
 		GoogleRedirectURL:  "http://localhost:8080/api/v1/auth/google/callback",
-	})
+	}, []string{"http://localhost:3000"})
 	app := newGoogleTestApp()
 	app.Get("/api/v1/auth/google", handler.Start)
 
@@ -124,7 +124,7 @@ func TestGoogleCallbackVerifiesStateAndVerifiedEmail(t *testing.T) {
 		GoogleClientID:     "client-id",
 		GoogleClientSecret: "client-secret",
 		GoogleRedirectURL:  "http://localhost:8080/api/v1/auth/google/callback",
-	})
+	}, []string{"http://localhost:3000"})
 	handler.oauth.Endpoint = oauth2.Endpoint{
 		AuthURL:  "http://localhost/google-authorize",
 		TokenURL: tokenServer.URL,
@@ -207,7 +207,7 @@ func TestGoogleCallbackRejectsUnverifiedEmail(t *testing.T) {
 		GoogleClientID:     "client-id",
 		GoogleClientSecret: "client-secret",
 		GoogleRedirectURL:  "http://localhost:8080/api/v1/auth/google/callback",
-	})
+	}, []string{"http://localhost:3000"})
 	handler.oauth.Endpoint.TokenURL = tokenServer.URL
 	handler.verifier = testGoogleVerifier{identity: &GoogleIdentity{
 		Subject:       "google-subject",
@@ -252,7 +252,7 @@ func TestGoogleCallbackReportsProviderUnavailable(t *testing.T) {
 		GoogleClientID:     "client-id",
 		GoogleClientSecret: "client-secret",
 		GoogleRedirectURL:  "http://localhost:8080/api/v1/auth/google/callback",
-	})
+	}, []string{"http://localhost:3000"})
 	handler.oauth.Endpoint.TokenURL = tokenServer.URL
 	handler.verifier = testGoogleVerifier{err: errGoogleProviderUnavailable}
 

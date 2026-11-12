@@ -11,6 +11,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/google/uuid"
+
+	"github.com/kuipid01/bizup/internal/platform/media"
 )
 
 // Config describes a DigitalOcean Spaces bucket and its public URL.
@@ -74,15 +76,20 @@ func New(cfg Config) (*Store, error) {
 	}, nil
 }
 
-// Upload stores image bytes under a business-scoped key and returns the public
-// URL. Objects are immutable and cached for a year.
+// Upload stores media bytes under a business-scoped key and returns the public
+// URL. Objects are immutable and cached for a year. Spaces remains available as
+// a legacy fallback when Cloudinary is not configured.
 func (store *Store) Upload(
 	ctx context.Context,
 	businessID uuid.UUID,
+	kind media.Kind,
 	data []byte,
 	contentType string,
 	extension string,
 ) (string, error) {
+	if err := media.ValidateKind(kind); err != nil {
+		return "", err
+	}
 	key := fmt.Sprintf("businesses/%s/products/%s%s", businessID, uuid.NewString(), extension)
 	if store.prefix != "" {
 		key = store.prefix + "/" + key
@@ -97,7 +104,7 @@ func (store *Store) Upload(
 		ACL:          types.ObjectCannedACLPublicRead,
 	})
 	if err != nil {
-		return "", fmt.Errorf("upload image to spaces: %w", err)
+		return "", fmt.Errorf("upload media to spaces: %w", err)
 	}
 	return store.publicBase + "/" + key, nil
 }

@@ -21,8 +21,9 @@ func New(
 ) (*fiber.App, error) {
 	app := fiber.New(fiber.Config{
 		AppName:      cfg.AppName,
-		ReadTimeout:  10 * time.Second,
-		WriteTimeout: 10 * time.Second,
+		BodyLimit:    110 << 20,
+		ReadTimeout:  5 * time.Minute,
+		WriteTimeout: 5 * time.Minute,
 		IdleTimeout:  60 * time.Second,
 		ErrorHandler: middleware.ErrorHandler(logger),
 	})

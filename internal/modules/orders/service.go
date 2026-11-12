@@ -14,12 +14,53 @@ import (
 	apperrors "github.com/kuipid01/bizup/internal/platform/errors"
 )
 
+// EventSink receives committed order lifecycle facts. It is implemented by the
+// automation workflow service; keeping it as an interface avoids a package
+// cycle and lets the orders module be tested without automations.
+type EventSink interface {
+	EmitOrderEvent(ctx context.Context, businessID uuid.UUID, eventType string, data map[string]any)
+}
+
 type Service struct {
 	repo *Repository
+	sink EventSink
 }
 
 func NewService(repo *Repository) *Service {
 	return &Service{repo: repo}
+}
+
+// SetEventSink enables order lifecycle events. It must be called once during
+// application wiring, before orders are created.
+func (s *Service) SetEventSink(sink EventSink) {
+	s.sink = sink
+}
+
+func (s *Service) emit(ctx context.Context, businessID uuid.UUID, eventType string, order *Order) {
+	if s.sink == nil || order == nil {
+		return
+	}
+	data := map[string]any{"order": orderEventData(order)}
+	s.sink.EmitOrderEvent(ctx, businessID, eventType, data)
+}
+
+func orderEventData(order *Order) map[string]any {
+	data := map[string]any{
+		"id":              order.ID.String(),
+		"order_number":    order.OrderNumber,
+		"total_minor":     order.Total,
+		"subtotal_minor":  order.Subtotal,
+		"currency":        order.Currency,
+		"payment_status":  string(order.PaymentStatus),
+		"order_status":    string(order.OrderStatus),
+		"fulfillment_status": string(order.FulfillmentStatus),
+		"source":          order.Source,
+		"item_count":      len(order.Items),
+	}
+	if order.CustomerID != nil {
+		data["customer_id"] = order.CustomerID.String()
+	}
+	return data
 }
 
 func (s *Service) CreateOrder(ctx context.Context, businessID uuid.UUID, dto CreateOrderDTO) (*Order, error) {
@@ -96,6 +137,8 @@ func (s *Service) CreateOrder(ctx context.Context, businessID uuid.UUID, dto Cre
 	if err := s.repo.CreateOrder(ctx, order); err != nil {
 		return nil, err
 	}
+	// Emitted only after the order transaction has committed.
+	s.emit(ctx, businessID, "order.created", order)
 	return order, nil
 }
 
@@ -163,7 +206,27 @@ func (s *Service) UpdateOrder(ctx context.Context, businessID, orderID uuid.UUID
 	if err := s.repo.UpdateOrder(ctx, order); err != nil {
 		return nil, err
 	}
+	s.emitStatusEvents(ctx, businessID, order)
 	return order, nil
+}
+
+func (s *Service) emitStatusEvents(ctx context.Context, businessID uuid.UUID, order *Order) {
+	if order.PaymentStatus == PaymentStatusPaid {
+		s.emit(ctx, businessID, "payment.successful", order)
+		s.emit(ctx, businessID, "order.paid", order)
+	}
+	if order.PaymentStatus == PaymentStatusFailed {
+		s.emit(ctx, businessID, "payment.failed", order)
+	}
+	if order.OrderStatus == OrderStatusCancelled {
+		s.emit(ctx, businessID, "order.cancelled", order)
+	}
+	if order.OrderStatus == OrderStatusCompleted {
+		s.emit(ctx, businessID, "order.delivered", order)
+	}
+	if order.FulfillmentStatus == FulfillmentStatusFulfilled {
+		s.emit(ctx, businessID, "order.shipped", order)
+	}
 }
 
 func (s *Service) CancelOrder(ctx context.Context, businessID, orderID uuid.UUID) (*Order, error) {
@@ -178,6 +241,7 @@ func (s *Service) CancelOrder(ctx context.Context, businessID, orderID uuid.UUID
 	if err := s.repo.UpdateOrder(ctx, order); err != nil {
 		return nil, err
 	}
+	s.emitStatusEvents(ctx, businessID, order)
 	return order, nil
 }
 
@@ -219,6 +283,7 @@ func (s *Service) VerifyOrderPayment(ctx context.Context, businessID, orderID uu
 	if err := s.repo.UpdateOrder(ctx, order); err != nil {
 		return nil, err
 	}
+	s.emitStatusEvents(ctx, businessID, order)
 	return order, nil
 }
 

@@ -354,6 +354,7 @@ func (repository *Repository) CreateProduct(
 			{ProductID: &product.ID, FieldKey: "description", Source: "merchant_input", NewValue: jsonValue(product.Description), ReviewStatus: "not_required", ActorUserID: &actorUserID},
 			{ProductID: &product.ID, FieldKey: "attributes", Source: "merchant_input", NewValue: product.Attributes, ReviewStatus: "not_required", ActorUserID: &actorUserID},
 			{ProductID: &product.ID, FieldKey: "images", Source: "merchant_input", NewValue: product.Images, ReviewStatus: "not_required", ActorUserID: &actorUserID},
+			{ProductID: &product.ID, FieldKey: "videos", Source: "merchant_input", NewValue: product.Videos, ReviewStatus: "not_required", ActorUserID: &actorUserID},
 		}
 		for index := range product.Variants {
 			variant := &product.Variants[index]
@@ -377,6 +378,10 @@ func (repository *Repository) CreateProduct(
 				models.ProductDataProvenance{
 					ProductVariantID: &variant.ID, FieldKey: "images", Source: "merchant_input",
 					NewValue: variant.Images, ReviewStatus: "not_required", ActorUserID: &actorUserID,
+				},
+				models.ProductDataProvenance{
+					ProductVariantID: &variant.ID, FieldKey: "videos", Source: "merchant_input",
+					NewValue: variant.Videos, ReviewStatus: "not_required", ActorUserID: &actorUserID,
 				},
 			)
 		}
@@ -458,6 +463,8 @@ func (repository *Repository) UpdateProduct(
 				previous = product.Attributes
 			case "images":
 				previous = product.Images
+			case "videos":
+				previous = product.Videos
 			default:
 				return fmt.Errorf("unsupported product update field %q", field)
 			}
@@ -501,6 +508,7 @@ func (repository *Repository) CreateProductVariant(
 			{ProductVariantID: &variant.ID, FieldKey: "options", Source: "merchant_input", NewValue: variant.Options, ReviewStatus: "not_required", ActorUserID: &actorUserID},
 			{ProductVariantID: &variant.ID, FieldKey: "attributes", Source: "merchant_input", NewValue: variant.Attributes, ReviewStatus: "not_required", ActorUserID: &actorUserID},
 			{ProductVariantID: &variant.ID, FieldKey: "images", Source: "merchant_input", NewValue: variant.Images, ReviewStatus: "not_required", ActorUserID: &actorUserID},
+			{ProductVariantID: &variant.ID, FieldKey: "videos", Source: "merchant_input", NewValue: variant.Videos, ReviewStatus: "not_required", ActorUserID: &actorUserID},
 		}
 		if err := tx.Create(&provenance).Error; err != nil {
 			return fmt.Errorf("record product variant provenance: %w", err)
@@ -587,6 +595,8 @@ func (repository *Repository) UpdateProductVariant(
 				previous = variant.Attributes
 			case "images":
 				previous = variant.Images
+			case "videos":
+				previous = variant.Videos
 			default:
 				return fmt.Errorf("unsupported product variant update field %q", field)
 			}

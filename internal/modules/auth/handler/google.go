@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"encoding/json"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/base64"
@@ -29,6 +30,7 @@ const (
 	googleStateCookie    = "bizup_google_state"
 	googleVerifierCookie = "bizup_google_pkce"
 	googleNonceCookie    = "bizup_google_nonce"
+	googleRedirectCookie = "bizup_google_redirect"
 	googleFlowMaxAge     = 5 * time.Minute
 )
 
@@ -52,13 +54,14 @@ type GoogleTokenVerifier interface {
 }
 
 type GoogleHandler struct {
-	auth     GoogleAuthenticator
-	oauth    oauth2.Config
-	verifier GoogleTokenVerifier
-	secure   bool
+	auth            GoogleAuthenticator
+	oauth           oauth2.Config
+	verifier        GoogleTokenVerifier
+	secure          bool
+	allowedOrigins  []string
 }
 
-func NewGoogleHandler(auth GoogleAuthenticator, cfg *config.Config) *GoogleHandler {
+func NewGoogleHandler(auth GoogleAuthenticator, cfg *config.Config, allowedOrigins []string) *GoogleHandler {
 	callbackURL, _ := url.Parse(cfg.GoogleRedirectURL)
 	return &GoogleHandler{
 		auth: auth,
@@ -72,8 +75,9 @@ func NewGoogleHandler(auth GoogleAuthenticator, cfg *config.Config) *GoogleHandl
 				TokenURL: "https://oauth2.googleapis.com/token",
 			},
 		},
-		verifier: &googleIDTokenVerifier{clientID: cfg.GoogleClientID},
-		secure:   strings.EqualFold(cfg.Environment, "production") || callbackURL.Scheme == "https",
+		verifier:       &googleIDTokenVerifier{clientID: cfg.GoogleClientID},
+		secure:         strings.EqualFold(cfg.Environment, "production") || callbackURL.Scheme == "https",
+		allowedOrigins: allowedOrigins,
 	}
 }
 
@@ -95,6 +99,16 @@ func (handler *GoogleHandler) Start(c fiber.Ctx) error {
 	handler.setFlowCookie(c, googleVerifierCookie, verifier)
 	handler.setFlowCookie(c, googleNonceCookie, nonce)
 
+	// Optional: carry a validated frontend redirect target so the callback can
+	// hand tokens back to the browser instead of returning raw JSON.
+	redirectTarget := strings.TrimSpace(c.Query("redirect"))
+	if redirectTarget != "" && !isAllowedRedirectTarget(redirectTarget, handler.allowedOrigins) {
+		redirectTarget = ""
+	}
+	if redirectTarget != "" {
+		handler.setFlowCookie(c, googleRedirectCookie, redirectTarget)
+	}
+
 	return c.Redirect().To(handler.oauth.AuthCodeURL(
 		state,
 		oauth2.S256ChallengeOption(verifier),
@@ -107,7 +121,9 @@ func (handler *GoogleHandler) Callback(c fiber.Ctx) error {
 	stateCookie := c.Cookies(googleStateCookie)
 	verifier := c.Cookies(googleVerifierCookie)
 	nonceCookie := c.Cookies(googleNonceCookie)
+	redirectTarget := c.Cookies(googleRedirectCookie)
 	handler.clearFlowCookies(c)
+	handler.clearRedirectCookie(c)
 
 	state := c.Query("state")
 	if stateCookie == "" || verifier == "" || nonceCookie == "" || state == "" ||
@@ -147,6 +163,23 @@ func (handler *GoogleHandler) Callback(c fiber.Ctx) error {
 	)
 	if err != nil {
 		return err
+	}
+
+	// Hand tokens back to a browser via redirect when a validated target exists.
+	if redirectTarget != "" && isAllowedRedirectTarget(redirectTarget, handler.allowedOrigins) {
+		response := tokenResponse(user, tokens)
+		userJSON, err := json.Marshal(response.User)
+		if err != nil {
+			return err
+		}
+		location := redirectTarget +
+			"#access_token=" + url.QueryEscape(response.AccessToken) +
+			"&refresh_token=" + url.QueryEscape(response.RefreshToken) +
+			"&token_type=" + url.QueryEscape(response.TokenType) +
+			"&access_expires_in=" + url.QueryEscape(fmt.Sprintf("%d", response.AccessExpiresIn)) +
+			"&refresh_expires_in=" + url.QueryEscape(fmt.Sprintf("%d", response.RefreshExpiresIn)) +
+			"&user=" + url.QueryEscape(string(userJSON))
+		return c.Redirect().To(location)
 	}
 	return c.JSON(tokenResponse(user, tokens))
 }
@@ -195,6 +228,41 @@ func (handler *GoogleHandler) clearFlowCookies(c fiber.Ctx) {
 			HTTPOnly: true,
 		})
 	}
+}
+
+func (handler *GoogleHandler) clearRedirectCookie(c fiber.Ctx) {
+	c.Cookie(&fiber.Cookie{
+		Name:     googleRedirectCookie,
+		Value:    "",
+		Path:     googleCallbackPath,
+		MaxAge:   -1,
+		SameSite: "Lax",
+		Secure:   handler.secure,
+		HTTPOnly: true,
+	})
+}
+
+func isAllowedRedirectTarget(target string, allowedOrigins []string) bool {
+	parsed, err := url.Parse(target)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" ||
+		parsed.User != nil || parsed.Fragment != "" {
+		return false
+	}
+	origin := parsed.Scheme + "://" + parsed.Host
+	for _, allowed := range allowedOrigins {
+		allowed = strings.TrimSpace(allowed)
+		if allowed == "" {
+			continue
+		}
+		if origin == allowed {
+			return true
+		}
+	}
+	// Allow localhost origins in development even if not explicitly listed.
+	if parsed.Hostname() == "localhost" || parsed.Hostname() == "127.0.0.1" {
+		return true
+	}
+	return false
 }
 
 func randomOAuthValue() (string, error) {

@@ -12,53 +12,96 @@ import (
 	"github.com/kuipid01/bizup/internal/database/models"
 	"github.com/kuipid01/bizup/internal/modules/catalogue/service"
 	apperrors "github.com/kuipid01/bizup/internal/platform/errors"
-	"github.com/kuipid01/bizup/internal/platform/spaces"
+	"github.com/kuipid01/bizup/internal/platform/media"
 )
 
 // Handler translates authorized HTTP requests into catalogue service calls.
 type Handler struct {
 	catalogue *service.Service
-	media     *spaces.Store
+	media     media.Store
+	drafter   *service.Drafter
 }
 
 // New creates a catalogue HTTP handler backed by the domain service and the
-// configured image store.
-func New(catalogue *service.Service, media *spaces.Store) *Handler {
-	return &Handler{catalogue: catalogue, media: media}
+// configured media store.
+func New(catalogue *service.Service, mediaStore media.Store, drafter *service.Drafter) *Handler {
+	if drafter == nil {
+		drafter = service.NewDrafter(nil)
+	}
+	return &Handler{catalogue: catalogue, media: mediaStore, drafter: drafter}
 }
 
-const maxImageBytes = 5 << 20
+const (
+	maxImageBytes = 5 << 20
+	maxVideoBytes = 100 << 20
+)
 
-// UploadImage stores a product or variant image in DigitalOcean Spaces and
-// returns its public URL.
+// UploadImage stores a product or variant image and returns its public URL.
 func (handler *Handler) UploadImage(c fiber.Ctx) error {
+	return handler.upload(c, media.Image)
+}
+
+// UploadVideo stores a product or variant video and returns its public URL.
+func (handler *Handler) UploadVideo(c fiber.Ctx) error {
+	return handler.upload(c, media.Video)
+}
+
+func (handler *Handler) upload(c fiber.Ctx, kind media.Kind) error {
 	businessID, ok := c.Locals("business_id").(uuid.UUID)
 	if !ok {
 		return apperrors.Unauthenticated(nil)
 	}
 	if handler.media == nil {
-		return apperrors.Unavailable(fmt.Errorf("image storage is not configured"))
+		return apperrors.Unavailable(fmt.Errorf("media storage is not configured"))
 	}
 	fileHeader, err := c.FormFile("file")
 	if err != nil {
 		return apperrors.Invalid(fmt.Errorf("multipart field file is required"))
 	}
-	if fileHeader.Size < 1 || fileHeader.Size > maxImageBytes {
-		return apperrors.Invalid(fmt.Errorf("image must be between 1 byte and 5 MiB"))
+	limit := maxImageBytes
+	label := "image"
+	if kind == media.Video {
+		limit = maxVideoBytes
+		label = "video"
+	}
+	if fileHeader.Size < 1 || fileHeader.Size > int64(limit) {
+		return apperrors.Invalid(fmt.Errorf("%s must be between 1 byte and %d MiB", label, limit>>20))
 	}
 	file, err := fileHeader.Open()
 	if err != nil {
-		return fmt.Errorf("open uploaded image: %w", err)
+		return fmt.Errorf("open uploaded %s: %w", label, err)
 	}
 	defer file.Close()
-	data, err := io.ReadAll(io.LimitReader(file, maxImageBytes+1))
+	data, err := io.ReadAll(io.LimitReader(file, int64(limit)+1))
 	if err != nil {
-		return fmt.Errorf("read uploaded image: %w", err)
+		return fmt.Errorf("read uploaded %s: %w", label, err)
 	}
-	if len(data) > maxImageBytes {
-		return apperrors.Invalid(fmt.Errorf("image exceeds the 5 MiB limit"))
+	if len(data) > limit {
+		return apperrors.Invalid(fmt.Errorf("%s exceeds the %d MiB limit", label, limit>>20))
 	}
 
+	contentType, extension, ok := detectMedia(data, kind)
+	if !ok {
+		if kind == media.Video {
+			return apperrors.Invalid(fmt.Errorf("video must be an MP4, WebM, or MOV file"))
+		}
+		return apperrors.Invalid(fmt.Errorf("image must be a JPEG, PNG, GIF, or WebP file"))
+	}
+
+	url, err := handler.media.Upload(c.Context(), businessID, kind, data, contentType, extension)
+	if err != nil {
+		return err
+	}
+	return c.Status(fiber.StatusCreated).JSON(fiber.Map{
+		"url":        url,
+		"media_type": string(kind),
+	})
+}
+
+func detectMedia(data []byte, kind media.Kind) (string, string, bool) {
+	if kind == media.Video {
+		return detectVideo(data)
+	}
 	contentType := http.DetectContentType(data)
 	extensions := map[string]string{
 		"image/jpeg": ".jpg",
@@ -67,15 +110,56 @@ func (handler *Handler) UploadImage(c fiber.Ctx) error {
 		"image/webp": ".webp",
 	}
 	extension, ok := extensions[contentType]
-	if !ok {
-		return apperrors.Invalid(fmt.Errorf("image must be a JPEG, PNG, GIF, or WebP file"))
-	}
+	return contentType, extension, ok
+}
 
-	url, err := handler.media.Upload(c.Context(), businessID, data, contentType, extension)
+func detectVideo(data []byte) (string, string, bool) {
+	contentType := http.DetectContentType(data)
+	switch contentType {
+	case "video/mp4":
+		return contentType, ".mp4", true
+	case "video/webm":
+		return contentType, ".webm", true
+	case "video/quicktime":
+		return contentType, ".mov", true
+	}
+	if len(data) >= 12 && string(data[4:8]) == "ftyp" {
+		switch string(data[8:12]) {
+		case "qt  ":
+			return "video/quicktime", ".mov", true
+		case "mp41", "mp42", "isom", "iso2", "avc1", "M4V ", "dash":
+			return "video/mp4", ".mp4", true
+		}
+	}
+	return "", "", false
+}
+
+type productDraftRequest struct {
+	Prompt     string   `json:"prompt"`
+	Categories []string `json:"categories"`
+	Currency   string   `json:"currency"`
+}
+
+// GenerateProductDraft turns a natural-language product description into the
+// same fields the product wizard edits manually.
+func (handler *Handler) GenerateProductDraft(c fiber.Ctx) error {
+	businessID, ok := c.Locals("business_id").(uuid.UUID)
+	if !ok || businessID == uuid.Nil {
+		return apperrors.Unauthenticated(nil)
+	}
+	var request productDraftRequest
+	if err := c.Bind().JSON(&request); err != nil {
+		return apperrors.Invalid(fmt.Errorf("invalid JSON request"))
+	}
+	draft, err := handler.drafter.Draft(c.Context(), service.ProductDraftInput{
+		Prompt:     request.Prompt,
+		Categories: request.Categories,
+		Currency:   request.Currency,
+	})
 	if err != nil {
 		return err
 	}
-	return c.Status(fiber.StatusCreated).JSON(fiber.Map{"url": url})
+	return c.JSON(draft)
 }
 
 type categoryRequest struct {
@@ -193,6 +277,7 @@ type productRequest struct {
 	Status      string       `json:"status"`
 	Attributes  models.JSONB `json:"attributes"`
 	Images      models.JSONB `json:"images"`
+	Videos      models.JSONB `json:"videos"`
 	Variants    []struct {
 		SKU              string       `json:"sku"`
 		Barcode          string       `json:"barcode"`
@@ -200,6 +285,7 @@ type productRequest struct {
 		Options          models.JSONB `json:"options"`
 		Attributes       models.JSONB `json:"attributes"`
 		Images           models.JSONB `json:"images"`
+		Videos           models.JSONB `json:"videos"`
 	} `json:"variants"`
 }
 
@@ -231,6 +317,7 @@ func (handler *Handler) CreateProduct(c fiber.Ctx) error {
 			Options:          variant.Options,
 			Attributes:       variant.Attributes,
 			Images:           variant.Images,
+			Videos:           variant.Videos,
 		})
 	}
 	product, err := handler.catalogue.CreateProduct(c.Context(), businessID, userID, service.CreateProductInput{
@@ -240,6 +327,7 @@ func (handler *Handler) CreateProduct(c fiber.Ctx) error {
 		Status:      models.ProductStatus(request.Status),
 		Attributes:  request.Attributes,
 		Images:      request.Images,
+		Videos:      request.Videos,
 		Variants:    variants,
 	})
 	if err != nil {
@@ -288,6 +376,7 @@ type productPatch struct {
 	Status      *models.ProductStatus `json:"status"`
 	Attributes  *models.JSONB         `json:"attributes"`
 	Images      *models.JSONB         `json:"images"`
+	Videos      *models.JSONB         `json:"videos"`
 }
 
 // UpdateProduct updates selected product fields; attributes are revalidated
@@ -308,7 +397,7 @@ func (handler *Handler) UpdateProduct(c fiber.Ctx) error {
 	product, err := handler.catalogue.UpdateProduct(
 		c.Context(), businessID, productID, userID,
 		request.Title, request.Description, request.Status, request.Attributes,
-		request.Images,
+		request.Images, request.Videos,
 	)
 	if err != nil {
 		return err
@@ -336,6 +425,7 @@ type productVariantPatch struct {
 	Options          *models.JSONB         `json:"options"`
 	Attributes       *models.JSONB         `json:"attributes"`
 	Images           *models.JSONB         `json:"images"`
+	Videos           *models.JSONB         `json:"videos"`
 }
 
 // UpdateProductVariant updates a purchasable variant and returns the product
@@ -360,7 +450,7 @@ func (handler *Handler) UpdateProductVariant(c fiber.Ctx) error {
 	product, err := handler.catalogue.UpdateProductVariant(
 		c.Context(), businessID, productID, variantID, userID,
 		request.SKU, request.Barcode, request.NormalPriceMinor,
-		request.Status, request.Options, request.Attributes, request.Images,
+		request.Status, request.Options, request.Attributes, request.Images, request.Videos,
 	)
 	if err != nil {
 		return err
@@ -375,6 +465,7 @@ type productVariantRequest struct {
 	Options          models.JSONB `json:"options"`
 	Attributes       models.JSONB `json:"attributes"`
 	Images           models.JSONB `json:"images"`
+	Videos           models.JSONB `json:"videos"`
 }
 
 // CreateProductVariant adds a variant to an existing product.
@@ -400,6 +491,7 @@ func (handler *Handler) CreateProductVariant(c fiber.Ctx) error {
 			Options:          request.Options,
 			Attributes:       request.Attributes,
 			Images:           request.Images,
+			Videos:           request.Videos,
 		},
 	)
 	if err != nil {

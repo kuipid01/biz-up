@@ -180,6 +180,7 @@ type VariantInput struct {
 	Options          models.JSONB
 	Attributes       models.JSONB
 	Images           models.JSONB
+	Videos           models.JSONB
 }
 
 // CreateProductInput carries relational product fields and flexible attributes.
@@ -190,6 +191,7 @@ type CreateProductInput struct {
 	Status      models.ProductStatus
 	Attributes  models.JSONB
 	Images      models.JSONB
+	Videos      models.JSONB
 	Variants    []VariantInput
 }
 
@@ -239,6 +241,11 @@ func (service *Service) CreateProduct(
 		return nil, apperrors.Invalid(fmt.Errorf("product images: %w", err))
 	}
 	product.Images = productImages
+	productVideos, err := normalizeVideos(input.Videos)
+	if err != nil {
+		return nil, apperrors.Invalid(fmt.Errorf("product videos: %w", err))
+	}
+	product.Videos = productVideos
 	seenSKU := make(map[string]struct{}, len(input.Variants))
 	for _, variant := range input.Variants {
 		variant.SKU = strings.TrimSpace(variant.SKU)
@@ -261,6 +268,10 @@ func (service *Service) CreateProduct(
 		if err != nil {
 			return nil, apperrors.Invalid(fmt.Errorf("variant %q images: %w", variant.SKU, err))
 		}
+		videos, err := normalizeVideos(variant.Videos)
+		if err != nil {
+			return nil, apperrors.Invalid(fmt.Errorf("variant %q videos: %w", variant.SKU, err))
+		}
 		product.Variants = append(product.Variants, models.ProductVariant{
 			SKU:              variant.SKU,
 			Barcode:          strings.TrimSpace(variant.Barcode),
@@ -269,6 +280,7 @@ func (service *Service) CreateProduct(
 			Options:          options,
 			Attributes:       variantAttributes,
 			Images:           images,
+			Videos:           videos,
 		})
 	}
 	if err := service.repository.CreateProduct(ctx, product, actorUserID); err != nil {
@@ -310,6 +322,7 @@ func (service *Service) UpdateProduct(
 	status *models.ProductStatus,
 	attributes *models.JSONB,
 	images *models.JSONB,
+	videos *models.JSONB,
 ) (*models.Product, error) {
 	current, err := service.repository.ProductByID(ctx, businessID, productID)
 	if err != nil {
@@ -352,6 +365,13 @@ func (service *Service) UpdateProduct(
 		}
 		updates["images"] = normalized
 	}
+	if videos != nil {
+		normalized, err := normalizeVideos(*videos)
+		if err != nil {
+			return nil, apperrors.Invalid(fmt.Errorf("product videos: %w", err))
+		}
+		updates["videos"] = normalized
+	}
 	if len(updates) == 0 {
 		return current, nil
 	}
@@ -369,6 +389,7 @@ func (service *Service) UpdateProductVariant(
 	status *models.ProductStatus,
 	options, attributes *models.JSONB,
 	images *models.JSONB,
+	videos *models.JSONB,
 ) (*models.Product, error) {
 	if _, err := service.repository.ProductByID(ctx, businessID, productID); err != nil {
 		return nil, err
@@ -413,6 +434,13 @@ func (service *Service) UpdateProductVariant(
 		}
 		updates["images"] = normalized
 	}
+	if videos != nil {
+		normalized, err := normalizeVideos(*videos)
+		if err != nil {
+			return nil, apperrors.Invalid(fmt.Errorf("variant videos: %w", err))
+		}
+		updates["videos"] = normalized
+	}
 	if len(updates) == 0 {
 		return service.repository.ProductByID(ctx, businessID, productID)
 	}
@@ -453,6 +481,10 @@ func (service *Service) CreateProductVariant(
 	if err != nil {
 		return nil, apperrors.Invalid(fmt.Errorf("variant images: %w", err))
 	}
+	videos, err := normalizeVideos(input.Videos)
+	if err != nil {
+		return nil, apperrors.Invalid(fmt.Errorf("variant videos: %w", err))
+	}
 	variant := &models.ProductVariant{
 		BusinessID:       businessID,
 		ProductID:        productID,
@@ -463,6 +495,7 @@ func (service *Service) CreateProductVariant(
 		Options:          options,
 		Attributes:       attributes,
 		Images:           images,
+		Videos:           videos,
 	}
 	if err := service.repository.CreateProductVariant(ctx, variant, actorUserID); err != nil {
 		return nil, err
@@ -489,14 +522,24 @@ func (service *Service) DeleteProductVariant(
 // normalizeImages validates a JSON array of image URLs and stores an empty
 // array when no images are supplied.
 func normalizeImages(data models.JSONB) (models.JSONB, error) {
+	return normalizeMediaURLs(data, "image", 12)
+}
+
+// normalizeVideos validates a JSON array of video URLs and stores an empty
+// array when no videos are supplied.
+func normalizeVideos(data models.JSONB) (models.JSONB, error) {
+	return normalizeMediaURLs(data, "video", 4)
+}
+
+func normalizeMediaURLs(data models.JSONB, mediaType string, maximum int) (models.JSONB, error) {
 	values := []string{}
 	if len(data) > 0 {
 		if err := json.Unmarshal(data, &values); err != nil {
-			return nil, fmt.Errorf("must be an array of image URLs")
+			return nil, fmt.Errorf("must be an array of %s URLs", mediaType)
 		}
 	}
-	if len(values) > 12 {
-		return nil, fmt.Errorf("cannot exceed 12 images")
+	if len(values) > maximum {
+		return nil, fmt.Errorf("cannot exceed %d %ss", maximum, mediaType)
 	}
 	clean := make([]string, 0, len(values))
 	for _, value := range values {
@@ -505,7 +548,7 @@ func normalizeImages(data models.JSONB) (models.JSONB, error) {
 			continue
 		}
 		if utf8.RuneCountInString(value) > 2048 {
-			return nil, fmt.Errorf("image URL exceeds 2048 characters")
+			return nil, fmt.Errorf("%s URL exceeds 2048 characters", mediaType)
 		}
 		clean = append(clean, value)
 	}

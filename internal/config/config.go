@@ -38,28 +38,41 @@ func (cfg DbConfig) URL() string {
 }
 
 type Config struct {
-	AppName            string   `json:"app_name"`
-	Environment        string   `json:"environment"`
-	Port               int      `json:"port"`
-	JWTSecret          string   `json:"-"`
-	GoogleClientID     string   `json:"-"`
-	GoogleClientSecret string   `json:"-"`
-	GoogleRedirectURL  string   `json:"-"`
-	ImportStorageDir   string   `json:"-"`
-	SpacesKey          string   `json:"-"`
-	SpacesSecret       string   `json:"-"`
-	SpacesRegion       string   `json:"-"`
-	SpacesBucket       string   `json:"-"`
-	SpacesEndpoint     string   `json:"-"`
-	SpacesCDNEndpoint  string   `json:"-"`
-	SpacesPrefix       string   `json:"-"`
-	MailProvider       string   `json:"-"`
-	BrevoAPIKey        string   `json:"-"`
-	MailFrom           string   `json:"-"`
-	MailFromName       string   `json:"-"`
-	DatabaseConfig     DbConfig `json:"database_config"`
-	LogLevel           string   `json:"log_level"`
-	CORSAllowedOrigins []string `json:"cors_allowed_origins"`
+	AppName               string   `json:"app_name"`
+	Environment           string   `json:"environment"`
+	Port                  int      `json:"port"`
+	JWTSecret             string   `json:"-"`
+	GoogleClientID        string   `json:"-"`
+	GoogleClientSecret    string   `json:"-"`
+	GoogleRedirectURL     string   `json:"-"`
+	ImportStorageDir      string   `json:"-"`
+	MediaProvider         string   `json:"-"`
+	SpacesKey             string   `json:"-"`
+	SpacesSecret          string   `json:"-"`
+	SpacesRegion          string   `json:"-"`
+	SpacesBucket          string   `json:"-"`
+	SpacesEndpoint        string   `json:"-"`
+	SpacesCDNEndpoint     string   `json:"-"`
+	SpacesPrefix          string   `json:"-"`
+	CloudinaryCloudName   string   `json:"-"`
+	CloudinaryAPIKey      string   `json:"-"`
+	CloudinaryAPISecret   string   `json:"-"`
+	CloudinaryFolder      string   `json:"-"`
+	MailProvider          string   `json:"-"`
+	BrevoAPIKey           string   `json:"-"`
+	MailFrom              string   `json:"-"`
+	MailFromName          string   `json:"-"`
+	PaystackSecretKey     string   `json:"-"`
+	PaystackBaseURL       string   `json:"-"`
+	WalletMinFundingMinor int64    `json:"wallet_min_funding_minor"`
+	WalletAlertEmail      string   `json:"-"`
+	WalletCallbackURL     string   `json:"-"`
+	GeminiAPIKey          string   `json:"-"`
+	GeminiModel           string   `json:"-"`
+	GeminiBaseURL         string   `json:"-"`
+	DatabaseConfig        DbConfig `json:"database_config"`
+	LogLevel              string   `json:"log_level"`
+	CORSAllowedOrigins    []string `json:"cors_allowed_origins"`
 }
 
 func Load() (*Config, error) {
@@ -92,26 +105,43 @@ func Load() (*Config, error) {
 		defaultMailProvider = "brevo"
 	}
 
+	walletMin, err := parseInt64(os.Getenv("WALLET_MIN_FUNDING_MINOR"), 1000000)
+	if err != nil {
+		return nil, fmt.Errorf("WALLET_MIN_FUNDING_MINOR must be an integer: %w", err)
+	}
 	cfg := &Config{
-		AppName:            GetEnv(os.Getenv("APP_NAME"), "MyApp"),
-		Environment:        environment,
-		Port:               port,
-		JWTSecret:          os.Getenv("JWT_SECRET"),
-		GoogleClientID:     os.Getenv("GOOGLE_CLIENT_ID"),
-		GoogleClientSecret: os.Getenv("GOOGLE_CLIENT_SECRET"),
-		GoogleRedirectURL:  os.Getenv("GOOGLE_REDIRECT_URL"),
-		ImportStorageDir:   GetEnv(os.Getenv("IMPORT_STORAGE_DIR"), "var/imports"),
-		SpacesKey:          strings.TrimSpace(os.Getenv("DO_SPACES_KEY")),
-		SpacesSecret:       strings.TrimSpace(os.Getenv("DO_SPACES_SECRET")),
-		SpacesRegion:       strings.TrimSpace(os.Getenv("DO_SPACES_REGION")),
-		SpacesBucket:       strings.TrimSpace(os.Getenv("DO_SPACES_BUCKET")),
-		SpacesEndpoint:     strings.TrimSpace(os.Getenv("DO_SPACES_ENDPOINT")),
-		SpacesCDNEndpoint:  strings.TrimSpace(os.Getenv("DO_SPACES_CDN_ENDPOINT")),
-		SpacesPrefix:       strings.TrimSpace(os.Getenv("DO_SPACES_PREFIX")),
-		MailProvider:       strings.ToLower(strings.TrimSpace(GetEnv(os.Getenv("MAIL_PROVIDER"), defaultMailProvider))),
-		BrevoAPIKey:        strings.TrimSpace(os.Getenv("BREVO_API_KEY")),
-		MailFrom:           strings.TrimSpace(os.Getenv("MAIL_FROM")),
-		MailFromName:       GetEnv(os.Getenv("MAIL_FROM_NAME"), GetEnv(os.Getenv("APP_NAME"), "MyApp")),
+		AppName:               GetEnv(os.Getenv("APP_NAME"), "MyApp"),
+		Environment:           environment,
+		Port:                  port,
+		JWTSecret:             os.Getenv("JWT_SECRET"),
+		GoogleClientID:        os.Getenv("GOOGLE_CLIENT_ID"),
+		GoogleClientSecret:    os.Getenv("GOOGLE_CLIENT_SECRET"),
+		GoogleRedirectURL:     os.Getenv("GOOGLE_REDIRECT_URL"),
+		ImportStorageDir:      GetEnv(os.Getenv("IMPORT_STORAGE_DIR"), "var/imports"),
+		MediaProvider:         strings.ToLower(strings.TrimSpace(GetEnv(os.Getenv("MEDIA_PROVIDER"), "cloudinary"))),
+		SpacesKey:             strings.TrimSpace(os.Getenv("DO_SPACES_KEY")),
+		SpacesSecret:          strings.TrimSpace(os.Getenv("DO_SPACES_SECRET")),
+		SpacesRegion:          strings.TrimSpace(os.Getenv("DO_SPACES_REGION")),
+		SpacesBucket:          strings.TrimSpace(os.Getenv("DO_SPACES_BUCKET")),
+		SpacesEndpoint:        strings.TrimSpace(os.Getenv("DO_SPACES_ENDPOINT")),
+		SpacesCDNEndpoint:     strings.TrimSpace(os.Getenv("DO_SPACES_CDN_ENDPOINT")),
+		SpacesPrefix:          strings.TrimSpace(os.Getenv("DO_SPACES_PREFIX")),
+		CloudinaryCloudName:   strings.TrimSpace(os.Getenv("CLOUDINARY_CLOUD_NAME")),
+		CloudinaryAPIKey:      strings.TrimSpace(os.Getenv("CLOUDINARY_API_KEY")),
+		CloudinaryAPISecret:   strings.TrimSpace(os.Getenv("CLOUDINARY_API_SECRET")),
+		CloudinaryFolder:      GetEnv(strings.TrimSpace(os.Getenv("CLOUDINARY_FOLDER")), "bizup"),
+		MailProvider:          strings.ToLower(strings.TrimSpace(GetEnv(os.Getenv("MAIL_PROVIDER"), defaultMailProvider))),
+		BrevoAPIKey:           strings.TrimSpace(os.Getenv("BREVO_API_KEY")),
+		MailFrom:              strings.TrimSpace(os.Getenv("MAIL_FROM")),
+		MailFromName:          GetEnv(os.Getenv("MAIL_FROM_NAME"), GetEnv(os.Getenv("APP_NAME"), "MyApp")),
+		PaystackSecretKey:     paystackSecretKey(),
+		PaystackBaseURL:       GetEnv(strings.TrimSpace(os.Getenv("PAYSTACK_BASE_URL")), "https://api.paystack.co"),
+		WalletMinFundingMinor: walletMin,
+		WalletAlertEmail:      strings.TrimSpace(os.Getenv("WALLET_ALERT_EMAIL")),
+		WalletCallbackURL:     strings.TrimSpace(os.Getenv("WALLET_CALLBACK_URL")),
+		GeminiAPIKey:          strings.TrimSpace(os.Getenv("GEMINI_API_KEY")),
+		GeminiModel:           GetEnv(strings.TrimSpace(os.Getenv("GEMINI_MODEL")), "gemini-3.8-flash"),
+		GeminiBaseURL:         GetEnv(strings.TrimSpace(os.Getenv("GEMINI_BASE_URL")), "https://generativelanguage.googleapis.com/v1beta"),
 		DatabaseConfig: DbConfig{
 			Host:     GetEnv(os.Getenv("DB_HOST"), "localhost"),
 			Port:     dbPort,
@@ -156,6 +186,11 @@ func validateConfig(cfg *Config) error {
 	}
 	if cfg.DatabaseConfig.Port < 1 || cfg.DatabaseConfig.Port > 65535 {
 		return fmt.Errorf("DB_PORT must be between 1 and 65535")
+	}
+	switch cfg.MediaProvider {
+	case "cloudinary", "spaces", "none":
+	default:
+		return fmt.Errorf("MEDIA_PROVIDER must be cloudinary, spaces, or none")
 	}
 	switch strings.ToLower(cfg.LogLevel) {
 	case "debug", "info", "warn", "error":
@@ -225,6 +260,20 @@ func (cfg *Config) ValidateMail() error {
 	return nil
 }
 
+func parseInt64(value string, fallback int64) (int64, error) {
+	if strings.TrimSpace(value) == "" {
+		return fallback, nil
+	}
+	parsed, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
+	if err != nil {
+		return 0, err
+	}
+	if parsed < 1 {
+		return 0, fmt.Errorf("value must be positive")
+	}
+	return parsed, nil
+}
+
 func isLocalHost(host string) bool {
 	return host == "localhost" || host == "127.0.0.1" || host == "::1"
 }
@@ -276,4 +325,24 @@ func parseCORSOrigins(value string) ([]string, error) {
 		origins = append(origins, origin)
 	}
 	return origins, nil
+}
+
+// paystackSecretKey returns the Paystack secret for the active mode. PAYSTACK_MODE
+// selects "test" (sandbox) or "live" (default). The live key is preferred when
+// present, falling back to the test key so a sandbox-only setup still works.
+func paystackSecretKey() string {
+	live := strings.TrimSpace(os.Getenv("PAYSTACK_SECRET_KEY"))
+	test := strings.TrimSpace(os.Getenv("PAYSTACK_SECRET_KEY_TEST"))
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("PAYSTACK_MODE"))) {
+	case "test", "sandbox":
+		if test != "" {
+			return test
+		}
+		return live
+	default:
+		if live != "" {
+			return live
+		}
+		return test
+	}
 }

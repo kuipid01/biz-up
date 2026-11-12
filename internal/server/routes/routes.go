@@ -38,8 +38,13 @@ import (
 	userhandler "github.com/kuipid01/bizup/internal/modules/users/handler"
 	userrepository "github.com/kuipid01/bizup/internal/modules/users/repository"
 	userservice "github.com/kuipid01/bizup/internal/modules/users/service"
+	"github.com/kuipid01/bizup/internal/modules/wallets"
+	"github.com/kuipid01/bizup/internal/modules/workflows"
+	"github.com/kuipid01/bizup/internal/platform/ai"
 	platformauth "github.com/kuipid01/bizup/internal/platform/auth"
+	"github.com/kuipid01/bizup/internal/platform/cloudinary"
 	"github.com/kuipid01/bizup/internal/platform/email"
+	"github.com/kuipid01/bizup/internal/platform/media"
 	"github.com/kuipid01/bizup/internal/platform/spaces"
 	"github.com/kuipid01/bizup/internal/server/middleware"
 )
@@ -94,7 +99,7 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 	api := app.Group("/api/v1")
 	var google *authhandler.GoogleHandler
 	if cfg.GoogleClientID != "" {
-		google = authhandler.NewGoogleHandler(authService, cfg)
+		google = authhandler.NewGoogleHandler(authService, cfg, cfg.CORSAllowedOrigins)
 	}
 	authhandler.RegisterRoutes(
 		api.Group("/auth"),
@@ -113,19 +118,35 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 		middleware.RequireBusinessAdmin(businesses),
 	)
 
-	media, err := spaces.New(spaces.Config{
-		Key:         cfg.SpacesKey,
-		Secret:      cfg.SpacesSecret,
-		Region:      cfg.SpacesRegion,
-		Bucket:      cfg.SpacesBucket,
-		Endpoint:    cfg.SpacesEndpoint,
-		CDNEndpoint: cfg.SpacesCDNEndpoint,
-		Prefix:      cfg.SpacesPrefix,
-	})
+	mediaStore, mediaProvider, err := newMediaStore(cfg)
 	if err != nil {
 		return err
 	}
-	catalogue := cataloguehandler.New(catalogueservice.New(cataloguerepository.New(db)), media)
+	if mediaStore == nil {
+		logger.Warn("media uploads disabled", "provider", mediaProvider, "reason", "provider credentials are not configured")
+	} else {
+		logger.Info("media uploads configured", "provider", mediaProvider)
+	}
+	var draftProvider ai.Provider = ai.Unavailable{}
+	if cfg.GeminiAPIKey != "" {
+		gemini, err := ai.NewGemini(ai.GeminiConfig{
+			APIKey:  cfg.GeminiAPIKey,
+			Model:   cfg.GeminiModel,
+			BaseURL: cfg.GeminiBaseURL,
+		})
+		if err != nil {
+			return fmt.Errorf("configure Gemini: %w", err)
+		}
+		draftProvider = gemini
+		logger.Info("AI product draft provider configured", "provider", "gemini", "model", cfg.GeminiModel)
+	} else {
+		logger.Info("AI product draft provider disabled", "reason", "GEMINI_API_KEY is not set")
+	}
+	catalogue := cataloguehandler.New(
+		catalogueservice.New(cataloguerepository.New(db)),
+		mediaStore,
+		catalogueservice.NewDrafter(draftProvider),
+	)
 	importDirectory := cfg.ImportStorageDir
 	if importDirectory == "" {
 		importDirectory = filepath.Join(os.TempDir(), "bizup-imports")
@@ -138,6 +159,7 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 		importrepository.New(db),
 		cataloguerepository.New(db),
 		importFiles,
+		importservice.NewColumnMapper(draftProvider),
 	))
 	protectedCatalogue := api.Group(
 		"/businesses/:businessID",
@@ -170,6 +192,46 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 	conversationService := conversations.NewService(conversationRepo, customerRepo, whatsappService)
 	conversationHandler := conversations.NewHandler(conversationService)
 	conversations.RegisterRoutes(protectedCatalogue, conversationHandler)
+
+	wallets.PaystackBaseURL = cfg.PaystackBaseURL
+	walletRepo := wallets.NewRepository(db)
+	walletService := wallets.NewService(
+		walletRepo,
+		wallets.NewPaystackGateway(cfg.PaystackSecretKey),
+		mailSender,
+		wallets.Config{
+			Currency:        "NGN",
+			MinFundingMinor: cfg.WalletMinFundingMinor,
+			AlertEmail:      cfg.WalletAlertEmail,
+			CallbackURL:     cfg.WalletCallbackURL,
+		},
+		logger,
+	)
+	walletHandler := wallets.NewHandler(walletService)
+	wallets.RegisterProtectedRoutes(protectedCatalogue, walletHandler)
+	wallets.RegisterPublicRoutes(api, walletHandler)
+	logger.Info("wallet routes registered", "payments_configured", cfg.PaystackSecretKey != "")
+
+	workflowRepo := workflows.NewRepository(db)
+	workflowNotifier := workflows.ChannelNotifier{
+		"whatsapp": workflows.WhatsAppNotifier{Service: whatsappService},
+		"email":    workflows.EmailNotifier{Sender: mailSender},
+	}
+	workflowService := workflows.NewService(
+		workflowRepo,
+		workflows.NewDBDeps(db, workflowNotifier, walletService),
+		logger,
+	)
+	workflowHandler := workflows.NewHandler(workflowService)
+	workflows.RegisterRoutes(protectedCatalogue, workflowHandler)
+	orderService.SetEventSink(workflowService)
+	dispatcherCtx, stopDispatcher := context.WithCancel(context.Background())
+	workflowService.StartDispatcher(dispatcherCtx, 2*time.Second)
+	app.Hooks().OnPreShutdown(func() error {
+		stopDispatcher()
+		return nil
+	})
+	logger.Info("workflow engine routes registered")
 
 	automationsRepo := automations.NewRepository(db)
 	automationsService := automations.NewService(automationsRepo)
@@ -220,5 +282,45 @@ func newMailSender(cfg *config.Config, logger *slog.Logger) (email.Sender, error
 		return email.NewBrevoSender(cfg.BrevoAPIKey, cfg.MailFrom, cfg.MailFromName), nil
 	default:
 		return nil, fmt.Errorf("MAIL_PROVIDER must be demo or brevo")
+	}
+}
+
+// newMediaStore selects the configured provider. Cloudinary is the default;
+// Spaces remains available only when explicitly selected.
+func newMediaStore(cfg *config.Config) (media.Store, string, error) {
+	provider := cfg.MediaProvider
+	if provider == "" {
+		provider = "cloudinary"
+	}
+	switch provider {
+	case "none":
+		return nil, "none", nil
+	case "spaces":
+		spacesStore, err := spaces.New(spaces.Config{
+			Key:         cfg.SpacesKey,
+			Secret:      cfg.SpacesSecret,
+			Region:      cfg.SpacesRegion,
+			Bucket:      cfg.SpacesBucket,
+			Endpoint:    cfg.SpacesEndpoint,
+			CDNEndpoint: cfg.SpacesCDNEndpoint,
+			Prefix:      cfg.SpacesPrefix,
+		})
+		if err != nil {
+			return nil, "", fmt.Errorf("configure Spaces: %w", err)
+		}
+		return spacesStore, "spaces", nil
+	case "cloudinary":
+		cloudinaryStore, err := cloudinary.New(cloudinary.Config{
+			CloudName: cfg.CloudinaryCloudName,
+			APIKey:    cfg.CloudinaryAPIKey,
+			APISecret: cfg.CloudinaryAPISecret,
+			Folder:    cfg.CloudinaryFolder,
+		})
+		if err != nil {
+			return nil, "", fmt.Errorf("configure Cloudinary: %w", err)
+		}
+		return cloudinaryStore, "cloudinary", nil
+	default:
+		return nil, "", fmt.Errorf("unsupported MEDIA_PROVIDER %q", provider)
 	}
 }

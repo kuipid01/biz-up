@@ -59,12 +59,17 @@ type Service struct {
 	repository Repository
 	schemas    SchemaProvider
 	files      FileStore
+	mapper     *ColumnMapper
 }
 
 // New constructs the import service with storage, schema, and database
 // dependencies.
-func New(repository Repository, schemas SchemaProvider, files FileStore) *Service {
-	return &Service{repository: repository, schemas: schemas, files: files}
+func New(repository Repository, schemas SchemaProvider, files FileStore, mappers ...*ColumnMapper) *Service {
+	mapper := NewColumnMapper(nil)
+	if len(mappers) > 0 && mappers[0] != nil {
+		mapper = mappers[0]
+	}
+	return &Service{repository: repository, schemas: schemas, files: files, mapper: mapper}
 }
 
 // Mapping defines the merchant-confirmed interpretation of CSV columns.

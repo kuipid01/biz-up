@@ -48,6 +48,46 @@ func TestNormalizeImages(t *testing.T) {
 	}
 }
 
+func TestNormalizeVideos(t *testing.T) {
+	tests := []struct {
+		name    string
+		input   models.JSONB
+		want    []string
+		wantErr bool
+	}{
+		{name: "empty defaults to array", input: nil, want: []string{}},
+		{name: "valid urls trimmed", input: models.JSONB(`[" https://a.test/1.mp4 ","https://a.test/2.webm"]`), want: []string{"https://a.test/1.mp4", "https://a.test/2.webm"}},
+		{name: "blank urls removed", input: models.JSONB(`["","  ","https://a.test/1.mp4"]`), want: []string{"https://a.test/1.mp4"}},
+		{name: "invalid json", input: models.JSONB(`{`), wantErr: true},
+		{name: "not an array", input: models.JSONB(`{"url":"https://a.test/1.mp4"}`), wantErr: true},
+		{name: "too many videos", input: models.JSONB(`["1","2","3","4","5"]`), wantErr: true},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got, err := normalizeVideos(test.input)
+			if (err != nil) != test.wantErr {
+				t.Fatalf("normalizeVideos() error = %v, wantErr %t", err, test.wantErr)
+			}
+			if test.wantErr {
+				return
+			}
+			var urls []string
+			if err := json.Unmarshal(got, &urls); err != nil {
+				t.Fatalf("result is not valid JSON: %v", err)
+			}
+			if len(urls) != len(test.want) {
+				t.Fatalf("got %d videos, want %d", len(urls), len(test.want))
+			}
+			for index := range test.want {
+				if urls[index] != test.want[index] {
+					t.Errorf("video %d = %q, want %q", index, urls[index], test.want[index])
+				}
+			}
+		})
+	}
+}
+
 func TestValidateAttributes(t *testing.T) {
 	schema := []repository.SchemaAttribute{
 		{
