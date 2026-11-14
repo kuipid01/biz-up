@@ -56,15 +56,41 @@ type ConnectPayConnectInput struct {
 }
 
 type PaymentConfigResponse struct {
-	ID                  string         `json:"id"`
-	BusinessID          string         `json:"business_id"`
-	EnabledMethods      []string       `json:"enabled_methods"`
-	BankDetails         map[string]any `json:"bank_details"`
-	CODEnabled          bool           `json:"cod_enabled"`
-	CODRules            map[string]any `json:"cod_rules"`
-	PayConnectConnected bool           `json:"payconnect_connected"`
-	PayConnectKeyLast4  string         `json:"payconnect_key_last4,omitempty"`
-	PayConnectBaseURL   string         `json:"payconnect_base_url,omitempty"`
+	ID                          string         `json:"id"`
+	BusinessID                  string         `json:"business_id"`
+	EnabledMethods              []string       `json:"enabled_methods"`
+	BankDetails                 map[string]any `json:"bank_details"`
+	CODEnabled                  bool           `json:"cod_enabled"`
+	CODRules                    map[string]any `json:"cod_rules"`
+	PayConnectConnected         bool           `json:"payconnect_connected"`
+	PayConnectKeyLast4          string         `json:"payconnect_key_last4,omitempty"`
+	PayConnectBaseURL           string         `json:"payconnect_base_url,omitempty"`
+	PayConnectPreferredProvider string         `json:"payconnect_preferred_provider,omitempty"`
+}
+
+// PayConnectProvider is one payment processor attached to the merchant's
+// PayConnect account.
+type PayConnectProvider struct {
+	Provider        string `json:"provider"`
+	Name            string `json:"name"`
+	DefaultCurrency string `json:"default_currency,omitempty"`
+	Connected       bool   `json:"connected"`
+}
+
+type PayConnectProvidersResponse struct {
+	Providers         []PayConnectProvider `json:"providers"`
+	PreferredProvider string               `json:"preferred_provider,omitempty"`
+}
+
+type ResolveBankAccountInput struct {
+	BankCode      string `json:"bank_code"`
+	AccountNumber string `json:"account_number"`
+}
+
+type ResolvedBankAccountResponse struct {
+	BankCode      string `json:"bank_code"`
+	AccountNumber string `json:"account_number"`
+	AccountName   string `json:"account_name"`
 }
 
 // ─── Automation Rule DTOs ────────────────────────────────────────────────────

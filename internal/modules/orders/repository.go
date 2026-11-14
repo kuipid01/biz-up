@@ -114,3 +114,22 @@ func (r *Repository) DeleteOrder(ctx context.Context, businessID, orderID uuid.U
 	return nil
 }
 
+func (r *Repository) GetOrderByReferenceOrNumber(ctx context.Context, businessID uuid.UUID, ref string) (*Order, error) {
+	var order Order
+	query := r.db.WithContext(ctx).Preload("Items").Where("business_id = ?", businessID)
+
+	if id, err := uuid.Parse(ref); err == nil {
+		query = query.Where("id = ? OR order_number = ?", id, ref)
+	} else {
+		query = query.Where("order_number = ?", ref)
+	}
+
+	if err := query.First(&order).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, gorm.ErrRecordNotFound
+		}
+		return nil, fmt.Errorf("get order by ref: %w", err)
+	}
+	return &order, nil
+}
+

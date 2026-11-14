@@ -292,6 +292,11 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 
 	automationsRepo := automations.NewRepository(db)
 	automationsService := automations.NewService(automationsRepo)
+	automationsService.SetBankDirectory(automations.NewPaystackBankDirectory(cfg.PaystackSecretKey, cfg.PaystackBaseURL))
+	automationsService.SetOrderPaidHook(func(ctx context.Context, businessID uuid.UUID, reference string) error {
+		_, err := orderService.MarkPaidByReference(ctx, businessID, reference)
+		return err
+	})
 	automationsHandler := automations.NewHandler(automationsService)
 	automations.RegisterRoutes(protectedCatalogue, automationsHandler)
 	automations.RegisterPublicRoutes(api, automationsHandler)

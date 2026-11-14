@@ -3,6 +3,7 @@ package automations
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,14 +15,27 @@ import (
 	apperrors "github.com/kuipid01/bizup/internal/platform/errors"
 )
 
+// OrderPaidHook is invoked when a successful payment webhook is processed.
+type OrderPaidHook func(ctx context.Context, businessID uuid.UUID, reference string) error
+
 // Service contains the business logic for automations, shipping, payment, and PayConnect.
 type Service struct {
-	repo *Repository
+	repo          *Repository
+	orderPaidHook OrderPaidHook
+	bankDirectory BankDirectory
 }
 
 // NewService creates the automations service.
 func NewService(repo *Repository) *Service {
 	return &Service{repo: repo}
+}
+
+func (s *Service) SetOrderPaidHook(hook OrderPaidHook) {
+	s.orderPaidHook = hook
+}
+
+func (s *Service) SetBankDirectory(directory BankDirectory) {
+	s.bankDirectory = directory
 }
 
 // ─── Shipping ────────────────────────────────────────────────────────────────
@@ -125,6 +139,54 @@ func (s *Service) UpsertPaymentConfig(ctx context.Context, businessID uuid.UUID,
 	return toPaymentConfigResponse(cfg), nil
 }
 
+func (s *Service) ListBanks(ctx context.Context) ([]PaystackBank, error) {
+	if s.bankDirectory == nil {
+		return nil, apperrors.Unavailable(fmt.Errorf("bank verification is not configured; PAYSTACK_SECRET_KEY is required"))
+	}
+	banks, err := s.bankDirectory.ListBanks(ctx)
+	if err != nil {
+		return nil, apperrors.Unavailable(fmt.Errorf("load banks: %w", err))
+	}
+	return banks, nil
+}
+
+func (s *Service) ResolveBankAccount(ctx context.Context, input ResolveBankAccountInput) (*ResolvedBankAccountResponse, error) {
+	bankCode := strings.TrimSpace(input.BankCode)
+	accountNumber := strings.TrimSpace(input.AccountNumber)
+	if bankCode == "" {
+		return nil, apperrors.Invalid(fmt.Errorf("select a bank"))
+	}
+	if accountNumber == "" {
+		return nil, apperrors.Invalid(fmt.Errorf("account number is required"))
+	}
+	for _, char := range accountNumber {
+		if char < '0' || char > '9' {
+			return nil, apperrors.Invalid(fmt.Errorf("account number must contain only digits"))
+		}
+	}
+	if len(accountNumber) < 6 || len(accountNumber) > 20 {
+		return nil, apperrors.Invalid(fmt.Errorf("account number must be between 6 and 20 digits"))
+	}
+	if s.bankDirectory == nil {
+		return nil, apperrors.Unavailable(fmt.Errorf("bank verification is not configured; PAYSTACK_SECRET_KEY is required"))
+	}
+
+	account, err := s.bankDirectory.ResolveAccount(ctx, bankCode, accountNumber)
+	if err != nil {
+		var providerErr *paystackAPIError
+		if errors.As(err, &providerErr) && providerErr.Status >= 400 && providerErr.Status < 500 {
+			return nil, apperrors.Invalid(fmt.Errorf("could not verify that account: %s", providerErr.Message))
+		}
+		return nil, apperrors.Unavailable(fmt.Errorf("verify bank account: %w", err))
+	}
+
+	return &ResolvedBankAccountResponse{
+		BankCode:      bankCode,
+		AccountNumber: account.AccountNumber,
+		AccountName:   account.AccountName,
+	}, nil
+}
+
 func (s *Service) ConnectPayConnect(ctx context.Context, businessID uuid.UUID, input ConnectPayConnectInput) (*PaymentConfigResponse, error) {
 	if strings.TrimSpace(input.APIKey) == "" {
 		return nil, apperrors.Invalid(fmt.Errorf("payconnect API key is required"))
@@ -216,8 +278,12 @@ func (s *Service) ProcessPayConnectWebhook(ctx context.Context, businessID uuid.
 	}
 	_ = s.repo.CreateAutomationLog(ctx, log)
 
-	// TODO: integrate with order service to mark order as paid
-	// orderService.MarkOrderPaid(ctx, businessID, event.Data.Reference)
+	// If payment succeeded, automatically reconcile and mark order as paid
+	if event.Type == "payment.success" || strings.EqualFold(event.Data.Status, "paid") || strings.EqualFold(event.Data.Status, "success") {
+		if s.orderPaidHook != nil && event.Data.Reference != "" {
+			_ = s.orderPaidHook(ctx, businessID, event.Data.Reference)
+		}
+	}
 	return nil
 }
 
@@ -307,14 +373,15 @@ func toPaymentConfigResponse(cfg *PaymentConfig) *PaymentConfigResponse {
 		codRules = map[string]any{}
 	}
 	return &PaymentConfigResponse{
-		ID:                  cfg.ID.String(),
-		BusinessID:          cfg.BusinessID.String(),
-		EnabledMethods:      methods,
-		BankDetails:         bank,
-		CODEnabled:          cfg.CODEnabled,
-		CODRules:            codRules,
-		PayConnectConnected: cfg.PayConnectConnected,
-		PayConnectKeyLast4:  cfg.PayConnectKeyLast4,
-		PayConnectBaseURL:   cfg.PayConnectBaseURL,
+		ID:                          cfg.ID.String(),
+		BusinessID:                  cfg.BusinessID.String(),
+		EnabledMethods:              methods,
+		BankDetails:                 bank,
+		CODEnabled:                  cfg.CODEnabled,
+		CODRules:                    codRules,
+		PayConnectConnected:         cfg.PayConnectConnected,
+		PayConnectKeyLast4:          cfg.PayConnectKeyLast4,
+		PayConnectBaseURL:           cfg.PayConnectBaseURL,
+		PayConnectPreferredProvider: cfg.PayConnectPreferredProvider,
 	}
 }

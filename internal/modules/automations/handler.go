@@ -167,6 +167,32 @@ func (h *Handler) UpsertPaymentConfig(c fiber.Ctx) error {
 	return c.JSON(cfg)
 }
 
+func (h *Handler) ListBanks(c fiber.Ctx) error {
+	if _, err := parseBusinessID(c); err != nil {
+		return err
+	}
+	banks, err := h.service.ListBanks(c.Context())
+	if err != nil {
+		return mapError(err)
+	}
+	return c.JSON(fiber.Map{"banks": banks})
+}
+
+func (h *Handler) ResolveBankAccount(c fiber.Ctx) error {
+	if _, err := parseBusinessID(c); err != nil {
+		return err
+	}
+	var input ResolveBankAccountInput
+	if err := c.Bind().JSON(&input); err != nil {
+		return fiber.NewError(http.StatusBadRequest, "invalid request body")
+	}
+	account, err := h.service.ResolveBankAccount(c.Context(), input)
+	if err != nil {
+		return mapError(err)
+	}
+	return c.JSON(account)
+}
+
 func (h *Handler) ConnectPayConnect(c fiber.Ctx) error {
 	businessID, err := parseBusinessID(c)
 	if err != nil {
@@ -203,6 +229,36 @@ func (h *Handler) TestPayConnectConnection(c fiber.Ctx) error {
 		return mapError(err)
 	}
 	return c.JSON(fiber.Map{"ok": true, "message": "PayConnect connection is healthy"})
+}
+
+func (h *Handler) ListPayConnectProviders(c fiber.Ctx) error {
+	businessID, err := parseBusinessID(c)
+	if err != nil {
+		return err
+	}
+	providers, err := h.service.ListPayConnectProviders(c.Context(), businessID)
+	if err != nil {
+		return mapError(err)
+	}
+	return c.JSON(providers)
+}
+
+func (h *Handler) SetPayConnectPreferredProvider(c fiber.Ctx) error {
+	businessID, err := parseBusinessID(c)
+	if err != nil {
+		return err
+	}
+	var input struct {
+		Provider string `json:"provider"`
+	}
+	if err := c.Bind().JSON(&input); err != nil {
+		return fiber.NewError(http.StatusBadRequest, "invalid request body")
+	}
+	providers, err := h.service.SetPayConnectPreferredProvider(c.Context(), businessID, input.Provider)
+	if err != nil {
+		return mapError(err)
+	}
+	return c.JSON(providers)
 }
 
 // ─── Automation Rules ────────────────────────────────────────────────────────

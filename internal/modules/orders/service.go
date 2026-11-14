@@ -289,6 +289,26 @@ func (s *Service) VerifyOrderPayment(ctx context.Context, businessID, orderID uu
 	return order, nil
 }
 
+// MarkPaidByReference marks the order as paid using its order number or external reference.
+func (s *Service) MarkPaidByReference(ctx context.Context, businessID uuid.UUID, reference string) (*Order, error) {
+	if businessID == uuid.Nil || strings.TrimSpace(reference) == "" {
+		return nil, apperrors.Invalid(fmt.Errorf("business_id and reference are required"))
+	}
+	order, err := s.repo.GetOrderByReferenceOrNumber(ctx, businessID, strings.TrimSpace(reference))
+	if err != nil {
+		return nil, err
+	}
+	order.PaymentStatus = PaymentStatusPaid
+	if order.OrderStatus == OrderStatusPending {
+		order.OrderStatus = OrderStatusProcessing
+	}
+	if err := s.repo.UpdateOrder(ctx, order); err != nil {
+		return nil, err
+	}
+	s.emitStatusEvents(ctx, businessID, order)
+	return order, nil
+}
+
 func generateOrderNumber() string {
 	now := time.Now()
 	return fmt.Sprintf("ORD-%s-%04d", now.Format("20060102"), rand.Intn(10000))

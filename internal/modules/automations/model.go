@@ -57,10 +57,13 @@ type PaymentConfig struct {
 	PayConnectKeyLast4  string       `gorm:"type:varchar(4)"                                json:"payconnect_key_last4,omitempty"`
 	PayConnectBaseURL   string       `gorm:"type:varchar(255)"                              json:"payconnect_base_url,omitempty"`
 	PayConnectConnected bool         `gorm:"not null;default:false"                         json:"payconnect_connected"`
-	CODEnabled          bool         `gorm:"not null;default:false"                         json:"cod_enabled"`
-	CODRules            models.JSONB `gorm:"type:jsonb;default:'{}'"                        json:"cod_rules"`
-	CreatedAt           time.Time    `gorm:"not null;default:now()"                         json:"created_at"`
-	UpdatedAt           time.Time    `gorm:"not null;default:now()"                         json:"updated_at"`
+	// PayConnectPreferredProvider is the processor BizUp asks PayConnect to route
+	// through by default. It is written through to PayConnect's routing config.
+	PayConnectPreferredProvider string       `gorm:"type:varchar(40);not null;default:''" json:"payconnect_preferred_provider,omitempty"`
+	CODEnabled                  bool         `gorm:"not null;default:false"                         json:"cod_enabled"`
+	CODRules                    models.JSONB `gorm:"type:jsonb;default:'{}'"                        json:"cod_rules"`
+	CreatedAt                   time.Time    `gorm:"not null;default:now()"                         json:"created_at"`
+	UpdatedAt                   time.Time    `gorm:"not null;default:now()"                         json:"updated_at"`
 }
 
 func (PaymentConfig) TableName() string { return "payment_configs" }

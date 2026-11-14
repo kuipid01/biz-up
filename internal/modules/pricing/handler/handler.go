@@ -81,9 +81,9 @@ func (handler *Handler) CreateOffer(c fiber.Ctx) error {
 }
 
 type businessPolicyRequest struct {
-	MinimumAmountMinor int64 `json:"minimum_amount_minor"`
-	MaximumAmountMinor int64 `json:"maximum_amount_minor"`
-	MaximumDiscountBPS int   `json:"maximum_discount_bps"`
+	MinimumAmountMinor int64 `json:"min_amount_minor"`
+	MaximumAmountMinor int64 `json:"max_amount_minor"`
+	MaximumDiscountBPS int   `json:"max_discount_bps"`
 	NegotiationEnabled bool  `json:"negotiation_enabled"`
 }
 

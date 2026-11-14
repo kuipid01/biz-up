@@ -20,9 +20,13 @@ func RegisterRoutes(router fiber.Router, h *Handler) {
 	// Payment config
 	g.Get("/payment", h.GetPaymentConfig)
 	g.Put("/payment", h.UpsertPaymentConfig)
+	g.Get("/payment/banks", h.ListBanks)
+	g.Post("/payment/bank/resolve", h.ResolveBankAccount)
 	g.Post("/payment/payconnect/connect", h.ConnectPayConnect)
 	g.Delete("/payment/payconnect", h.DisconnectPayConnect)
 	g.Post("/payment/payconnect/test", h.TestPayConnectConnection)
+	g.Get("/payment/payconnect/providers", h.ListPayConnectProviders)
+	g.Put("/payment/payconnect/preferred-provider", h.SetPayConnectPreferredProvider)
 
 	// Automation rules
 	g.Get("/rules", h.ListAutomationRules)
@@ -41,4 +45,3 @@ func RegisterRoutes(router fiber.Router, h *Handler) {
 func RegisterPublicRoutes(router fiber.Router, h *Handler) {
 	router.Post("/webhooks/payconnect/:businessID", h.HandlePayConnectWebhook)
 }
-

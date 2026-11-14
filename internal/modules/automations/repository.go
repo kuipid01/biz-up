@@ -279,6 +279,9 @@ func (r *Repository) ConnectPayConnect(ctx context.Context, businessID uuid.UUID
 		"pay_connect_key_last4": last4,
 		"pay_connect_base_url":  baseURL,
 		"pay_connect_connected": true,
+		// A new key may belong to a different PayConnect account, so a processor
+		// chosen for the old account must not carry over.
+		"pay_connect_preferred_provider": "",
 	}
 	if err := r.db.WithContext(ctx).Model(&cfg).Updates(updates).Error; err != nil {
 		return nil, fmt.Errorf("connect payconnect: %w", err)
@@ -288,15 +291,30 @@ func (r *Repository) ConnectPayConnect(ctx context.Context, businessID uuid.UUID
 
 func (r *Repository) DisconnectPayConnect(ctx context.Context, businessID uuid.UUID) error {
 	updates := map[string]any{
-		"pay_connect_api_key":   "",
-		"pay_connect_key_last4": "",
-		"pay_connect_base_url":  "",
-		"pay_connect_connected": false,
+		"pay_connect_api_key":            "",
+		"pay_connect_key_last4":          "",
+		"pay_connect_base_url":           "",
+		"pay_connect_connected":          false,
+		"pay_connect_preferred_provider": "",
 	}
 	return r.db.WithContext(ctx).
 		Model(&PaymentConfig{}).
 		Where("business_id = ?", businessID).
 		Updates(updates).Error
+}
+
+func (r *Repository) SetPayConnectPreferredProvider(ctx context.Context, businessID uuid.UUID, provider string) error {
+	res := r.db.WithContext(ctx).
+		Model(&PaymentConfig{}).
+		Where("business_id = ? AND pay_connect_connected = true", businessID).
+		Update("pay_connect_preferred_provider", provider)
+	if res.Error != nil {
+		return fmt.Errorf("set payconnect preferred provider: %w", res.Error)
+	}
+	if res.RowsAffected == 0 {
+		return apperrors.NotFound(fmt.Errorf("payconnect not connected"))
+	}
+	return nil
 }
 
 func (r *Repository) GetPayConnectAPIKey(ctx context.Context, businessID uuid.UUID) (string, string, error) {
