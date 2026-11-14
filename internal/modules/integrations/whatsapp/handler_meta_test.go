@@ -21,7 +21,7 @@ func newMetaWebhookTestApp(t *testing.T, service *Service) *fiber.App {
 }
 
 func TestMetaWebhookVerifyHandshake(t *testing.T) {
-	service := NewServiceWithClients(newMockRepository(), nil, meta.NewClient(nil))
+	service := newTestService(newMockRepository(), nil, meta.NewClient(nil))
 	service.SetMetaConfig(testAppSecret, "verify-me", "v21.0", "", "")
 	app := newMetaWebhookTestApp(t, service)
 
@@ -60,7 +60,7 @@ func TestMetaWebhookVerifyHandshake(t *testing.T) {
 }
 
 func TestMetaWebhookRejectsUnsignedRequests(t *testing.T) {
-	service := NewServiceWithClients(newMockRepository(), nil, meta.NewClient(nil))
+	service := newTestService(newMockRepository(), nil, meta.NewClient(nil))
 	service.SetMetaConfig(testAppSecret, "verify-me", "v21.0", "", "")
 	app := newMetaWebhookTestApp(t, service)
 
@@ -81,7 +81,7 @@ func TestMetaWebhookAcceptsSignedMessage(t *testing.T) {
 	repo := newMockRepository()
 	seedMetaConnection(t, repo, "123456")
 
-	service := NewServiceWithClients(repo, nil, meta.NewClient(nil))
+	service := newTestService(repo, nil, meta.NewClient(nil))
 	service.SetMetaConfig(testAppSecret, "verify-me", "v21.0", "", "")
 	app := newMetaWebhookTestApp(t, service)
 

@@ -468,10 +468,8 @@ func (r *Repository) ListExecutions(ctx context.Context, businessID uuid.UUID, w
 }
 
 func (r *Repository) UpdateExecutionStatus(ctx context.Context, executionID uuid.UUID, status ExecutionStatus, message string) error {
-	updates := map[string]any{"status": status}
-	if message != "" {
-		updates["error"] = message
-	}
+	// Always write error so a successful retry clears the previous failure.
+	updates := map[string]any{"status": status, "error": message}
 	if status == ExecutionRunning {
 		updates["started_at"] = time.Now().UTC()
 	}
@@ -493,6 +491,20 @@ func (r *Repository) CreateNodeExecution(ctx context.Context, node *NodeExecutio
 
 func (r *Repository) ClearNodeExecutions(ctx context.Context, executionID uuid.UUID) error {
 	return r.db.WithContext(ctx).Where("execution_id = ?", executionID).Delete(&NodeExecution{}).Error
+}
+
+// DeleteUnfinishedNodeExecutions keeps completed steps for audit and resume,
+// removing only the failed attempt that is about to be retried.
+func (r *Repository) DeleteUnfinishedNodeExecutions(ctx context.Context, executionID uuid.UUID) error {
+	return r.db.WithContext(ctx).
+		Where("execution_id = ? AND status <> ?", executionID, NodeCompleted).
+		Delete(&NodeExecution{}).Error
+}
+
+func (r *Repository) UpdateExecutionContext(ctx context.Context, executionID uuid.UUID, context models.JSONB) error {
+	return r.db.WithContext(ctx).Model(&Execution{}).
+		Where("id = ?", executionID).
+		Update("context", context).Error
 }
 
 func min(a, b int) int {

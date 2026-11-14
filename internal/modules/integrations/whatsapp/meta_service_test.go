@@ -17,6 +17,7 @@ import (
 
 	"github.com/kuipid01/bizup/internal/database/models"
 	"github.com/kuipid01/bizup/internal/modules/integrations/whatsapp/meta"
+	"github.com/kuipid01/bizup/internal/platform/crypto"
 )
 
 const testAppSecret = "meta-app-secret"
@@ -114,7 +115,7 @@ func TestConnectMetaStoresConnectionAndToken(t *testing.T) {
 	})
 
 	repo := newMockRepository()
-	service := NewServiceWithClients(repo, nil, client)
+	service := newTestService(repo, nil, client)
 	service.SetMetaConfig(testAppSecret, "verify-token", "v21.0", "", "https://api.bizup.test")
 
 	businessID := uuid.New()
@@ -149,8 +150,11 @@ func TestConnectMetaStoresConnectionAndToken(t *testing.T) {
 	if err != nil || credential == nil {
 		t.Fatalf("expected a stored access token: %v", err)
 	}
-	if credential.ValueEncrypted != "EAAG-test-token" {
-		t.Errorf("unexpected stored token")
+	if !crypto.IsEncrypted(credential.ValueEncrypted) {
+		t.Errorf("expected the meta access token to be encrypted at rest")
+	}
+	if stored, err := service.decryptCredential(credential.ValueEncrypted); err != nil || stored != "EAAG-test-token" {
+		t.Errorf("unexpected stored token %q (%v)", stored, err)
 	}
 }
 
@@ -158,7 +162,7 @@ func TestProcessMetaWebhookStoresInboundMessage(t *testing.T) {
 	repo := newMockRepository()
 	connection := seedMetaConnection(t, repo, "123456")
 
-	service := NewServiceWithClients(repo, nil, meta.NewClient(nil))
+	service := newTestService(repo, nil, meta.NewClient(nil))
 	service.SetMetaConfig(testAppSecret, "verify-token", "v21.0", "", "")
 
 	var received *NormalizedInboundMessage
@@ -218,7 +222,7 @@ func TestProcessMetaWebhookUpdatesDeliveryStatus(t *testing.T) {
 		Status:            models.ChannelMessageDeliveryStatusSent,
 	})
 
-	service := NewServiceWithClients(repo, nil, meta.NewClient(nil))
+	service := newTestService(repo, nil, meta.NewClient(nil))
 	service.SetMetaConfig(testAppSecret, "verify-token", "v21.0", "", "")
 
 	if _, err := service.ProcessMetaWebhook(context.Background(), statusWebhookPayload("123456", "wamid.OUT1", "delivered")); err != nil {
@@ -234,7 +238,7 @@ func TestProcessMetaWebhookAutoProvisionsDefaultBusiness(t *testing.T) {
 	repo := newMockRepository()
 	businessID := uuid.New()
 
-	service := NewServiceWithClients(repo, nil, meta.NewClient(nil))
+	service := newTestService(repo, nil, meta.NewClient(nil))
 	service.SetMetaConfig(testAppSecret, "verify-token", "v21.0", businessID.String(), "")
 
 	payload := textWebhookPayload("999111", "2348012345678", "wamid.IN2", "Hello")
@@ -260,7 +264,7 @@ func TestProcessMetaWebhookAutoProvisionsDefaultBusiness(t *testing.T) {
 
 func TestProcessMetaWebhookSkipsUnknownNumberWithoutDefault(t *testing.T) {
 	repo := newMockRepository()
-	service := NewServiceWithClients(repo, nil, meta.NewClient(nil))
+	service := newTestService(repo, nil, meta.NewClient(nil))
 	service.SetMetaConfig(testAppSecret, "verify-token", "v21.0", "", "")
 
 	result, err := service.ProcessMetaWebhook(context.Background(), textWebhookPayload("000000", "2348012345678", "wamid.IN3", "Hello"))
@@ -289,7 +293,7 @@ func TestSendMessageUsesCloudAPIForMetaConnections(t *testing.T) {
 	repo := newMockRepository()
 	connection := seedMetaConnection(t, repo, "123456")
 
-	service := NewServiceWithClients(repo, nil, client)
+	service := newTestService(repo, nil, client)
 	service.SetMetaConfig(testAppSecret, "verify-token", "v21.0", "", "")
 
 	delivery, err := service.SendMessage(context.Background(), SendMessageRequest{
@@ -317,7 +321,7 @@ func TestSendMessageUsesCloudAPIForMetaConnections(t *testing.T) {
 
 func TestValidateMetaSignatureRejectsWrongSecret(t *testing.T) {
 	repo := newMockRepository()
-	service := NewServiceWithClients(repo, nil, meta.NewClient(nil))
+	service := newTestService(repo, nil, meta.NewClient(nil))
 	service.SetMetaConfig(testAppSecret, "verify-token", "v21.0", "", "")
 
 	payload := textWebhookPayload("123456", "2348012345678", "wamid.IN4", "Hello")
@@ -353,7 +357,7 @@ func TestConnectMetaEmbeddedRegistersStandardNumber(t *testing.T) {
 	})
 
 	repo := newMockRepository()
-	service := NewServiceWithClients(repo, nil, client)
+	service := newTestService(repo, nil, client)
 	service.SetMetaConfig(testAppSecret, "verify-token", "v21.0", "", "https://api.bizup.test")
 	service.SetMetaApp("app-id", "config-id")
 
@@ -386,8 +390,11 @@ func TestConnectMetaEmbeddedRegistersStandardNumber(t *testing.T) {
 	if err != nil || credential == nil {
 		t.Fatalf("expected a stored access token: %v", err)
 	}
-	if credential.ValueEncrypted != "EAAG-business-token" {
-		t.Fatalf("unexpected stored token %q", credential.ValueEncrypted)
+	if !crypto.IsEncrypted(credential.ValueEncrypted) {
+		t.Fatal("expected the embedded signup token to be encrypted at rest")
+	}
+	if stored, err := service.decryptCredential(credential.ValueEncrypted); err != nil || stored != "EAAG-business-token" {
+		t.Fatalf("unexpected stored token %q (%v)", stored, err)
 	}
 
 	status, err := service.MetaStatus(context.Background(), businessID)
@@ -418,7 +425,7 @@ func TestConnectMetaEmbeddedCoexistenceSkipsRegistration(t *testing.T) {
 	})
 
 	repo := newMockRepository()
-	service := NewServiceWithClients(repo, nil, client)
+	service := newTestService(repo, nil, client)
 	service.SetMetaConfig(testAppSecret, "verify-token", "v21.0", "", "https://api.bizup.test")
 	service.SetMetaApp("app-id", "config-id")
 
@@ -458,7 +465,7 @@ func TestRefreshExpiringMetaTokensRenewsToken(t *testing.T) {
 		t.Fatalf("seed metadata: %v", err)
 	}
 
-	service := NewServiceWithClients(repo, nil, client)
+	service := newTestService(repo, nil, client)
 	service.SetMetaConfig(testAppSecret, "verify-token", "v21.0", "", "")
 	service.SetMetaApp("app-id", "config-id")
 
@@ -474,8 +481,11 @@ func TestRefreshExpiringMetaTokensRenewsToken(t *testing.T) {
 	if err != nil || credential == nil {
 		t.Fatalf("expected stored credential: %v", err)
 	}
-	if credential.ValueEncrypted != "EAAG-renewed-token" {
-		t.Fatalf("credential was not replaced: %q", credential.ValueEncrypted)
+	if !crypto.IsEncrypted(credential.ValueEncrypted) {
+		t.Fatal("refreshed credential must be encrypted at rest")
+	}
+	if stored, err := service.decryptCredential(credential.ValueEncrypted); err != nil || stored != "EAAG-renewed-token" {
+		t.Fatalf("credential was not replaced: %q (%v)", stored, err)
 	}
 
 	updated, err := repo.ByID(context.Background(), conn.ID)
@@ -507,7 +517,7 @@ func TestRefreshFailureMarksConnectionForReconnect(t *testing.T) {
 	conn.Metadata = models.JSONB(fmt.Sprintf(`{"token_expires_at":%q}`, time.Now().Add(time.Hour).UTC().Format(time.RFC3339)))
 	_ = repo.UpdateConnection(context.Background(), conn)
 
-	service := NewServiceWithClients(repo, nil, client)
+	service := newTestService(repo, nil, client)
 	service.SetMetaConfig(testAppSecret, "verify-token", "v21.0", "", "")
 	service.SetMetaApp("app-id", "config-id")
 
@@ -530,6 +540,128 @@ func TestRefreshFailureMarksConnectionForReconnect(t *testing.T) {
 	}
 }
 
+func TestSendMessageSendsInteractiveButtons(t *testing.T) {
+	var body map[string]any
+	client := newMetaClientForTest(t, func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &body)
+		_, _ = w.Write([]byte(`{"messages":[{"id":"wamid.IBTN"}]}`))
+	})
+
+	repo := newMockRepository()
+	connection := seedMetaConnection(t, repo, "123456")
+	service := newTestService(repo, nil, client)
+	service.SetMetaConfig(testAppSecret, "verify-token", "v21.0", "", "")
+
+	delivery, err := service.SendMessage(context.Background(), SendMessageRequest{
+		ConnectionID: connection.ID,
+		Recipient:    "+234 801 234 5678",
+		Interactive: &meta.InteractiveMessage{
+			Type: "buttons",
+			Body: "What would you like to do?",
+			Buttons: []meta.InteractiveButton{
+				{ID: "track", Title: "Track order"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("SendMessage returned error: %v", err)
+	}
+	if body["type"] != "interactive" {
+		t.Fatalf("expected interactive payload, got %v", body["type"])
+	}
+	if delivery.ProviderMessageID != "wamid.IBTN" {
+		t.Errorf("unexpected provider message id %q", delivery.ProviderMessageID)
+	}
+	if delivery.Text != "What would you like to do?" {
+		t.Errorf("delivery should carry the interactive body, got %q", delivery.Text)
+	}
+}
+
+func TestMetaStatusReportsEmbeddedSignupNotReadyWithoutConfigID(t *testing.T) {
+	repo := newMockRepository()
+	service := newTestService(repo, nil, meta.NewClient(nil))
+	service.SetMetaConfig(testAppSecret, "verify-token", "v21.0", "", "")
+	service.SetMetaApp("app-id", "")
+
+	status, err := service.MetaStatus(context.Background(), uuid.New())
+	if err != nil {
+		t.Fatalf("MetaStatus returned error: %v", err)
+	}
+	if status.EmbeddedSignupReady {
+		t.Fatal("embedded signup must not report ready without a configuration id")
+	}
+	if status.EmbeddedSignupConfigID != "" {
+		t.Errorf("unexpected config id %q", status.EmbeddedSignupConfigID)
+	}
+}
+
+func TestMetaConnectionsAreIsolatedPerBusiness(t *testing.T) {
+	type call struct {
+		path string
+		auth string
+	}
+	var calls []call
+	client := newMetaClientForTest(t, func(w http.ResponseWriter, r *http.Request) {
+		calls = append(calls, call{path: r.URL.Path, auth: r.Header.Get("Authorization")})
+		_, _ = w.Write([]byte(`{"messages":[{"id":"wamid.ISO"}]}`))
+	})
+
+	repo := newMockRepository()
+	businessA := seedMetaConnection(t, repo, "111")
+	businessB := seedMetaConnection(t, repo, "222")
+	repo.credentials[businessA.ID].ValueEncrypted = "EAAG-token-a"
+	repo.credentials[businessB.ID].ValueEncrypted = "EAAG-token-b"
+
+	service := newTestService(repo, nil, client)
+	service.SetMetaConfig(testAppSecret, "verify-token", "v21.0", "", "")
+
+	if _, err := service.SendMessage(context.Background(), SendMessageRequest{
+		ConnectionID: businessA.ID,
+		Recipient:    "+2348012345678",
+		Text:         "for A",
+	}); err != nil {
+		t.Fatalf("send for A: %v", err)
+	}
+	if _, err := service.SendMessage(context.Background(), SendMessageRequest{
+		ConnectionID: businessB.ID,
+		Recipient:    "+2348012345678",
+		Text:         "for B",
+	}); err != nil {
+		t.Fatalf("send for B: %v", err)
+	}
+
+	if len(calls) != 2 {
+		t.Fatalf("expected two outbound calls, got %d", len(calls))
+	}
+	if calls[0].path != "/v21.0/111/messages" || calls[0].auth != "Bearer EAAG-token-a" {
+		t.Errorf("business A used the wrong number/token: %+v", calls[0])
+	}
+	if calls[1].path != "/v21.0/222/messages" || calls[1].auth != "Bearer EAAG-token-b" {
+		t.Errorf("business B used the wrong number/token: %+v", calls[1])
+	}
+
+	var inboundBusiness uuid.UUID
+	service.SetInboundHook(func(ctx context.Context, message *NormalizedInboundMessage) error {
+		inboundBusiness = message.BusinessID
+		return nil
+	})
+	if _, err := service.ProcessMetaWebhook(context.Background(), textWebhookPayload("222", "2348099999999", "wamid.ISO-IN", "hello B")); err != nil {
+		t.Fatalf("inbound webhook: %v", err)
+	}
+	if inboundBusiness != businessB.BusinessID {
+		t.Errorf("inbound message routed to %s instead of business B %s", inboundBusiness, businessB.BusinessID)
+	}
+
+	if err := service.DisconnectMeta(context.Background(), businessA.BusinessID); err != nil {
+		t.Fatalf("disconnect A: %v", err)
+	}
+	remaining, err := repo.ByBusinessAndProvider(context.Background(), businessB.BusinessID, ProviderMetaCloud)
+	if err != nil || remaining == nil {
+		t.Fatalf("disconnecting business A removed business B's connection: %v", err)
+	}
+}
+
 func TestSendMetaMessageMarksExpiredTokenForReconnect(t *testing.T) {
 	client := newMetaClientForTest(t, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
@@ -538,7 +670,7 @@ func TestSendMetaMessageMarksExpiredTokenForReconnect(t *testing.T) {
 
 	repo := newMockRepository()
 	conn := seedMetaConnection(t, repo, "999")
-	service := NewServiceWithClients(repo, nil, client)
+	service := newTestService(repo, nil, client)
 	service.SetMetaConfig(testAppSecret, "verify-token", "v21.0", "", "")
 
 	_, err := service.SendMessage(context.Background(), SendMessageRequest{

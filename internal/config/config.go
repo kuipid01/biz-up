@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/joho/godotenv"
+	"github.com/kuipid01/bizup/internal/platform/crypto"
 )
 
 type DbConfig struct {
@@ -39,35 +40,36 @@ func (cfg DbConfig) URL() string {
 }
 
 type Config struct {
-	AppName               string `json:"app_name"`
-	Environment           string `json:"environment"`
-	Port                  int    `json:"port"`
-	JWTSecret             string `json:"-"`
-	GoogleClientID        string `json:"-"`
-	GoogleClientSecret    string `json:"-"`
-	GoogleRedirectURL     string `json:"-"`
-	ImportStorageDir      string `json:"-"`
-	MediaProvider         string `json:"-"`
-	SpacesKey             string `json:"-"`
-	SpacesSecret          string `json:"-"`
-	SpacesRegion          string `json:"-"`
-	SpacesBucket          string `json:"-"`
-	SpacesEndpoint        string `json:"-"`
-	SpacesCDNEndpoint     string `json:"-"`
-	SpacesPrefix          string `json:"-"`
-	CloudinaryCloudName   string `json:"-"`
-	CloudinaryAPIKey      string `json:"-"`
-	CloudinaryAPISecret   string `json:"-"`
-	CloudinaryFolder      string `json:"-"`
-	MailProvider          string `json:"-"`
-	BrevoAPIKey           string `json:"-"`
-	MailFrom              string `json:"-"`
-	MailFromName          string `json:"-"`
-	PaystackSecretKey     string `json:"-"`
-	PaystackBaseURL       string `json:"-"`
-	WalletMinFundingMinor int64  `json:"wallet_min_funding_minor"`
-	WalletAlertEmail      string `json:"-"`
-	WalletCallbackURL     string `json:"-"`
+	AppName                 string `json:"app_name"`
+	Environment             string `json:"environment"`
+	Port                    int    `json:"port"`
+	JWTSecret               string `json:"-"`
+	CredentialEncryptionKey string `json:"-"`
+	GoogleClientID          string `json:"-"`
+	GoogleClientSecret      string `json:"-"`
+	GoogleRedirectURL       string `json:"-"`
+	ImportStorageDir        string `json:"-"`
+	MediaProvider           string `json:"-"`
+	SpacesKey               string `json:"-"`
+	SpacesSecret            string `json:"-"`
+	SpacesRegion            string `json:"-"`
+	SpacesBucket            string `json:"-"`
+	SpacesEndpoint          string `json:"-"`
+	SpacesCDNEndpoint       string `json:"-"`
+	SpacesPrefix            string `json:"-"`
+	CloudinaryCloudName     string `json:"-"`
+	CloudinaryAPIKey        string `json:"-"`
+	CloudinaryAPISecret     string `json:"-"`
+	CloudinaryFolder        string `json:"-"`
+	MailProvider            string `json:"-"`
+	BrevoAPIKey             string `json:"-"`
+	MailFrom                string `json:"-"`
+	MailFromName            string `json:"-"`
+	PaystackSecretKey       string `json:"-"`
+	PaystackBaseURL         string `json:"-"`
+	WalletMinFundingMinor   int64  `json:"wallet_min_funding_minor"`
+	WalletAlertEmail        string `json:"-"`
+	WalletCallbackURL       string `json:"-"`
 	// WalletIntentTTL closes unpaid funding intents after this long.
 	WalletIntentTTL time.Duration `json:"-"`
 	// WalletJanitorInterval is how often the expiry pass runs.
@@ -133,6 +135,7 @@ func Load() (*Config, error) {
 		Environment:                environment,
 		Port:                       port,
 		JWTSecret:                  os.Getenv("JWT_SECRET"),
+		CredentialEncryptionKey:    strings.TrimSpace(os.Getenv("CREDENTIAL_ENCRYPTION_KEY")),
 		GoogleClientID:             os.Getenv("GOOGLE_CLIENT_ID"),
 		GoogleClientSecret:         os.Getenv("GOOGLE_CLIENT_SECRET"),
 		GoogleRedirectURL:          os.Getenv("GOOGLE_REDIRECT_URL"),
@@ -249,6 +252,20 @@ func (cfg *Config) ValidateJWTSecret() error {
 	return nil
 }
 
+func (cfg *Config) ValidateCredentialEncryptionKey() error {
+	if cfg.CredentialEncryptionKey == "" {
+		if strings.EqualFold(cfg.Environment, "production") {
+			return fmt.Errorf("CREDENTIAL_ENCRYPTION_KEY is required in production: must be a 32-byte key (raw, hex, or base64)")
+		}
+		return fmt.Errorf("CREDENTIAL_ENCRYPTION_KEY is required: provide a 32-byte key (raw, hex, or base64) to encrypt merchant credentials at rest")
+	}
+
+	if _, err := crypto.ParseKey(cfg.CredentialEncryptionKey); err != nil {
+		return fmt.Errorf("invalid CREDENTIAL_ENCRYPTION_KEY: %w", err)
+	}
+	return nil
+}
+
 func (cfg *Config) ValidateGoogleOAuth() error {
 	configured := cfg.GoogleClientID != "" ||
 		cfg.GoogleClientSecret != "" ||
@@ -275,9 +292,6 @@ func (cfg *Config) ValidateMail() error {
 			return fmt.Errorf("MAIL_PROVIDER=demo cannot be used in production")
 		}
 	case "brevo":
-		if strings.EqualFold(cfg.Environment, "development") {
-			return fmt.Errorf("MAIL_PROVIDER must be demo in development")
-		}
 		if strings.TrimSpace(cfg.BrevoAPIKey) == "" {
 			return fmt.Errorf("BREVO_API_KEY is required when MAIL_PROVIDER=brevo")
 		}

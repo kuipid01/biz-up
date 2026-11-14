@@ -5,6 +5,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/kuipid01/bizup/internal/modules/integrations/whatsapp/meta"
 )
 
 type ConnectTwilioRequest struct {
@@ -58,6 +60,9 @@ type SendMessageRequest struct {
 	TemplateName     string   `json:"template_name,omitempty"`
 	TemplateLanguage string   `json:"template_language,omitempty"`
 	TemplateParams   []string `json:"template_params,omitempty"`
+	// Interactive sends reply buttons or a list. It is Cloud API only and is
+	// subject to the same 24 hour service window as free-form text.
+	Interactive *meta.InteractiveMessage `json:"interactive,omitempty"`
 }
 
 type NormalizedInboundMessage struct {

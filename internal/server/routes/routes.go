@@ -44,6 +44,7 @@ import (
 	"github.com/kuipid01/bizup/internal/platform/ai"
 	platformauth "github.com/kuipid01/bizup/internal/platform/auth"
 	"github.com/kuipid01/bizup/internal/platform/cloudinary"
+	"github.com/kuipid01/bizup/internal/platform/crypto"
 	"github.com/kuipid01/bizup/internal/platform/email"
 	"github.com/kuipid01/bizup/internal/platform/media"
 	"github.com/kuipid01/bizup/internal/platform/spaces"
@@ -185,6 +186,21 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 
 	whatsappRepo := whatsapp.NewRepository(db)
 	whatsappService := whatsapp.NewService(whatsappRepo)
+	// Credentials must never be stored in clear text. Startup validation has
+	// already parsed the key, so a failure here means the process must not
+	// continue serving requests.
+	encryptor, err := crypto.NewFromKeyString(cfg.CredentialEncryptionKey)
+	if err != nil {
+		return fmt.Errorf("initialize credential encryptor: %w", err)
+	}
+	whatsappService.SetEncryptor(encryptor)
+	whatsappService.SetLogger(logger)
+	migrated, err := crypto.MigratePlaintextCredentials(context.Background(), db, encryptor)
+	if err != nil {
+		logger.Warn("credential encryption migration warning", "error", err)
+	} else if migrated > 0 {
+		logger.Info("migrated plaintext credentials to encrypted storage", "count", migrated)
+	}
 	whatsappHandler := whatsapp.NewHandler(whatsappService)
 	whatsapp.RegisterProtectedRoutes(protectedCatalogue.Group("/integrations/whatsapp"), whatsappHandler)
 	whatsapp.RegisterPublicRoutes(api.Group("/integrations/whatsapp"), whatsappHandler)
@@ -367,9 +383,6 @@ func connectMetaTestNumber(
 
 func newMailSender(cfg *config.Config, logger *slog.Logger) (email.Sender, error) {
 	provider := cfg.MailProvider
-	if strings.EqualFold(cfg.Environment, "development") {
-		provider = "demo"
-	}
 	if provider == "" && !strings.EqualFold(cfg.Environment, "production") {
 		provider = "demo"
 	}

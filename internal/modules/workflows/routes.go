@@ -28,6 +28,9 @@ func RegisterRoutes(router fiber.Router, h *Handler) {
 
 	// Validation of an unsaved graph (used by the builder before save).
 	g.Post("/workflows/validate-graph", h.ValidateGraph)
+	// Prompt to graph draft (used by the builder's AI studio). Registered
+	// before the parameterised workflow routes.
+	g.Post("/workflows/generate", h.GenerateWorkflow)
 
 	g.Get("/workflows", h.ListWorkflows)
 	g.Post("/workflows", h.CreateWorkflow)

@@ -440,13 +440,24 @@ func (s *Service) refreshMetaToken(ctx context.Context, conn *models.ChannelConn
 		return fmt.Errorf("meta app credentials are not configured")
 	}
 
-	token, err := s.metaClient.RefreshToken(ctx, s.metaAppID, s.metaAppSecret, credential.ValueEncrypted)
+	currentToken, err := s.decryptCredential(credential.ValueEncrypted)
+	if err != nil {
+		_ = s.markMetaReconnect(ctx, conn, fmt.Errorf("decrypt meta access token: %w", err))
+		return fmt.Errorf("decrypt meta access token: %w", err)
+	}
+
+	token, err := s.metaClient.RefreshToken(ctx, s.metaAppID, s.metaAppSecret, currentToken)
 	if err != nil {
 		_ = s.markMetaReconnect(ctx, conn, err)
 		return err
 	}
 
-	credential.ValueEncrypted = token.AccessToken
+	encryptedNewToken, err := s.encryptCredential(token.AccessToken)
+	if err != nil {
+		return fmt.Errorf("encrypt refreshed meta token: %w", err)
+	}
+
+	credential.ValueEncrypted = encryptedNewToken
 	if len(token.AccessToken) >= 4 {
 		credential.Last4 = token.AccessToken[len(token.AccessToken)-4:]
 	}
@@ -591,6 +602,11 @@ func (s *Service) sendMetaMessage(ctx context.Context, connection *models.Channe
 	text := strings.TrimSpace(req.Text)
 	caption := strings.TrimSpace(req.Caption)
 	mediaURL := strings.TrimSpace(req.MediaURL)
+	if text == "" && req.Interactive != nil {
+		// The inbox and delivery rows show the interactive body, which is the
+		// part a customer actually reads.
+		text = strings.TrimSpace(req.Interactive.Body)
+	}
 
 	var (
 		providerMessageID string
@@ -612,6 +628,10 @@ func (s *Service) sendMetaMessage(ctx context.Context, connection *models.Channe
 		}
 		providerMessageID, err = s.metaClient.SendMedia(
 			ctx, phoneNumberID, token, req.Recipient, mediaType, mediaURL, caption,
+		)
+	case req.Interactive != nil:
+		providerMessageID, err = s.metaClient.SendInteractive(
+			ctx, phoneNumberID, token, req.Recipient, req.Interactive,
 		)
 	default:
 		providerMessageID, err = s.metaClient.SendText(ctx, phoneNumberID, token, req.Recipient, text)
@@ -667,7 +687,17 @@ func (s *Service) ProcessMetaWebhook(ctx context.Context, raw []byte) (*MetaWebh
 				return nil, err
 			}
 			if connection == nil {
-				result.Skipped += len(change.Value.Messages) + len(change.Value.Statuses)
+				messages := len(change.Value.Messages)
+				statuses := len(change.Value.Statuses)
+				result.Skipped += messages + statuses
+				if s.logger != nil {
+					s.logger.Warn("meta webhook skipped: unknown phone_number_id",
+						"phone_number_id", strings.TrimSpace(change.Value.Metadata.PhoneNumberID),
+						"entry_id", entry.ID,
+						"messages", messages,
+						"statuses", statuses,
+					)
+				}
 				continue
 			}
 
@@ -889,7 +919,11 @@ func (s *Service) metaAccessToken(ctx context.Context, connection *models.Channe
 	if err != nil || credential == nil {
 		return ""
 	}
-	return credential.ValueEncrypted
+	decrypted, err := s.decryptCredential(credential.ValueEncrypted)
+	if err != nil {
+		return ""
+	}
+	return decrypted
 }
 
 func (s *Service) storeMetaToken(ctx context.Context, connectionID uuid.UUID, accessToken string) error {
@@ -898,9 +932,14 @@ func (s *Service) storeMetaToken(ctx context.Context, connectionID uuid.UUID, ac
 		last4 = accessToken[len(accessToken)-4:]
 	}
 
+	encrypted, err := s.encryptCredential(accessToken)
+	if err != nil {
+		return fmt.Errorf("encrypt meta access token: %w", err)
+	}
+
 	credential, _ := s.repository.GetCredential(ctx, connectionID, models.ChannelCredentialTypeAccessToken)
 	if credential != nil {
-		credential.ValueEncrypted = accessToken
+		credential.ValueEncrypted = encrypted
 		credential.Last4 = last4
 		if err := s.repository.UpdateCredential(ctx, credential); err != nil {
 			return fmt.Errorf("update meta credential: %w", err)
@@ -911,7 +950,7 @@ func (s *Service) storeMetaToken(ctx context.Context, connectionID uuid.UUID, ac
 	if err := s.repository.CreateCredential(ctx, &models.ChannelCredential{
 		ConnectionID:   connectionID,
 		CredentialType: models.ChannelCredentialTypeAccessToken,
-		ValueEncrypted: accessToken,
+		ValueEncrypted: encrypted,
 		Last4:          last4,
 	}); err != nil {
 		return fmt.Errorf("store meta credential: %w", err)

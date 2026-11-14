@@ -16,33 +16,41 @@ type Deps interface {
 	FindRider(ctx context.Context, businessID uuid.UUID, zone string) (*Rider, error)
 	RequestQuote(ctx context.Context, businessID uuid.UUID, zone string, orderTotalMinor int64) ([]Quote, error)
 	BookDelivery(ctx context.Context, businessID uuid.UUID, quoteID string) (map[string]any, error)
-	Notify(ctx context.Context, businessID uuid.UUID, channel, recipient, message string) (string, error)
+	Notify(ctx context.Context, businessID uuid.UUID, channel, recipient, message string, meta NotificationMeta) (string, error)
 	UpdateOrderStatus(ctx context.Context, businessID uuid.UUID, orderID, status string) error
 	AddCustomerTag(ctx context.Context, businessID uuid.UUID, customerID, tag string, remove bool) error
 	ApplyDiscount(ctx context.Context, businessID uuid.UUID, orderID string, percent float64) error
 	CallWebhook(ctx context.Context, businessID uuid.UUID, url string, payload map[string]any) error
 }
 
+// NotificationMeta carries the stable identity of a notification attempt.
+// Retries reuse the same key so an already-delivered message is not resent.
+type NotificationMeta struct {
+	ExecutionID    uuid.UUID
+	NodeID         string
+	IdempotencyKey string
+}
+
 type Quote struct {
-	ID                string `json:"id"`
-	Provider          string `json:"provider"`
-	Partner           string `json:"partner"`
-	PriceMinor        int64  `json:"price_minor"`
-	Currency          string `json:"currency"`
-	ETA               string `json:"eta"`
-	RequiresApproval  bool   `json:"requires_approval"`
+	ID               string `json:"id"`
+	Provider         string `json:"provider"`
+	Partner          string `json:"partner"`
+	PriceMinor       int64  `json:"price_minor"`
+	Currency         string `json:"currency"`
+	ETA              string `json:"eta"`
+	RequiresApproval bool   `json:"requires_approval"`
 }
 
 // NodeResult is the persisted outcome of one node.
 type NodeResult struct {
-	NodeID    string
-	NodeType  string
-	Status    NodeStatus
-	Branch    string
-	Input     map[string]any
-	Output    map[string]any
-	Error     string
-	StartedAt time.Time
+	NodeID     string
+	NodeType   string
+	Status     NodeStatus
+	Branch     string
+	Input      map[string]any
+	Output     map[string]any
+	Error      string
+	StartedAt  time.Time
 	FinishedAt time.Time
 }
 
@@ -58,10 +66,23 @@ func nodeErr(code, format string, args ...any) error {
 	return &ExecutionError{Code: code, Message: fmt.Sprintf(format, args...)}
 }
 
+// RunOptions lets a retry resume at the node that failed instead of starting
+// over. Completed contains nodes that must not execute again.
+type RunOptions struct {
+	StartAt   string
+	Completed map[string]bool
+}
+
 // RunGraph traverses the graph from its trigger nodes and executes every
 // reachable node. It returns results in execution order and a terminal error
 // when a node fails. The engine never uses visual position for ordering.
 func RunGraph(ctx context.Context, graph Graph, execCtx map[string]any, deps Deps) ([]NodeResult, error) {
+	return RunGraphFrom(ctx, graph, execCtx, deps, RunOptions{})
+}
+
+// RunGraphFrom is RunGraph with resume support. When StartAt is set, traversal
+// begins at that node and every node in Completed is treated as already visited.
+func RunGraphFrom(ctx context.Context, graph Graph, execCtx map[string]any, deps Deps, opts RunOptions) ([]NodeResult, error) {
 	graph.Normalize()
 	businessID, _ := uuid.Parse(stringValue(execCtx["business_id"]))
 	eventType := stringValue(execCtx["event_type"])
@@ -71,28 +92,45 @@ func RunGraph(ctx context.Context, graph Graph, execCtx map[string]any, deps Dep
 		adjacency[e.Source] = append(adjacency[e.Source], e)
 	}
 
-	triggers := make([]GraphNode, 0)
-	for _, n := range graph.Nodes {
-		if spec, ok := SpecFor(n.Type); ok && spec.Category == "trigger" {
-			// Test executions start from every trigger; live executions only
-			// from triggers matching the business event.
-			if eventType != "" && eventType != "test" && !triggerMatches(n.Type, eventType) {
-				continue
-			}
-			triggers = append(triggers, n)
-		}
-	}
-	if len(triggers) == 0 {
-		// Test executions always start; live ones only on a matching trigger.
-		if eventType != "" && eventType != "test" {
-			return nil, nodeErr("NO_MATCHING_TRIGGER", "No trigger in this workflow matches event %q.", eventType)
-		}
-		return nil, nodeErr("MISSING_TRIGGER", "This workflow has no trigger.")
-	}
-
 	results := make([]NodeResult, 0)
 	visited := map[string]bool{}
-	queue := append([]GraphNode{}, triggers...)
+	for id, done := range opts.Completed {
+		if done {
+			visited[id] = true
+		}
+	}
+
+	var queue []GraphNode
+	if opts.StartAt != "" {
+		node, ok := graph.Node(opts.StartAt)
+		if !ok {
+			return nil, nodeErr("RESUME_NODE_MISSING", "The failed node %q is no longer in this workflow version.", opts.StartAt)
+		}
+		if visited[node.ID] {
+			return nil, nodeErr("RESUME_NODE_COMPLETED", "The failed node %q is already marked completed.", opts.StartAt)
+		}
+		queue = []GraphNode{node}
+	} else {
+		triggers := make([]GraphNode, 0)
+		for _, n := range graph.Nodes {
+			if spec, ok := SpecFor(n.Type); ok && spec.Category == "trigger" {
+				// Test executions start from every trigger; live executions only
+				// from triggers matching the business event.
+				if eventType != "" && eventType != "test" && !triggerMatches(n.Type, eventType) {
+					continue
+				}
+				triggers = append(triggers, n)
+			}
+		}
+		if len(triggers) == 0 {
+			// Test executions always start; live ones only on a matching trigger.
+			if eventType != "" && eventType != "test" {
+				return nil, nodeErr("NO_MATCHING_TRIGGER", "No trigger in this workflow matches event %q.", eventType)
+			}
+			return nil, nodeErr("MISSING_TRIGGER", "This workflow has no trigger.")
+		}
+		queue = append([]GraphNode{}, triggers...)
+	}
 
 	for len(queue) > 0 {
 		select {
@@ -285,7 +323,12 @@ func executeNode(ctx context.Context, node GraphNode, execCtx map[string]any, de
 		if message == "" {
 			message = defaultNotification(node.Type, execCtx)
 		}
-		id, err := deps.Notify(ctx, businessID, channel, recipient, message)
+		meta := NotificationMeta{NodeID: node.ID}
+		if executionID := ctxValue(execCtx, "execution_id"); executionID != "" {
+			meta.ExecutionID, _ = uuid.Parse(executionID)
+			meta.IdempotencyKey = "notify:" + executionID + ":" + node.ID
+		}
+		id, err := deps.Notify(ctx, businessID, channel, recipient, message, meta)
 		if err != nil {
 			return out, "", &ExecutionError{Code: "NOTIFICATION_FAILED", Message: err.Error()}
 		}
@@ -470,7 +513,7 @@ func (SafeDeps) BookDelivery(_ context.Context, _ uuid.UUID, quoteID string) (ma
 	return map[string]any{"simulated": true, "quote_id": quoteID, "status": "booked"}, nil
 }
 
-func (SafeDeps) Notify(_ context.Context, _ uuid.UUID, channel, recipient, message string) (string, error) {
+func (SafeDeps) Notify(_ context.Context, _ uuid.UUID, channel, recipient, message string, _ NotificationMeta) (string, error) {
 	return fmt.Sprintf("simulated-%s", channel), nil
 }
 

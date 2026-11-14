@@ -199,6 +199,144 @@ func (c *Client) SendMedia(ctx context.Context, phoneNumberID, accessToken, to, 
 	return c.send(ctx, phoneNumberID, accessToken, request)
 }
 
+// SendInteractive sends reply buttons or a list message. Meta only accepts
+// interactive messages inside the 24 hour customer service window.
+func (c *Client) SendInteractive(ctx context.Context, phoneNumberID, accessToken, to string, message *InteractiveMessage) (string, error) {
+	interactive, err := buildInteractive(message)
+	if err != nil {
+		return "", err
+	}
+
+	return c.send(ctx, phoneNumberID, accessToken, sendRequest{
+		RecipientType: "individual",
+		To:            NormalizeRecipient(to),
+		Type:          "interactive",
+		Interactive:   interactive,
+	})
+}
+
+func buildInteractive(message *InteractiveMessage) (*interactiveObject, error) {
+	if message == nil {
+		return nil, fmt.Errorf("interactive message is required")
+	}
+
+	body := strings.TrimSpace(message.Body)
+	if body == "" {
+		return nil, fmt.Errorf("interactive body is required")
+	}
+	if len(body) > 1024 {
+		return nil, fmt.Errorf("interactive body must be 1024 characters or fewer")
+	}
+
+	header := strings.TrimSpace(message.Header)
+	if len(header) > 60 {
+		return nil, fmt.Errorf("interactive header must be 60 characters or fewer")
+	}
+	footer := strings.TrimSpace(message.Footer)
+	if len(footer) > 60 {
+		return nil, fmt.Errorf("interactive footer must be 60 characters or fewer")
+	}
+
+	result := &interactiveObject{
+		Type: strings.ToLower(strings.TrimSpace(message.Type)),
+		Body: &interactiveText{Text: body},
+	}
+	if header != "" {
+		result.Header = &interactiveHeader{Type: "text", Text: header}
+	}
+	if footer != "" {
+		result.Footer = &interactiveText{Text: footer}
+	}
+
+	switch result.Type {
+	case "buttons", "button":
+		result.Type = "button"
+		if len(message.Buttons) == 0 {
+			return nil, fmt.Errorf("interactive button messages require at least one button")
+		}
+		if len(message.Buttons) > 3 {
+			return nil, fmt.Errorf("interactive button messages support at most three buttons")
+		}
+		buttons := make([]interactiveReplyButton, 0, len(message.Buttons))
+		for _, button := range message.Buttons {
+			id := strings.TrimSpace(button.ID)
+			title := strings.TrimSpace(button.Title)
+			if id == "" || title == "" {
+				return nil, fmt.Errorf("each interactive button requires an id and title")
+			}
+			if len(id) > 256 {
+				return nil, fmt.Errorf("interactive button id must be 256 characters or fewer")
+			}
+			if len(title) > 20 {
+				return nil, fmt.Errorf("interactive button title %q must be 20 characters or fewer", title)
+			}
+			buttons = append(buttons, interactiveReplyButton{
+				Type:  "reply",
+				Reply: interactiveID{ID: id, Title: title},
+			})
+		}
+		result.Action = &interactiveAction{Buttons: buttons}
+
+	case "list":
+		buttonText := strings.TrimSpace(message.ButtonText)
+		if buttonText == "" {
+			return nil, fmt.Errorf("interactive list messages require button_text")
+		}
+		if len(buttonText) > 20 {
+			return nil, fmt.Errorf("interactive list button_text must be 20 characters or fewer")
+		}
+		if len(message.Sections) == 0 {
+			return nil, fmt.Errorf("interactive list messages require at least one section")
+		}
+		if len(message.Sections) > 10 {
+			return nil, fmt.Errorf("interactive list messages support at most ten sections")
+		}
+		sections := make([]interactiveSection, 0, len(message.Sections))
+		totalRows := 0
+		for _, section := range message.Sections {
+			if len(section.Rows) == 0 {
+				return nil, fmt.Errorf("each interactive list section requires at least one row")
+			}
+			if len(section.Rows) > 10 {
+				return nil, fmt.Errorf("interactive list sections support at most ten rows")
+			}
+			rows := make([]interactiveRow, 0, len(section.Rows))
+			for _, row := range section.Rows {
+				id := strings.TrimSpace(row.ID)
+				title := strings.TrimSpace(row.Title)
+				if id == "" || title == "" {
+					return nil, fmt.Errorf("each interactive list row requires an id and title")
+				}
+				if len(id) > 200 {
+					return nil, fmt.Errorf("interactive list row id must be 200 characters or fewer")
+				}
+				if len(title) > 24 {
+					return nil, fmt.Errorf("interactive list row title %q must be 24 characters or fewer", title)
+				}
+				description := strings.TrimSpace(row.Description)
+				if len(description) > 72 {
+					return nil, fmt.Errorf("interactive list row description must be 72 characters or fewer")
+				}
+				rows = append(rows, interactiveRow{ID: id, Title: title, Description: description})
+				totalRows++
+			}
+			if totalRows > 10 {
+				return nil, fmt.Errorf("interactive list messages support at most ten rows in total")
+			}
+			sections = append(sections, interactiveSection{
+				Title: strings.TrimSpace(section.Title),
+				Rows:  rows,
+			})
+		}
+		result.Action = &interactiveAction{Button: buttonText, Sections: sections}
+
+	default:
+		return nil, fmt.Errorf("unsupported interactive message type %q: use \"buttons\" or \"list\"", message.Type)
+	}
+
+	return result, nil
+}
+
 // MarkRead marks an inbound message as read (blue ticks) for the customer.
 func (c *Client) MarkRead(ctx context.Context, phoneNumberID, accessToken, messageID string) error {
 	if strings.TrimSpace(messageID) == "" {
@@ -409,16 +547,92 @@ func (c *Client) RegisterPhoneNumber(ctx context.Context, phoneNumberID, accessT
 }
 
 type sendRequest struct {
-	MessagingProduct string          `json:"messaging_product"`
-	RecipientType    string          `json:"recipient_type,omitempty"`
-	To               string          `json:"to,omitempty"`
-	Type             string          `json:"type,omitempty"`
-	Text             *textObject     `json:"text,omitempty"`
-	Template         *templateObject `json:"template,omitempty"`
-	Image            *mediaObject    `json:"image,omitempty"`
-	Video            *mediaObject    `json:"video,omitempty"`
-	Audio            *mediaObject    `json:"audio,omitempty"`
-	Document         *mediaObject    `json:"document,omitempty"`
+	MessagingProduct string             `json:"messaging_product"`
+	RecipientType    string             `json:"recipient_type,omitempty"`
+	To               string             `json:"to,omitempty"`
+	Type             string             `json:"type,omitempty"`
+	Text             *textObject        `json:"text,omitempty"`
+	Template         *templateObject    `json:"template,omitempty"`
+	Image            *mediaObject       `json:"image,omitempty"`
+	Video            *mediaObject       `json:"video,omitempty"`
+	Audio            *mediaObject       `json:"audio,omitempty"`
+	Document         *mediaObject       `json:"document,omitempty"`
+	Interactive      *interactiveObject `json:"interactive,omitempty"`
+}
+
+// InteractiveButton is a reply button in an interactive button message.
+type InteractiveButton struct {
+	ID    string `json:"id"`
+	Title string `json:"title"`
+}
+
+// InteractiveRow is a selectable row in an interactive list section.
+type InteractiveRow struct {
+	ID          string `json:"id"`
+	Title       string `json:"title"`
+	Description string `json:"description,omitempty"`
+}
+
+// InteractiveSection groups list rows under an optional title.
+type InteractiveSection struct {
+	Title string           `json:"title,omitempty"`
+	Rows  []InteractiveRow `json:"rows"`
+}
+
+// InteractiveMessage describes an outbound interactive message. Type is
+// "buttons" or "list"; Body is required for both.
+type InteractiveMessage struct {
+	Type       string               `json:"type"`
+	Body       string               `json:"body"`
+	Header     string               `json:"header,omitempty"`
+	Footer     string               `json:"footer,omitempty"`
+	Buttons    []InteractiveButton  `json:"buttons,omitempty"`
+	ButtonText string               `json:"button_text,omitempty"`
+	Sections   []InteractiveSection `json:"sections,omitempty"`
+}
+
+type interactiveObject struct {
+	Type   string             `json:"type"`
+	Header *interactiveHeader `json:"header,omitempty"`
+	Body   *interactiveText   `json:"body"`
+	Footer *interactiveText   `json:"footer,omitempty"`
+	Action *interactiveAction `json:"action"`
+}
+
+type interactiveHeader struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
+type interactiveText struct {
+	Text string `json:"text"`
+}
+
+type interactiveAction struct {
+	Buttons  []interactiveReplyButton `json:"buttons,omitempty"`
+	Button   string                   `json:"button,omitempty"`
+	Sections []interactiveSection     `json:"sections,omitempty"`
+}
+
+type interactiveReplyButton struct {
+	Type  string        `json:"type"`
+	Reply interactiveID `json:"reply"`
+}
+
+type interactiveID struct {
+	ID    string `json:"id"`
+	Title string `json:"title"`
+}
+
+type interactiveSection struct {
+	Title string           `json:"title,omitempty"`
+	Rows  []interactiveRow `json:"rows"`
+}
+
+type interactiveRow struct {
+	ID          string `json:"id"`
+	Title       string `json:"title"`
+	Description string `json:"description,omitempty"`
 }
 
 type textObject struct {

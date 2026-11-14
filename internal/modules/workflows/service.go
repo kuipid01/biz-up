@@ -268,11 +268,25 @@ func (s *Service) Retry(ctx context.Context, businessID, executionID uuid.UUID) 
 	if err != nil {
 		return nil, err
 	}
-	if err := s.repo.ClearNodeExecutions(ctx, exec.ID); err != nil {
+	resume := RunOptions{Completed: map[string]bool{}}
+	failedNode := ""
+	for _, run := range exec.NodeRuns {
+		if run.Status == NodeCompleted {
+			resume.Completed[run.NodeID] = true
+		}
+		if run.Status == NodeFailed {
+			failedNode = run.NodeID
+		}
+	}
+	if failedNode == "" && len(exec.NodeRuns) > 0 {
+		return nil, apperrors.Conflict(fmt.Errorf("could not locate the failed node for this execution"))
+	}
+	if err := s.repo.DeleteUnfinishedNodeExecutions(ctx, exec.ID); err != nil {
 		return nil, err
 	}
+	resume.StartAt = failedNode
 	s.metrics.NodeRetries.Add(1)
-	s.runExecution(ctx, exec, graph, s.deps, exec.Mode)
+	s.runExecutionFrom(ctx, exec, graph, s.deps, exec.Mode, resume)
 	return s.repo.GetExecution(ctx, businessID, executionID)
 }
 
@@ -300,6 +314,10 @@ func (s *Service) GetExecution(ctx context.Context, businessID, executionID uuid
 }
 
 func (s *Service) runExecution(ctx context.Context, exec *Execution, graph Graph, deps Deps, mode string) {
+	s.runExecutionFrom(ctx, exec, graph, deps, mode, RunOptions{})
+}
+
+func (s *Service) runExecutionFrom(ctx context.Context, exec *Execution, graph Graph, deps Deps, mode string, opts RunOptions) {
 	start := time.Now()
 	_ = s.repo.UpdateExecutionStatus(ctx, exec.ID, ExecutionRunning, "")
 	execCtx := map[string]any{}
@@ -309,8 +327,9 @@ func (s *Service) runExecution(ctx context.Context, exec *Execution, graph Graph
 	execCtx["execution_id"] = exec.ID.String()
 	execCtx["event_type"] = exec.TriggerType
 	s.enrichContext(ctx, exec.BusinessID, execCtx)
+	rehydrateContext(execCtx)
 
-	results, runErr := RunGraph(ctx, graph, execCtx, deps)
+	results, runErr := RunGraphFrom(ctx, graph, execCtx, deps, opts)
 	for _, res := range results {
 		in, _ := json.Marshal(res.Input)
 		out, _ := json.Marshal(res.Output)
@@ -334,6 +353,11 @@ func (s *Service) runExecution(ctx context.Context, exec *Execution, graph Graph
 	if runErr != nil {
 		status = ExecutionFailed
 		errMsg = runErr.Error()
+	}
+	if raw, err := json.Marshal(execCtx); err == nil {
+		if err := s.repo.UpdateExecutionContext(ctx, exec.ID, models.JSONB(raw)); err != nil {
+			s.logger.Error("persist execution context failed", "execution_id", exec.ID, "error", err)
+		}
 	}
 	if err := s.repo.UpdateExecutionStatus(ctx, exec.ID, status, errMsg); err != nil {
 		s.logger.Error("persist execution status failed", "execution_id", exec.ID, "error", err)
@@ -537,6 +561,23 @@ func (s *Service) enrichContext(ctx context.Context, businessID uuid.UUID, execC
 	}
 }
 
+// rehydrateContext restores typed values that JSON unmarshalling turns into
+// generic maps, so a resumed delivery_book can still find its quotes.
+func rehydrateContext(execCtx map[string]any) {
+	raw, ok := execCtx["quotes"]
+	if !ok {
+		return
+	}
+	encoded, err := json.Marshal(raw)
+	if err != nil {
+		return
+	}
+	var quotes []Quote
+	if err := json.Unmarshal(encoded, &quotes); err == nil {
+		execCtx["quotes"] = quotes
+	}
+}
+
 func decodeWorkflow(w *Workflow) {
 	if g, err := ParseGraph(w.DraftGraph); err == nil {
 		w.Graph = g
@@ -555,6 +596,7 @@ func sampleOrder() map[string]any {
 		"customer_phone": "+2348012345678",
 		"customer_email": "ada@example.com",
 		"total_minor":    5000000,
+		"discount":       500000,
 		"currency":       "NGN",
 		"payment_status": "paid",
 		"order_status":   "processing",

@@ -244,7 +244,10 @@ func (s *Service) EmitOrderEvent(ctx context.Context, businessID uuid.UUID, even
 	key := ""
 	if order, ok := data["order"].(map[string]any); ok {
 		if id, ok := order["id"].(string); ok && id != "" {
-			key = fmt.Sprintf("%s:%s:%s", businessID, id, eventType)
+			// payment.successful and order.paid describe the same business fact.
+			// Sharing a dedupe key means an older emitter cannot double-run a
+			// workflow that listens for either spelling.
+			key = fmt.Sprintf("%s:%s:%s", businessID, id, canonicalOrderEventType(eventType))
 		}
 	}
 	if key == "" {
@@ -252,5 +255,16 @@ func (s *Service) EmitOrderEvent(ctx context.Context, businessID uuid.UUID, even
 	}
 	if err := s.EmitEvent(ctx, businessID, eventType, data, key); err != nil {
 		s.logger.Error("emit order event failed", "business_id", businessID, "event_type", eventType, "error", err)
+	}
+}
+
+// canonicalOrderEventType collapses aliases for the same order fact so retries
+// and older emitters do not create parallel executions.
+func canonicalOrderEventType(eventType string) string {
+	switch strings.ToLower(strings.ReplaceAll(strings.TrimSpace(eventType), ".", "_")) {
+	case "payment_successful", "order_paid":
+		return "order_paid"
+	default:
+		return eventType
 	}
 }

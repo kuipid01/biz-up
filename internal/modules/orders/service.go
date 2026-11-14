@@ -46,16 +46,17 @@ func (s *Service) emit(ctx context.Context, businessID uuid.UUID, eventType stri
 
 func orderEventData(order *Order) map[string]any {
 	data := map[string]any{
-		"id":              order.ID.String(),
-		"order_number":    order.OrderNumber,
-		"total_minor":     order.Total,
-		"subtotal_minor":  order.Subtotal,
-		"currency":        order.Currency,
-		"payment_status":  string(order.PaymentStatus),
-		"order_status":    string(order.OrderStatus),
+		"id":                 order.ID.String(),
+		"order_number":       order.OrderNumber,
+		"total_minor":        order.Total,
+		"subtotal_minor":     order.Subtotal,
+		"discount":           order.Discount,
+		"currency":           order.Currency,
+		"payment_status":     string(order.PaymentStatus),
+		"order_status":       string(order.OrderStatus),
 		"fulfillment_status": string(order.FulfillmentStatus),
-		"source":          order.Source,
-		"item_count":      len(order.Items),
+		"source":             order.Source,
+		"item_count":         len(order.Items),
 	}
 	if order.CustomerID != nil {
 		data["customer_id"] = order.CustomerID.String()
@@ -212,7 +213,8 @@ func (s *Service) UpdateOrder(ctx context.Context, businessID, orderID uuid.UUID
 
 func (s *Service) emitStatusEvents(ctx context.Context, businessID uuid.UUID, order *Order) {
 	if order.PaymentStatus == PaymentStatusPaid {
-		s.emit(ctx, businessID, "payment.successful", order)
+		// One payment fact, one event. The workflow engine also accepts the
+		// legacy payment.successful alias, but emitting both produced two runs.
 		s.emit(ctx, businessID, "order.paid", order)
 	}
 	if order.PaymentStatus == PaymentStatusFailed {
@@ -291,4 +293,3 @@ func generateOrderNumber() string {
 	now := time.Now()
 	return fmt.Sprintf("ORD-%s-%04d", now.Format("20060102"), rand.Intn(10000))
 }
-

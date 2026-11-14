@@ -13,8 +13,29 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/kuipid01/bizup/internal/database/models"
+	"github.com/kuipid01/bizup/internal/modules/integrations/whatsapp/meta"
 	"github.com/kuipid01/bizup/internal/modules/integrations/whatsapp/twilio"
+	"github.com/kuipid01/bizup/internal/platform/crypto"
 )
+
+// testCredentialKey is a fixed 32-byte AES key used only by tests.
+const testCredentialKey = "a42f8d96a4d69243140b9449ffa3a7e692c3e51daad88ace12a685306fd5bd1c"
+
+func newTestService(repo Repository, twilioClient *twilio.Client, metaClient *meta.Client) *Service {
+	service := NewServiceWithClients(repo, twilioClient, metaClient)
+	if enc, err := crypto.NewFromKeyString(testCredentialKey); err == nil {
+		service.SetEncryptor(enc)
+	}
+	return service
+}
+
+func newTestTwilioService(repo Repository, client *twilio.Client) *Service {
+	service := NewServiceWithTwilioClient(repo, client)
+	if enc, err := crypto.NewFromKeyString(testCredentialKey); err == nil {
+		service.SetEncryptor(enc)
+	}
+	return service
+}
 
 type roundTripperFunc func(*http.Request) (*http.Response, error)
 
@@ -188,7 +209,7 @@ func newMockTwilioClient() *twilio.Client {
 func TestConnectTwilio(t *testing.T) {
 	repo := newMockRepository()
 	client := newMockTwilioClient()
-	svc := NewServiceWithTwilioClient(repo, client)
+	svc := newTestTwilioService(repo, client)
 
 	businessID := uuid.New()
 	resp, err := svc.ConnectTwilio(context.Background(), ConnectTwilioRequest{
@@ -217,8 +238,12 @@ func TestConnectTwilio(t *testing.T) {
 	if err != nil || cred == nil {
 		t.Fatalf("expected credential to be stored")
 	}
-	if cred.ValueEncrypted != "super_secret_auth_token" {
-		t.Errorf("stored token mismatch: %s", cred.ValueEncrypted)
+	if !crypto.IsEncrypted(cred.ValueEncrypted) {
+		t.Errorf("expected the twilio credential to be encrypted at rest")
+	}
+	storedToken, err := svc.decryptCredential(cred.ValueEncrypted)
+	if err != nil || storedToken != "super_secret_auth_token" {
+		t.Errorf("stored token mismatch: %q (%v)", storedToken, err)
 	}
 
 	// Verify status endpoint
@@ -234,7 +259,7 @@ func TestConnectTwilio(t *testing.T) {
 func TestProcessTwilioWebhook(t *testing.T) {
 	repo := newMockRepository()
 	client := newMockTwilioClient()
-	svc := NewServiceWithTwilioClient(repo, client)
+	svc := newTestTwilioService(repo, client)
 	svc.now = func() time.Time { return time.Date(2026, 11, 9, 12, 0, 0, 0, time.UTC) }
 
 	businessID := uuid.New()
@@ -280,7 +305,7 @@ func TestProcessTwilioWebhook(t *testing.T) {
 func TestProvisionManagedNumber(t *testing.T) {
 	repo := newMockRepository()
 	client := newMockTwilioClient()
-	svc := NewServiceWithTwilioClient(repo, client)
+	svc := newTestTwilioService(repo, client)
 	svc.SetManagedConfig("AC_MASTER", "SECRET_MASTER", "+2348123456789")
 
 	businessID := uuid.New()
@@ -319,7 +344,7 @@ func TestProvisionManagedNumber(t *testing.T) {
 func TestProcessTwilioWebhookInboundHook(t *testing.T) {
 	repo := newMockRepository()
 	client := newMockTwilioClient()
-	svc := NewServiceWithTwilioClient(repo, client)
+	svc := newTestTwilioService(repo, client)
 
 	businessID := uuid.New()
 	connResp, _ := svc.ConnectTwilio(context.Background(), ConnectTwilioRequest{
@@ -367,7 +392,7 @@ func TestProcessTwilioWebhookInboundHook(t *testing.T) {
 func TestProcessTwilioWebhook_RefRouting(t *testing.T) {
 	repo := newMockRepository()
 	client := newMockTwilioClient()
-	svc := NewServiceWithTwilioClient(repo, client)
+	svc := newTestTwilioService(repo, client)
 
 	// Business A and Business B share the same master number
 	bizA := uuid.New()

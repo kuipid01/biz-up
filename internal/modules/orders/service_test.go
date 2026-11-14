@@ -7,6 +7,28 @@ import (
 	"github.com/google/uuid"
 )
 
+type recordingEventSink struct {
+	events []string
+}
+
+func (s *recordingEventSink) EmitOrderEvent(_ context.Context, _ uuid.UUID, eventType string, _ map[string]any) {
+	s.events = append(s.events, eventType)
+}
+
+func TestPaidOrderEmitsOneAutomationEvent(t *testing.T) {
+	sink := &recordingEventSink{}
+	svc := &Service{sink: sink}
+	svc.emitStatusEvents(context.Background(), uuid.New(), &Order{
+		ID:            uuid.New(),
+		PaymentStatus: PaymentStatusPaid,
+		OrderStatus:   OrderStatusProcessing,
+	})
+
+	if len(sink.events) != 1 || sink.events[0] != "order.paid" {
+		t.Fatalf("paid order emitted %v, want exactly [order.paid]", sink.events)
+	}
+}
+
 func TestCreateOrderValidation(t *testing.T) {
 	svc := &Service{}
 	ctx := context.Background()
@@ -33,4 +55,3 @@ func TestCreateOrderValidation(t *testing.T) {
 		t.Fatal("expected error for empty product name, got nil")
 	}
 }
-

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/url"
 	"strings"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/kuipid01/bizup/internal/database/models"
 	"github.com/kuipid01/bizup/internal/modules/integrations/whatsapp/meta"
 	"github.com/kuipid01/bizup/internal/modules/integrations/whatsapp/twilio"
+	"github.com/kuipid01/bizup/internal/platform/crypto"
 	apperrors "github.com/kuipid01/bizup/internal/platform/errors"
 	"github.com/kuipid01/bizup/internal/platform/media"
 )
@@ -61,6 +63,8 @@ type Service struct {
 	metaDefaultBusinessID      string
 	publicBaseURL              string
 	mediaStore                 media.Store
+	encryptor                  crypto.Encryptor
+	logger                     *slog.Logger
 	now                        func() time.Time
 }
 
@@ -94,6 +98,36 @@ func NewServiceWithClients(repository Repository, twilioClient *twilio.Client, m
 
 func (s *Service) SetInboundHook(hook InboundHook) {
 	s.inboundHook = hook
+}
+
+func (s *Service) SetEncryptor(enc crypto.Encryptor) {
+	s.encryptor = enc
+}
+
+// SetLogger installs the structured logger used for operational diagnostics.
+// It never receives credentials or decrypted tokens.
+func (s *Service) SetLogger(logger *slog.Logger) {
+	s.logger = logger
+}
+
+// encryptCredential encrypts a credential before it is persisted. A missing
+// encryptor is an error rather than a silent plaintext write, so a
+// misconfigured deployment can never store merchant tokens in clear text.
+func (s *Service) encryptCredential(plaintext string) (string, error) {
+	if s.encryptor == nil {
+		return "", fmt.Errorf("credential encryptor is not configured")
+	}
+	return s.encryptor.Encrypt(plaintext)
+}
+
+// decryptCredential decrypts a stored credential. Legacy plaintext values are
+// returned unchanged by the encryptor so pre-encryption connections keep
+// working until the startup migration rewrites them.
+func (s *Service) decryptCredential(ciphertext string) (string, error) {
+	if s.encryptor == nil {
+		return "", fmt.Errorf("credential encryptor is not configured")
+	}
+	return s.encryptor.Decrypt(ciphertext)
 }
 
 func (s *Service) SetManagedConfig(accountSID, authToken, whatsappNumber string) {
@@ -192,9 +226,14 @@ func (s *Service) ConnectTwilio(ctx context.Context, req ConnectTwilioRequest) (
 		last4 = authToken[len(authToken)-4:]
 	}
 
+	encryptedToken, err := s.encryptCredential(authToken)
+	if err != nil {
+		return nil, fmt.Errorf("encrypt twilio credential: %w", err)
+	}
+
 	cred, _ := s.repository.GetCredential(ctx, conn.ID, models.ChannelCredentialTypeAPIKey)
 	if cred != nil {
-		cred.ValueEncrypted = authToken
+		cred.ValueEncrypted = encryptedToken
 		cred.Last4 = last4
 		if err := s.repository.UpdateCredential(ctx, cred); err != nil {
 			return nil, fmt.Errorf("update twilio credential: %w", err)
@@ -203,7 +242,7 @@ func (s *Service) ConnectTwilio(ctx context.Context, req ConnectTwilioRequest) (
 		if err := s.repository.CreateCredential(ctx, &models.ChannelCredential{
 			ConnectionID:   conn.ID,
 			CredentialType: models.ChannelCredentialTypeAPIKey,
-			ValueEncrypted: authToken,
+			ValueEncrypted: encryptedToken,
 			Last4:          last4,
 		}); err != nil {
 			return nil, fmt.Errorf("store twilio credential: %w", err)
@@ -401,8 +440,9 @@ func (s *Service) SendMessage(ctx context.Context, req SendMessageRequest) (*mod
 	}
 	if strings.TrimSpace(req.Text) == "" &&
 		strings.TrimSpace(req.MediaURL) == "" &&
-		strings.TrimSpace(req.TemplateName) == "" {
-		return nil, apperrors.Invalid(fmt.Errorf("text, media_url or template_name is required"))
+		strings.TrimSpace(req.TemplateName) == "" &&
+		req.Interactive == nil {
+		return nil, apperrors.Invalid(fmt.Errorf("text, media_url, template_name or interactive is required"))
 	}
 
 	connection, err := s.repository.ByID(ctx, req.ConnectionID)
@@ -430,7 +470,11 @@ func (s *Service) SendMessage(ctx context.Context, req SendMessageRequest) (*mod
 			return nil, fmt.Errorf("retrieve twilio credential: %w", err)
 		}
 		accountSID = connection.BusinessAccountID
-		authToken = credential.ValueEncrypted
+		decryptedToken, err := s.decryptCredential(credential.ValueEncrypted)
+		if err != nil {
+			return nil, fmt.Errorf("decrypt twilio credential: %w", err)
+		}
+		authToken = decryptedToken
 	}
 
 	body := strings.TrimSpace(req.Text)
@@ -524,7 +568,9 @@ func (s *Service) ProcessTwilioWebhook(
 		} else {
 			cred, err := s.repository.GetCredential(ctx, connection.ID, models.ChannelCredentialTypeAPIKey)
 			if err == nil && cred != nil {
-				secret = cred.ValueEncrypted
+				if dec, decErr := s.decryptCredential(cred.ValueEncrypted); decErr == nil {
+					secret = dec
+				}
 			}
 		}
 		if secret != "" {

@@ -209,19 +209,26 @@ func TestValidateMail(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name: "development Brevo rejected",
+			name: "Brevo credentials required",
 			cfg: Config{
-				Environment:  "development",
+				Environment:  "production",
 				MailProvider: "brevo",
-				BrevoAPIKey:  "test-api-key",
-				MailFrom:     "auth@example.com",
 			},
 			wantErr: true,
 		},
 		{
-			name: "Brevo credentials required",
+			name: "Brevo accepted in development",
 			cfg: Config{
-				Environment:  "production",
+				Environment:  "development",
+				MailProvider: "brevo",
+				BrevoAPIKey:  "test-api-key",
+				MailFrom:     "orders@example.com",
+			},
+		},
+		{
+			name: "Brevo still requires credentials in development",
+			cfg: Config{
+				Environment:  "development",
 				MailProvider: "brevo",
 			},
 			wantErr: true,

@@ -46,6 +46,23 @@ func (h *Handler) CreateWorkflow(c fiber.Ctx) error {
 	return c.Status(http.StatusCreated).JSON(w)
 }
 
+// GenerateWorkflow turns a prompt into an unsaved graph draft. The builder
+// persists it only when the merchant saves.
+func (h *Handler) GenerateWorkflow(c fiber.Ctx) error {
+	if _, err := businessFrom(c); err != nil {
+		return err
+	}
+	var in GenerateWorkflowInput
+	if err := c.Bind().JSON(&in); err != nil {
+		return fiber.NewError(http.StatusBadRequest, "invalid request body")
+	}
+	result, err := h.service.GenerateWorkflow(in.Prompt)
+	if err != nil {
+		return mapError(err)
+	}
+	return c.JSON(result)
+}
+
 func (h *Handler) GetWorkflow(c fiber.Ctx) error {
 	businessID, err := businessFrom(c)
 	if err != nil {

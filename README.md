@@ -160,11 +160,12 @@ Change-password requires the bearer access token and accepts
 
 During development, `MAIL_PROVIDER=demo` is selected by default and no external
 mail provider is called. The demo email, including its code, is written to the
-backend log for local testing. Production defaults to Brevo and requires
-`BREVO_API_KEY` and a verified sender address in `MAIL_FROM`; set
-`MAIL_FROM_NAME` for the sender display name. The provider interface is in
-`internal/platform/email`, so additional transactional mail providers can be
-added without changing auth flows.
+backend log for local testing. To deliver real mail locally, including workflow
+`Send email` nodes, set `MAIL_PROVIDER=brevo`, `BREVO_API_KEY`, and a verified
+sender address in `MAIL_FROM`; set `MAIL_FROM_NAME` for the sender display name.
+Brevo is also the production default and requires the same values. The provider
+interface is in `internal/platform/email`, so additional transactional mail
+providers can be added without changing auth or workflow flows.
 
 Apply the email challenge schema with `make migrate` before running the new
 registration or recovery flows.
@@ -181,11 +182,12 @@ in Google Cloud Console. Restart the API after configuring these values.
 
 Start sign-in at `GET /api/v1/auth/google`; Google returns to
 `GET /api/v1/auth/google/callback`. The callback returns the same JSON token
-response as password sign-in. Google accounts must have a verified email. On
-the first Google sign-in, a verified email that matches an existing BizUp
-account is automatically linked to that account; otherwise a Google-only user
-is created. A Google-only account can set a password through the verified-email
-password recovery flow.
+response as password sign-in, or, when started with an allowed `redirect`
+target, redirects to that app route with the session tokens in the fragment.
+Google accounts must have a verified email. On the first Google sign-in, a
+verified email that matches an existing BizUp account is automatically linked
+to that account; otherwise a Google-only user is created. A Google-only account
+can set a password through the verified-email password recovery flow.
 
 Apply the Google identity schema change with `make migrate` before enabling
 Google sign-in. It permits a null password hash for Google-only users and stores
@@ -197,8 +199,9 @@ the unique Google subject; Google provider access tokens are not stored.# biz-up
 Graph workflows live under `/api/v1/businesses/{businessID}/automations/workflows`.
 The engine persists an editable draft and immutable published versions, validates graphs
 server-side with structured node-level errors, and executes them from order lifecycle
-events (`order.created`, `order.paid`, `payment.successful`, `order.cancelled`,
-`order.shipped`, `order.delivered`).
+events (`order.created`, `order.paid`, `order.cancelled`, `order.shipped`,
+`order.delivered`). `payment.successful` remains a legacy trigger alias but is
+not emitted, so a payment cannot start the same workflow twice.
 
 Events are written to the `automation_events` outbox in the orders service after the order
 transaction commits. An in-process dispatcher polls every two seconds with

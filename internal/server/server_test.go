@@ -20,10 +20,11 @@ func TestMiddlewareStack(t *testing.T) {
 	var logs bytes.Buffer
 	appLogger := slog.New(slog.NewTextHandler(&logs, nil))
 	app, err := New(&config.Config{
-		AppName:            "test",
-		Environment:        "test",
-		JWTSecret:          strings.Repeat("s", 32),
-		CORSAllowedOrigins: []string{"http://localhost:3000"},
+		AppName:                 "test",
+		Environment:             "test",
+		JWTSecret:               strings.Repeat("s", 32),
+		CredentialEncryptionKey: strings.Repeat("k", 32),
+		CORSAllowedOrigins:      []string{"http://localhost:3000"},
 	}, nil, appLogger)
 	if err != nil {
 		t.Fatal(err)
@@ -161,10 +162,11 @@ func TestMiddlewareStack(t *testing.T) {
 
 func TestCORSAllowsConfiguredOriginsOnly(t *testing.T) {
 	app, err := New(&config.Config{
-		AppName:            "test",
-		Environment:        "test",
-		JWTSecret:          strings.Repeat("s", 32),
-		CORSAllowedOrigins: []string{"http://localhost:3000"},
+		AppName:                 "test",
+		Environment:             "test",
+		JWTSecret:               strings.Repeat("s", 32),
+		CredentialEncryptionKey: strings.Repeat("k", 32),
+		CORSAllowedOrigins:      []string{"http://localhost:3000"},
 	}, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatal(err)

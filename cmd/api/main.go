@@ -31,6 +31,9 @@ func run() error {
 	if err := cfg.ValidateJWTSecret(); err != nil {
 		return fmt.Errorf("configuration error: %w", err)
 	}
+	if err := cfg.ValidateCredentialEncryptionKey(); err != nil {
+		return fmt.Errorf("configuration error: %w", err)
+	}
 
 	appLogger, err := logger.New(cfg.Environment, cfg.LogLevel)
 	if err != nil {

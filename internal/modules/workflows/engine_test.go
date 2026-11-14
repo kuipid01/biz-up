@@ -10,10 +10,11 @@ import (
 )
 
 type fakeDeps struct {
-	rider    *Rider
-	notify   []string
-	orderSet string
-	quoteErr error
+	rider          *Rider
+	notify         []string
+	notifyFailures int
+	orderSet       string
+	quoteErr       error
 }
 
 func (f *fakeDeps) FindRider(_ context.Context, _ uuid.UUID, _ string) (*Rider, error) {
@@ -34,8 +35,12 @@ func (f *fakeDeps) BookDelivery(context.Context, uuid.UUID, string) (map[string]
 	return map[string]any{"status": "booked"}, nil
 }
 
-func (f *fakeDeps) Notify(_ context.Context, _ uuid.UUID, channel, recipient, _ string) (string, error) {
+func (f *fakeDeps) Notify(_ context.Context, _ uuid.UUID, channel, recipient, _ string, _ NotificationMeta) (string, error) {
 	f.notify = append(f.notify, channel+":"+recipient)
+	if f.notifyFailures > 0 {
+		f.notifyFailures--
+		return "", errors.New("provider temporarily unavailable")
+	}
 	return "msg-1", nil
 }
 
@@ -188,9 +193,52 @@ func TestRunGraphOrderAmountCondition(t *testing.T) {
 	}
 }
 
+func TestRunGraphFromResumesAtFailedNode(t *testing.T) {
+	g := Graph{
+		Nodes: []GraphNode{
+			{ID: "t1", Type: "trigger_order_placed", Category: "trigger"},
+			{ID: "n1", Type: "action_notify_merchant", Category: "action", Config: map[string]any{"recipient": "first"}},
+			{ID: "n2", Type: "action_notify_customer", Category: "action", Config: map[string]any{"recipient": "second"}},
+		},
+		Edges: []GraphEdge{
+			{ID: "e1", Source: "t1", Target: "n1"},
+			{ID: "e2", Source: "n1", Target: "n2"},
+		},
+	}
+	deps := &fakeDeps{notifyFailures: 1}
+	ctx := execContext("paid")
+	ctx["execution_id"] = uuid.NewString()
+
+	first, err := RunGraph(context.Background(), g, ctx, deps)
+	if err == nil {
+		t.Fatal("expected first attempt to fail at n1")
+	}
+	if len(first) != 2 || first[0].NodeID != "t1" || first[1].NodeID != "n1" || first[1].Status != NodeFailed {
+		t.Fatalf("unexpected first attempt results: %+v", first)
+	}
+
+	resumed, err := RunGraphFrom(context.Background(), g, ctx, deps, RunOptions{
+		StartAt:   "n1",
+		Completed: map[string]bool{"t1": true},
+	})
+	if err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	byID := map[string]NodeResult{}
+	for _, r := range resumed {
+		byID[r.NodeID] = r
+	}
+	if _, reranTrigger := byID["t1"]; reranTrigger {
+		t.Fatal("resume reran the completed trigger")
+	}
+	if byID["n1"].Status != NodeCompleted || byID["n2"].Status != NodeCompleted {
+		t.Fatalf("resume should complete n1 and n2, got %+v", resumed)
+	}
+}
+
 func TestSafeDepsHasNoSideEffects(t *testing.T) {
 	deps := SafeDeps{}
-	if _, err := deps.Notify(context.Background(), uuid.New(), "whatsapp", "+234", "hi"); err != nil {
+	if _, err := deps.Notify(context.Background(), uuid.New(), "whatsapp", "+234", "hi", NotificationMeta{}); err != nil {
 		t.Fatalf("safe notify should succeed: %v", err)
 	}
 	if err := deps.CallWebhook(context.Background(), uuid.New(), "https://example.com", nil); err == nil {

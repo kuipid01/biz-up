@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"github.com/kuipid01/bizup/internal/modules/wallets"
 	apperrors "github.com/kuipid01/bizup/internal/platform/errors"
@@ -153,11 +154,64 @@ func (d *DBDeps) BookDelivery(ctx context.Context, businessID uuid.UUID, quoteID
 	return booking, nil
 }
 
-func (d *DBDeps) Notify(ctx context.Context, businessID uuid.UUID, channel, recipient, text string) (string, error) {
+func (d *DBDeps) Notify(ctx context.Context, businessID uuid.UUID, channel, recipient, text string, meta NotificationMeta) (string, error) {
 	if d.notifier == nil {
 		return "unconfigured-" + channel, nil
 	}
-	return d.notifier.Send(ctx, businessID, channel, recipient, text)
+	key := strings.TrimSpace(meta.IdempotencyKey)
+	if key == "" || meta.ExecutionID == uuid.Nil {
+		return d.notifier.Send(ctx, businessID, channel, recipient, text)
+	}
+
+	delivery := NotificationDelivery{
+		BusinessID: businessID, ExecutionID: meta.ExecutionID, NodeID: meta.NodeID,
+		Channel: channel, Recipient: recipient, IdempotencyKey: key,
+		Status: NotificationDeliveryPending,
+	}
+	claim := d.db.WithContext(ctx).
+		Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "idempotency_key"}}, DoNothing: true}).
+		Create(&delivery)
+	if claim.Error != nil {
+		return "", fmt.Errorf("claim notification delivery: %w", claim.Error)
+	}
+	if claim.RowsAffected == 0 {
+		var existing NotificationDelivery
+		if err := d.db.WithContext(ctx).Where("idempotency_key = ?", key).First(&existing).Error; err != nil {
+			return "", fmt.Errorf("load notification delivery: %w", err)
+		}
+		switch existing.Status {
+		case NotificationDeliverySent:
+			return existing.ProviderMessageID, nil
+		case NotificationDeliveryPending:
+			return "", fmt.Errorf("a previous %s delivery to %s has an unknown outcome; not resending automatically", channel, recipient)
+		case NotificationDeliveryFailed:
+			retry := d.db.WithContext(ctx).Model(&NotificationDelivery{}).
+				Where("id = ? AND status = ?", existing.ID, NotificationDeliveryFailed).
+				Updates(map[string]any{"status": NotificationDeliveryPending, "error": "", "provider_message_id": ""})
+			if retry.Error != nil {
+				return "", fmt.Errorf("retry notification delivery: %w", retry.Error)
+			}
+			if retry.RowsAffected == 0 {
+				return "", fmt.Errorf("a previous %s delivery to %s is already being retried", channel, recipient)
+			}
+		default:
+			return "", fmt.Errorf("notification delivery %s has unexpected status %q", key, existing.Status)
+		}
+	}
+
+	messageID, err := d.notifier.Send(ctx, businessID, channel, recipient, text)
+	if err != nil {
+		_ = d.db.WithContext(ctx).Model(&NotificationDelivery{}).Where("idempotency_key = ?", key).
+			Updates(map[string]any{"status": NotificationDeliveryFailed, "error": err.Error()}).Error
+		return "", err
+	}
+	if err := d.db.WithContext(ctx).Model(&NotificationDelivery{}).Where("idempotency_key = ?", key).
+		Updates(map[string]any{
+			"status": NotificationDeliverySent, "provider_message_id": messageID, "error": "",
+		}).Error; err != nil {
+		return "", fmt.Errorf("record notification delivery: %w", err)
+	}
+	return messageID, nil
 }
 
 func (d *DBDeps) UpdateOrderStatus(ctx context.Context, businessID uuid.UUID, orderID, status string) error {

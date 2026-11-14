@@ -308,6 +308,137 @@ func TestRefreshTokenRetriesWithoutSixtyDayFlag(t *testing.T) {
 	}
 }
 
+func TestSendInteractiveButtonsBuildsPayload(t *testing.T) {
+	var body map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v21.0/777/messages" {
+			t.Errorf("unexpected path %s", r.URL.Path)
+		}
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &body)
+		_, _ = w.Write([]byte(`{"messages":[{"id":"wamid.BTN"}]}`))
+	}))
+	defer server.Close()
+
+	client := NewClientWithBaseURL(server.URL, "v21.0", server.Client())
+	id, err := client.SendInteractive(context.Background(), "777", "token", "+2348012345678", &InteractiveMessage{
+		Type:   "buttons",
+		Body:   "What would you like to do?",
+		Header: "Order options",
+		Footer: "Reply with a button",
+		Buttons: []InteractiveButton{
+			{ID: "track", Title: "Track order"},
+			{ID: "cancel", Title: "Cancel"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("SendInteractive returned error: %v", err)
+	}
+	if id != "wamid.BTN" {
+		t.Fatalf("unexpected message id %q", id)
+	}
+	if body["type"] != "interactive" {
+		t.Fatalf("expected interactive type, got %v", body["type"])
+	}
+	interactive, _ := body["interactive"].(map[string]any)
+	if interactive["type"] != "button" {
+		t.Fatalf("expected button interactive type, got %v", interactive["type"])
+	}
+	interactiveBody, _ := interactive["body"].(map[string]any)
+	if interactiveBody["text"] != "What would you like to do?" {
+		t.Errorf("unexpected body %v", interactiveBody)
+	}
+	header, _ := interactive["header"].(map[string]any)
+	if header["type"] != "text" || header["text"] != "Order options" {
+		t.Errorf("unexpected header %v", header)
+	}
+	action, _ := interactive["action"].(map[string]any)
+	buttons, _ := action["buttons"].([]any)
+	if len(buttons) != 2 {
+		t.Fatalf("expected two buttons, got %d", len(buttons))
+	}
+	first, _ := buttons[0].(map[string]any)
+	reply, _ := first["reply"].(map[string]any)
+	if first["type"] != "reply" || reply["id"] != "track" || reply["title"] != "Track order" {
+		t.Errorf("unexpected first button %v", first)
+	}
+}
+
+func TestSendInteractiveListBuildsPayload(t *testing.T) {
+	var body map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &body)
+		_, _ = w.Write([]byte(`{"messages":[{"id":"wamid.LIST"}]}`))
+	}))
+	defer server.Close()
+
+	client := NewClientWithBaseURL(server.URL, "v21.0", server.Client())
+	if _, err := client.SendInteractive(context.Background(), "777", "token", "2348012345678", &InteractiveMessage{
+		Type:       "list",
+		Body:       "Choose a delivery option",
+		ButtonText: "View options",
+		Sections: []InteractiveSection{
+			{
+				Title: "Delivery",
+				Rows: []InteractiveRow{
+					{ID: "pickup", Title: "Pickup", Description: "Collect at the store"},
+					{ID: "dropoff", Title: "Delivery", Description: "Send to my address"},
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("SendInteractive returned error: %v", err)
+	}
+
+	interactive, _ := body["interactive"].(map[string]any)
+	if interactive["type"] != "list" {
+		t.Fatalf("expected list interactive type, got %v", interactive["type"])
+	}
+	action, _ := interactive["action"].(map[string]any)
+	if action["button"] != "View options" {
+		t.Errorf("unexpected list button %v", action["button"])
+	}
+	sections, _ := action["sections"].([]any)
+	if len(sections) != 1 {
+		t.Fatalf("expected one section, got %d", len(sections))
+	}
+	section, _ := sections[0].(map[string]any)
+	rows, _ := section["rows"].([]any)
+	if len(rows) != 2 {
+		t.Fatalf("expected two rows, got %d", len(rows))
+	}
+	first, _ := rows[0].(map[string]any)
+	if first["id"] != "pickup" || first["title"] != "Pickup" {
+		t.Errorf("unexpected first row %v", first)
+	}
+}
+
+func TestSendInteractiveRejectsInvalidShapes(t *testing.T) {
+	client := NewClientWithBaseURL("https://graph.example.test", "v21.0", nil)
+	cases := []struct {
+		name    string
+		message *InteractiveMessage
+	}{
+		{name: "nil", message: nil},
+		{name: "missing body", message: &InteractiveMessage{Type: "buttons"}},
+		{name: "unknown type", message: &InteractiveMessage{Type: "carousel", Body: "hi"}},
+		{name: "too many buttons", message: &InteractiveMessage{Type: "buttons", Body: "hi", Buttons: []InteractiveButton{
+			{ID: "1", Title: "One"}, {ID: "2", Title: "Two"}, {ID: "3", Title: "Three"}, {ID: "4", Title: "Four"},
+		}}},
+		{name: "long button title", message: &InteractiveMessage{Type: "buttons", Body: "hi", Buttons: []InteractiveButton{{ID: "1", Title: "This title is far too long"}}}},
+		{name: "list without sections", message: &InteractiveMessage{Type: "list", Body: "hi", ButtonText: "Open"}},
+		{name: "list without button text", message: &InteractiveMessage{Type: "list", Body: "hi", Sections: []InteractiveSection{{Rows: []InteractiveRow{{ID: "a", Title: "A"}}}}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := client.SendInteractive(context.Background(), "1", "token", "2348012345678", tc.message); err == nil {
+				t.Fatal("expected validation error")
+			}
+		})
+	}
+}
+
 func TestIsTokenError(t *testing.T) {
 	if !IsTokenError(&APIError{Code: 190}) {
 		t.Fatal("code 190 must be a token error")
