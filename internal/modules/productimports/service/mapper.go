@@ -75,6 +75,7 @@ type csvMappingPayload struct {
 	PriceColumn       string            `json:"price_column"`
 	BarcodeColumn     string            `json:"barcode_column"`
 	GroupColumn       string            `json:"group_column"`
+	CategoryColumn    string            `json:"category_column"`
 	Attributes        []csvColumnTarget `json:"attributes"`
 	Options           []csvColumnTarget `json:"options"`
 }
@@ -176,6 +177,7 @@ func mappingFromPayload(input ColumnMappingInput, payload csvMappingPayload) Map
 	mapping.DescriptionColumn = take(payload.DescriptionColumn)
 	mapping.BarcodeColumn = take(payload.BarcodeColumn)
 	mapping.GroupColumn = take(payload.GroupColumn)
+	mapping.CategoryColumn = take(payload.CategoryColumn)
 
 	validAttributes := map[string]string{}
 	for _, attribute := range input.Attributes {
@@ -230,6 +232,7 @@ func fillMappingGaps(primary, fallback Mapping, headers []string, attributes []r
 	fill(&primary.DescriptionColumn, fallback.DescriptionColumn)
 	fill(&primary.BarcodeColumn, fallback.BarcodeColumn)
 	fill(&primary.GroupColumn, fallback.GroupColumn)
+	fill(&primary.CategoryColumn, fallback.CategoryColumn)
 	for key, header := range fallback.AttributeColumns {
 		if _, exists := primary.AttributeColumns[key]; exists {
 			continue
@@ -257,7 +260,7 @@ func usedColumns(mapping Mapping) map[string]struct{} {
 	used := map[string]struct{}{}
 	for _, header := range []string{
 		mapping.TitleColumn, mapping.SKUColumn, mapping.PriceColumn,
-		mapping.DescriptionColumn, mapping.BarcodeColumn, mapping.GroupColumn,
+		mapping.DescriptionColumn, mapping.BarcodeColumn, mapping.GroupColumn, mapping.CategoryColumn,
 	} {
 		if header != "" {
 			used[header] = struct{}{}
@@ -302,10 +305,15 @@ func heuristicMapping(input ColumnMappingInput) Mapping {
 	}
 	mapping.TitleColumn = pick([]string{"title", "product title", "name", "product name", "item name", "item"})
 	mapping.SKUColumn = pick([]string{"sku", "variant sku", "product sku", "item code", "style", "code"})
-	mapping.PriceColumn = pick([]string{"price", "variant price", "normal price", "unit price", "retail price", "amount"})
+	mapping.PriceColumn = pick([]string{
+		"price", "price minor units", "variant price", "normal price", "unit price",
+		"retail price", "selling price", "minimum price", "min price", "base price",
+		"current price", "amount",
+	})
 	mapping.DescriptionColumn = pick([]string{"description", "product description", "body html", "body", "details"})
 	mapping.BarcodeColumn = pick([]string{"barcode", "variant barcode", "upc", "ean", "isbn"})
 	mapping.GroupColumn = pick([]string{"handle", "product handle", "parent", "parent sku", "group", "group id"})
+	mapping.CategoryColumn = pick([]string{"category", "product category", "category name", "collection", "product type", "type"})
 
 	for _, attribute := range input.Attributes {
 		header := pickHeader(input.Headers, []string{attribute.Key}, used)
@@ -464,15 +472,16 @@ func csvMappingSchema() map[string]any {
 			"title_column":       map[string]any{"type": "STRING", "description": "Exact CSV header containing the product name."},
 			"description_column": map[string]any{"type": "STRING", "description": "Exact CSV header containing the product description, or empty."},
 			"sku_column":         map[string]any{"type": "STRING", "description": "Exact CSV header containing the variant SKU."},
-			"price_column":       map[string]any{"type": "STRING", "description": "Exact CSV header containing the integer price in minor units."},
+			"price_column":       map[string]any{"type": "STRING", "description": "Exact CSV header containing the price, either formatted or in minor units."},
 			"barcode_column":     map[string]any{"type": "STRING", "description": "Exact CSV header containing barcode/UPC, or empty."},
 			"group_column":       map[string]any{"type": "STRING", "description": "Exact CSV header that groups variants of one product, or empty."},
+			"category_column":    map[string]any{"type": "STRING", "description": "Exact CSV header containing the product category name, or empty."},
 			"attributes":         map[string]any{"type": "ARRAY", "description": "Mappings for the supplied schema attribute keys only.", "items": columnTarget},
 			"options":            map[string]any{"type": "ARRAY", "description": "Variant dimensions such as size or color.", "items": columnTarget},
 		},
 		"required": []string{
 			"title_column", "description_column", "sku_column", "price_column",
-			"barcode_column", "group_column", "attributes", "options",
+			"barcode_column", "group_column", "category_column", "attributes", "options",
 		},
 	}
 }
@@ -483,9 +492,11 @@ Return only one JSON object matching the provided schema.
 Rules:
 - Use exact header names from the supplied CSV headers. Never invent a header.
 - Use the sample values to tell similar columns apart.
-- Map title, SKU, and price whenever suitable columns exist.
-- The price column contains integer minor units, not a formatted currency string.
+- Map title, SKU, and price whenever suitable columns exist. These are required.
+- A price column may be named minimum price, selling price, unit price, amount, or similar; map it to price.
+- The price column may contain formatted amounts such as 12,500.00 or ₦12,500, or whole minor units such as 1250000.
 - Use the group column when rows repeat one product with different variants.
+- Map the category column when the CSV carries a product category name per row.
 - Map attributes only to the supplied schema attribute keys.
 - Map options only for real variant dimensions such as Size, Color, Material, or Style.
 - Use an empty string when no suitable column exists. Do not map one column to multiple fields.
@@ -537,7 +548,7 @@ func readCSVPreview(data []byte, sampleLimit int) ([]string, []map[string]string
 	}
 	seen := make(map[string]struct{}, len(headers))
 	for index, header := range headers {
-		header = strings.TrimSpace(strings.TrimPrefix(header, "\ufeff"))
+		header = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(header), "\ufeff"))
 		if header == "" {
 			return nil, nil, apperrors.Invalid(fmt.Errorf("CSV column %d has an empty header", index+1))
 		}

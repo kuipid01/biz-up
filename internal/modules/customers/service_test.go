@@ -42,4 +42,3 @@ func TestCustomerValidation(t *testing.T) {
 		t.Fatal("expected error for empty first name, got nil")
 	}
 }
-

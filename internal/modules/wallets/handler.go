@@ -35,11 +35,15 @@ func (h *Handler) Transactions(c fiber.Ctx) error {
 	}
 	limit, _ := strconv.Atoi(c.Query("limit", "50"))
 	offset, _ := strconv.Atoi(c.Query("offset", "0"))
-	rows, total, err := h.service.Transactions(c.Context(), businessID, limit, offset)
+	rows, total, err := h.service.Transactions(c.Context(), businessID, limit, offset, c.Query("search"), c.Query("kind"))
 	if err != nil {
 		return mapError(err)
 	}
-	return c.JSON(fiber.Map{"transactions": rows, "total": total})
+	stats, err := h.service.TransactionStats(c.Context(), businessID)
+	if err != nil {
+		return mapError(err)
+	}
+	return c.JSON(fiber.Map{"transactions": rows, "total": total, "limit": limit, "offset": offset, "stats": stats})
 }
 
 type fundInput struct {
@@ -87,6 +91,15 @@ func (h *Handler) VerifyFunding(c fiber.Ctx) error {
 func (h *Handler) HandleWebhook(c fiber.Ctx) error {
 	body := c.Body()
 	if err := h.service.HandleWebhook(c.Context(), body, c.Get("x-paystack-signature")); err != nil {
+		return fiber.NewError(http.StatusBadRequest, err.Error())
+	}
+	return c.JSON(fiber.Map{"status": "ok"})
+}
+
+// HandleDPOWebhook is public; the callback is verified against DPO before the
+// wallet is credited, because DPO notifications are not signed.
+func (h *Handler) HandleDPOWebhook(c fiber.Ctx) error {
+	if err := h.service.HandleDPOWebhook(c.Context(), c.Body()); err != nil {
 		return fiber.NewError(http.StatusBadRequest, err.Error())
 	}
 	return c.JSON(fiber.Map{"status": "ok"})

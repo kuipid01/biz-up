@@ -647,6 +647,7 @@ func (s *Service) sendMetaMessage(ctx context.Context, connection *models.Channe
 		MediaType:         strings.TrimSpace(req.MediaType),
 		Caption:           caption,
 		ProviderMessageID: providerMessageID,
+		MessageCategory:   normalizeWhatsAppCategory(req),
 		Status:            models.ChannelMessageDeliveryStatusSent,
 	}
 
@@ -868,6 +869,14 @@ func (s *Service) handleMetaStatus(ctx context.Context, connection *models.Chann
 		metaDeliveryStatus(status.Status),
 		lastError,
 	)
+	if strings.EqualFold(strings.TrimSpace(status.Status), "delivered") && s.deliveryUsageHook != nil {
+		delivery, err := s.repository.DeliveryByProviderID(ctx, connection.ID, messageID)
+		if err == nil && delivery != nil {
+			if hookErr := s.deliveryUsageHook(ctx, delivery, s.now().UTC()); hookErr != nil && s.logger != nil {
+				s.logger.Warn("whatsapp delivery billing failed", "connection_id", connection.ID, "provider_message_id", messageID, "error", hookErr)
+			}
+		}
+	}
 }
 
 // storeMetaMedia copies inbound media into BizUp storage so the inbox keeps

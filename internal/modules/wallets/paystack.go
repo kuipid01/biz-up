@@ -48,12 +48,13 @@ type InitializeResult struct {
 }
 
 type Payment struct {
-	Status    string `json:"status"`
-	Reference string `json:"reference"`
-	Amount    int64  `json:"amount"`
-	Currency  string `json:"currency"`
-	ID        int64  `json:"id"`
-	Channel   string `json:"channel"`
+	Status            string `json:"status"`
+	Reference         string `json:"reference"`
+	Amount            int64  `json:"amount"`
+	Currency          string `json:"currency"`
+	ID                int64  `json:"id"`
+	Channel           string `json:"channel"`
+	ProviderReference string `json:"-"`
 }
 
 type PaystackGateway struct {

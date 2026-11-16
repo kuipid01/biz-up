@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -15,6 +16,10 @@ import (
 // so no separate email configuration is required.
 type EmailNotifier struct {
 	Sender email.Sender
+	// UsageHook reports a successful delivery to billing. It is best-effort:
+	// the email has already left the building, so billing failure must not
+	// trigger a resend.
+	UsageHook func(ctx context.Context, businessID uuid.UUID, providerMessageID string, occurredAt time.Time) error
 }
 
 func (n EmailNotifier) Send(ctx context.Context, businessID uuid.UUID, channel, recipient, text string) (string, error) {
@@ -35,7 +40,11 @@ func (n EmailNotifier) Send(ctx context.Context, businessID uuid.UUID, channel, 
 	if err := n.Sender.Send(ctx, message); err != nil {
 		return "", fmt.Errorf("send email: %w", err)
 	}
-	return "email-" + uuid.NewString()[:8], nil
+	messageID := "email-" + uuid.NewString()[:8]
+	if n.UsageHook != nil {
+		_ = n.UsageHook(ctx, businessID, messageID, time.Now().UTC())
+	}
+	return messageID, nil
 }
 
 func emailSubject(text string) string {

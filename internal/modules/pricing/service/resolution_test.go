@@ -75,7 +75,7 @@ func TestResolveEffectivePriceIntersectsHardAndLowerLevelLimits(t *testing.T) {
 	}
 }
 
-func TestResolveEffectivePriceUsesExactDiscountRoundingAndRejectsBadRange(t *testing.T) {
+func TestResolveEffectivePriceUsesExactDiscountRoundingAndClampsFloorToListItem(t *testing.T) {
 	input := PolicyContext{
 		Business: models.BusinessPricingPolicy{
 			Version: 1, Currency: "USD", MinAmountMinor: 0, MaxAmountMinor: math.MaxInt64,
@@ -92,7 +92,46 @@ func TestResolveEffectivePriceUsesExactDiscountRoundingAndRejectsBadRange(t *tes
 	}
 
 	input.Business.MinAmountMinor = 10002
-	if _, err := ResolveEffectivePrice(input); err == nil {
-		t.Fatal("accepted a normal price below the business hard minimum")
+	quote, err = ResolveEffectivePrice(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if quote.MinimumAllowed != input.NormalPriceMinor {
+		t.Fatalf("minimum = %d, want the listed price %d", quote.MinimumAllowed, input.NormalPriceMinor)
+	}
+	if quote.NegotiationEnabled {
+		t.Fatal("negotiation stayed enabled for an item below the business minimum")
+	}
+	if _, err := ValidateSuggestedOffer(quote, input.NormalPriceMinor-1); err == nil {
+		t.Fatal("accepted a discount below the listed price")
+	}
+	if _, err := ValidateSuggestedOffer(quote, input.NormalPriceMinor); err != nil {
+		t.Fatalf("rejected the listed price: %v", err)
+	}
+}
+
+func TestResolveEffectivePriceFlagsOrdersAboveCeilingForReview(t *testing.T) {
+	input := PolicyContext{
+		Business: models.BusinessPricingPolicy{
+			Version: 3, Currency: "NGN", MinAmountMinor: 1000, MaxAmountMinor: 20000,
+			MaxDiscountBPS: 5000, NegotiationEnabled: true,
+		},
+		NormalPriceMinor: 25000,
+	}
+	quote, err := ResolveEffectivePrice(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !quote.RequiresReview {
+		t.Fatal("expected a review-required quote for an item above the ceiling")
+	}
+	if quote.MinimumAllowed != input.NormalPriceMinor || quote.MaximumAllowed != input.NormalPriceMinor {
+		t.Fatalf("review range = [%d,%d], want the listed price on both sides", quote.MinimumAllowed, quote.MaximumAllowed)
+	}
+	if quote.NegotiationEnabled {
+		t.Fatal("negotiation stayed enabled for a review-required order")
+	}
+	if _, err := ValidateSuggestedOffer(quote, input.NormalPriceMinor); err == nil {
+		t.Fatal("accepted an offer while the order requires review")
 	}
 }

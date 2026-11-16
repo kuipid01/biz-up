@@ -183,7 +183,7 @@ func (handler *Handler) GenerateProductDraft(c fiber.Ctx) error {
 	if err := c.Bind().JSON(&request); err != nil {
 		return apperrors.Invalid(fmt.Errorf("invalid JSON request"))
 	}
-	draft, err := handler.drafter.Draft(c.Context(), service.ProductDraftInput{
+	draft, err := handler.drafter.DraftForBusiness(c.Context(), businessID, service.ProductDraftInput{
 		Prompt:     request.Prompt,
 		Categories: request.Categories,
 		Currency:   request.Currency,
@@ -382,11 +382,29 @@ func (handler *Handler) ListProducts(c fiber.Ctx) error {
 	if err != nil {
 		return apperrors.Invalid(fmt.Errorf("offset must be an integer"))
 	}
-	products, err := handler.catalogue.ListProducts(c.Context(), businessID, limit, offset)
+	search := strings.TrimSpace(c.Query("search"))
+	categoryID := strings.TrimSpace(c.Query("category_id"))
+	products, err := handler.catalogue.ListProducts(c.Context(), businessID, limit, offset, search, categoryID)
 	if err != nil {
 		return err
 	}
-	return c.JSON(fiber.Map{"items": products, "limit": limit, "offset": offset})
+	total, activeTotal, err := handler.catalogue.ProductCounts(c.Context(), businessID, search, categoryID)
+	if err != nil {
+		return err
+	}
+	catalogueTotal, catalogueActiveTotal, err := handler.catalogue.ProductCounts(c.Context(), businessID, "", "")
+	if err != nil {
+		return err
+	}
+	return c.JSON(fiber.Map{
+		"items":                  products,
+		"total":                  total,
+		"active_total":           activeTotal,
+		"catalogue_total":        catalogueTotal,
+		"catalogue_active_total": catalogueActiveTotal,
+		"limit":                  limit,
+		"offset":                 offset,
+	})
 }
 
 // GetProduct retrieves one business-owned product and its variants.

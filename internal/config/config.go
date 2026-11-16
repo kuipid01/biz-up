@@ -67,9 +67,14 @@ type Config struct {
 	MailFromName            string `json:"-"`
 	PaystackSecretKey       string `json:"-"`
 	PaystackBaseURL         string `json:"-"`
+	DPOCompanyToken         string `json:"-"`
+	DPOServiceType          string `json:"-"`
+	DPOBaseURL              string `json:"-"`
+	DPOPayURL               string `json:"-"`
 	WalletMinFundingMinor   int64  `json:"wallet_min_funding_minor"`
 	WalletAlertEmail        string `json:"-"`
 	WalletCallbackURL       string `json:"-"`
+	SubscriptionCallbackURL string `json:"-"`
 	// WalletIntentTTL closes unpaid funding intents after this long.
 	WalletIntentTTL time.Duration `json:"-"`
 	// WalletJanitorInterval is how often the expiry pass runs.
@@ -77,21 +82,27 @@ type Config struct {
 	GeminiAPIKey          string        `json:"-"`
 	GeminiModel           string        `json:"-"`
 	GeminiBaseURL         string        `json:"-"`
+	OpenAIAPIKey          string        `json:"-"`
+	OpenAIModel           string        `json:"-"`
+	OpenAIBaseURL         string        `json:"-"`
+	AIProvider            string        `json:"-"`
 	// Meta WhatsApp Cloud API. Phase 1 uses a Meta test number; the same
 	// settings carry over to a production number after app review.
-	MetaAppID                  string   `json:"-"`
-	MetaAppSecret              string   `json:"-"`
-	MetaGraphVersion           string   `json:"-"`
-	MetaWhatsAppVerifyToken    string   `json:"-"`
-	MetaWhatsAppToken          string   `json:"-"`
-	MetaWhatsAppPhoneNumberID  string   `json:"-"`
-	MetaWhatsAppBusinessID     string   `json:"-"`
-	MetaEmbeddedSignupConfigID string   `json:"-"`
-	MetaWhatsAppDisplayName    string   `json:"-"`
-	PublicAPIBaseURL           string   `json:"-"`
-	DatabaseConfig             DbConfig `json:"database_config"`
-	LogLevel                   string   `json:"log_level"`
-	CORSAllowedOrigins         []string `json:"cors_allowed_origins"`
+	MetaAppID                  string `json:"-"`
+	MetaAppSecret              string `json:"-"`
+	MetaGraphVersion           string `json:"-"`
+	MetaWhatsAppVerifyToken    string `json:"-"`
+	MetaWhatsAppToken          string `json:"-"`
+	MetaWhatsAppPhoneNumberID  string `json:"-"`
+	MetaWhatsAppBusinessID     string `json:"-"`
+	MetaEmbeddedSignupConfigID string `json:"-"`
+	MetaWhatsAppDisplayName    string `json:"-"`
+	PublicAPIBaseURL           string `json:"-"`
+	// PlatformAdminEmails bootstraps internal billing/pricing administrators.
+	PlatformAdminEmails []string `json:"-"`
+	DatabaseConfig      DbConfig `json:"database_config"`
+	LogLevel            string   `json:"log_level"`
+	CORSAllowedOrigins  []string `json:"cors_allowed_origins"`
 }
 
 func Load() (*Config, error) {
@@ -124,7 +135,7 @@ func Load() (*Config, error) {
 		defaultMailProvider = "brevo"
 	}
 
-	walletMin, err := parseInt64(os.Getenv("WALLET_MIN_FUNDING_MINOR"), 1000000)
+	walletMin, err := parseInt64(os.Getenv("WALLET_MIN_FUNDING_MINOR"), 100000)
 	if err != nil {
 		return nil, fmt.Errorf("WALLET_MIN_FUNDING_MINOR must be an integer: %w", err)
 	}
@@ -158,14 +169,23 @@ func Load() (*Config, error) {
 		MailFromName:               GetEnv(os.Getenv("MAIL_FROM_NAME"), GetEnv(os.Getenv("APP_NAME"), "MyApp")),
 		PaystackSecretKey:          paystackSecretKey(),
 		PaystackBaseURL:            GetEnv(strings.TrimSpace(os.Getenv("PAYSTACK_BASE_URL")), "https://api.paystack.co"),
+		DPOCompanyToken:            strings.TrimSpace(os.Getenv("DPO_COMPANY_TOKEN")),
+		DPOServiceType:             strings.TrimSpace(os.Getenv("DPO_SERVICE_TYPE")),
+		DPOBaseURL:                 GetEnv(strings.TrimSpace(os.Getenv("DPO_BASE_URL")), "https://secure.3gdirectpay.com/API/v6/"),
+		DPOPayURL:                  GetEnv(strings.TrimSpace(os.Getenv("DPO_PAY_URL")), "https://secure.3gdirectpay.com/payv2.php"),
 		WalletMinFundingMinor:      walletMin,
 		WalletAlertEmail:           strings.TrimSpace(os.Getenv("WALLET_ALERT_EMAIL")),
 		WalletCallbackURL:          strings.TrimSpace(os.Getenv("WALLET_CALLBACK_URL")),
+		SubscriptionCallbackURL:    subscriptionCallbackURL(strings.TrimSpace(os.Getenv("SUBSCRIPTION_CALLBACK_URL")), strings.TrimSpace(os.Getenv("WALLET_CALLBACK_URL"))),
 		WalletIntentTTL:            walletIntentTTL,
 		WalletJanitorInterval:      walletJanitorInterval,
 		GeminiAPIKey:               strings.TrimSpace(os.Getenv("GEMINI_API_KEY")),
 		GeminiModel:                GetEnv(strings.TrimSpace(os.Getenv("GEMINI_MODEL")), "gemini-3.8-flash"),
 		GeminiBaseURL:              GetEnv(strings.TrimSpace(os.Getenv("GEMINI_BASE_URL")), "https://generativelanguage.googleapis.com/v1beta"),
+		OpenAIAPIKey:               strings.TrimSpace(os.Getenv("OPENAI_API_KEY")),
+		OpenAIModel:                GetEnv(strings.TrimSpace(os.Getenv("OPENAI_MODEL")), "gpt-4o-mini"),
+		OpenAIBaseURL:              GetEnv(strings.TrimSpace(os.Getenv("OPENAI_BASE_URL")), "https://api.openai.com/v1"),
+		AIProvider:                 strings.ToLower(strings.TrimSpace(os.Getenv("AI_PROVIDER"))),
 		MetaAppID:                  strings.TrimSpace(os.Getenv("META_APP_ID")),
 		MetaAppSecret:              strings.TrimSpace(os.Getenv("META_APP_SECRET")),
 		MetaGraphVersion:           GetEnv(strings.TrimSpace(os.Getenv("META_GRAPH_VERSION")), "v21.0"),
@@ -176,6 +196,7 @@ func Load() (*Config, error) {
 		MetaEmbeddedSignupConfigID: strings.TrimSpace(os.Getenv("META_EMBEDDED_SIGNUP_CONFIG_ID")),
 		MetaWhatsAppDisplayName:    strings.TrimSpace(os.Getenv("META_WHATSAPP_DISPLAY_NAME")),
 		PublicAPIBaseURL:           strings.TrimRight(strings.TrimSpace(os.Getenv("PUBLIC_API_BASE_URL")), "/"),
+		PlatformAdminEmails:        splitList(os.Getenv("PLATFORM_ADMIN_EMAILS")),
 		DatabaseConfig: DbConfig{
 			Host:     GetEnv(os.Getenv("DB_HOST"), "localhost"),
 			Port:     dbPort,
@@ -323,6 +344,23 @@ func isLocalHost(host string) bool {
 	return host == "localhost" || host == "127.0.0.1" || host == "::1"
 }
 
+func subscriptionCallbackURL(explicit, walletCallback string) string {
+	if explicit != "" {
+		return explicit
+	}
+	if walletCallback == "" {
+		return ""
+	}
+	parsed, err := url.Parse(walletCallback)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return ""
+	}
+	parsed.Path = "/billing/subscription"
+	parsed.RawQuery = ""
+	parsed.Fragment = ""
+	return parsed.String()
+}
+
 func GetEnv(value, defaultValue string) string {
 	if value != "" {
 		return value
@@ -351,6 +389,17 @@ func parseBool(value string, defaultValue bool) (bool, error) {
 		return false, err
 	}
 	return boolValue, nil
+}
+
+func splitList(value string) []string {
+	var out []string
+	for _, item := range strings.Split(value, ",") {
+		item = strings.TrimSpace(item)
+		if item != "" {
+			out = append(out, item)
+		}
+	}
+	return out
 }
 
 func parseCORSOrigins(value string) ([]string, error) {

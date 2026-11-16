@@ -19,6 +19,7 @@ import (
 	authrepository "github.com/kuipid01/bizup/internal/modules/auth/repository"
 	authservice "github.com/kuipid01/bizup/internal/modules/auth/service"
 	"github.com/kuipid01/bizup/internal/modules/automations"
+	"github.com/kuipid01/bizup/internal/modules/billing"
 	businesshandler "github.com/kuipid01/bizup/internal/modules/businesses/handler"
 	businessrepository "github.com/kuipid01/bizup/internal/modules/businesses/repository"
 	businessservice "github.com/kuipid01/bizup/internal/modules/businesses/service"
@@ -36,6 +37,7 @@ import (
 	importrepository "github.com/kuipid01/bizup/internal/modules/productimports/repository"
 	importservice "github.com/kuipid01/bizup/internal/modules/productimports/service"
 	importstorage "github.com/kuipid01/bizup/internal/modules/productimports/storage"
+	"github.com/kuipid01/bizup/internal/modules/staff"
 	userhandler "github.com/kuipid01/bizup/internal/modules/users/handler"
 	userrepository "github.com/kuipid01/bizup/internal/modules/users/repository"
 	userservice "github.com/kuipid01/bizup/internal/modules/users/service"
@@ -130,7 +132,15 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 		logger.Info("media uploads configured", "provider", mediaProvider)
 	}
 	var draftProvider ai.Provider = ai.Unavailable{}
-	if cfg.GeminiAPIKey != "" {
+	useOpenAI := cfg.AIProvider == "openai" || (cfg.AIProvider == "" && cfg.OpenAIAPIKey != "")
+	if useOpenAI && cfg.OpenAIAPIKey != "" {
+		openai, err := ai.NewOpenAI(ai.OpenAIConfig{APIKey: cfg.OpenAIAPIKey, Model: cfg.OpenAIModel, BaseURL: cfg.OpenAIBaseURL})
+		if err != nil {
+			return fmt.Errorf("configure OpenAI: %w", err)
+		}
+		draftProvider = openai
+		logger.Info("AI product draft provider configured", "provider", "openai", "model", cfg.OpenAIModel)
+	} else if cfg.GeminiAPIKey != "" {
 		gemini, err := ai.NewGemini(ai.GeminiConfig{
 			APIKey:  cfg.GeminiAPIKey,
 			Model:   cfg.GeminiModel,
@@ -142,12 +152,13 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 		draftProvider = gemini
 		logger.Info("AI product draft provider configured", "provider", "gemini", "model", cfg.GeminiModel)
 	} else {
-		logger.Info("AI product draft provider disabled", "reason", "GEMINI_API_KEY is not set")
+		logger.Info("AI product draft provider disabled", "reason", "no GEMINI_API_KEY or OPENAI_API_KEY is set")
 	}
+	catalogueDrafter := catalogueservice.NewDrafter(draftProvider)
 	catalogue := cataloguehandler.New(
 		catalogueservice.New(cataloguerepository.New(db)),
 		mediaStore,
-		catalogueservice.NewDrafter(draftProvider),
+		catalogueDrafter,
 	)
 	importDirectory := cfg.ImportStorageDir
 	if importDirectory == "" {
@@ -167,6 +178,7 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 		"/businesses/:businessID",
 		middleware.Authenticate(authService),
 		middleware.RequireBusinessMembership(businesses),
+		middleware.RequireBusinessPermission(businesses, businessPermissionForRoute),
 	)
 	cataloguehandler.RegisterRoutes(protectedCatalogue, catalogue)
 	importhandler.RegisterRoutes(protectedCatalogue, imports)
@@ -239,10 +251,13 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 	conversations.RegisterRoutes(protectedCatalogue, conversationHandler)
 
 	wallets.PaystackBaseURL = cfg.PaystackBaseURL
+	wallets.DPOPayURL = cfg.DPOPayURL
 	walletRepo := wallets.NewRepository(db)
+	paystackGateway := wallets.NewPaystackGateway(cfg.PaystackSecretKey)
+	dpoGateway := wallets.NewDPOGateway(cfg.DPOCompanyToken, cfg.DPOServiceType, cfg.DPOBaseURL)
 	walletService := wallets.NewService(
 		walletRepo,
-		wallets.NewPaystackGateway(cfg.PaystackSecretKey),
+		paystackGateway,
 		mailSender,
 		wallets.Config{
 			Currency:        "NGN",
@@ -253,9 +268,56 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 		},
 		logger,
 	)
+	gatewayRouter := wallets.NewGatewayRouter(paystackGateway, dpoGateway)
+	walletService.UseGatewayRouter(gatewayRouter)
 	walletHandler := wallets.NewHandler(walletService)
 	wallets.RegisterProtectedRoutes(protectedCatalogue, walletHandler)
 	wallets.RegisterPublicRoutes(api, walletHandler)
+
+	billingRepo := billing.NewRepository(db)
+	billingService := billing.New(billingRepo, walletRepo, billing.Config{Currency: "NGN"})
+	billingService.ConfigureSubscriptionCheckout(gatewayRouter, cfg.SubscriptionCallbackURL)
+	walletService.SetPaymentFallback(func(ctx context.Context, provider, reference string) error {
+		_, err := billingService.VerifySubscriptionCheckoutByReference(ctx, reference)
+		return err
+	})
+	billingHandler := billing.NewHandler(billingService)
+	billingHandler.SetWalletService(walletService)
+	businesses.SetWorkspacePolicy(billingService)
+
+	staffFrontendURL := ""
+	if len(cfg.CORSAllowedOrigins) > 0 {
+		staffFrontendURL = cfg.CORSAllowedOrigins[0]
+	}
+	staffHandler := staff.NewHandler(staff.New(
+		staff.NewRepository(db),
+		billingService,
+		mailSender,
+		staff.Config{FrontendURL: staffFrontendURL},
+	))
+	staff.RegisterRoutes(protectedCatalogue, staffHandler, middleware.RequireBusinessAdmin(businesses))
+	staff.RegisterInvitationRoutes(api, staffHandler, middleware.Authenticate(authService))
+	catalogueDrafter.SetUsageMeter(billingService)
+	if whatsappService != nil {
+		whatsappService.SetDeliveryUsageHook(billingService.RecordWhatsAppDelivery)
+	}
+	billing.RegisterPublicRoutes(api, billingHandler)
+	billing.RegisterMerchantRoutes(protectedCatalogue, billingHandler)
+	billing.RegisterAdminRoutes(
+		api,
+		billingHandler,
+		middleware.Authenticate(authService),
+		middleware.RequirePlatformAdmin(billingService),
+	)
+	if err := billingRepo.BootstrapAdmins(context.Background(), cfg.PlatformAdminEmails); err != nil {
+		logger.Warn("could not bootstrap platform admins", "error", err)
+	}
+	billingCtx, stopBilling := context.WithCancel(context.Background())
+	billingService.StartMaintenance(billingCtx, time.Minute)
+	app.Hooks().OnPreShutdown(func() error {
+		stopBilling()
+		return nil
+	})
 	walletJanitorCtx, stopWalletJanitor := context.WithCancel(context.Background())
 	walletService.StartFundingJanitor(walletJanitorCtx, cfg.WalletJanitorInterval)
 	app.Hooks().OnPreShutdown(func() error {
@@ -269,15 +331,21 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 	)
 
 	workflowRepo := workflows.NewRepository(db)
+	emailNotifier := workflows.EmailNotifier{Sender: mailSender, UsageHook: func(ctx context.Context, businessID uuid.UUID, providerMessageID string, occurredAt time.Time) error {
+		return billingService.RecordEmailDelivery(ctx, businessID, "brevo", providerMessageID, occurredAt)
+	}}
 	workflowNotifier := workflows.ChannelNotifier{
 		"whatsapp": workflows.WhatsAppNotifier{Service: whatsappService},
-		"email":    workflows.EmailNotifier{Sender: mailSender},
+		"email":    emailNotifier,
 	}
+	workflowDeps := workflows.NewDBDeps(db, workflowNotifier, walletService)
+	workflowDeps.SetBilling(billingService)
 	workflowService := workflows.NewService(
 		workflowRepo,
-		workflows.NewDBDeps(db, workflowNotifier, walletService),
+		workflowDeps,
 		logger,
 	)
+	workflowService.SetExecutionUsageHook(billingService.RecordWorkflowExecution)
 	workflowHandler := workflows.NewHandler(workflowService)
 	workflows.RegisterRoutes(protectedCatalogue, workflowHandler)
 	workflows.RegisterShippingRoutes(protectedCatalogue, workflowHandler)
@@ -321,6 +389,46 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 	userhandler.RegisterRoutes(protectedUsers, userHandler)
 	logger.Info("authentication and business routes registered")
 	return nil
+}
+
+// businessPermissionForRoute maps a workspace URL to the permission that
+// guards it. Owner and admin roles bypass this check in the service.
+func businessPermissionForRoute(_ string, path string) string {
+	parts := strings.Split(strings.Trim(path, "/"), "/")
+	businessIndex := -1
+	for index, part := range parts {
+		if part == "businesses" {
+			businessIndex = index
+			break
+		}
+	}
+	if businessIndex < 0 || len(parts) <= businessIndex+2 {
+		return ""
+	}
+	switch parts[businessIndex+2] {
+	case "staff":
+		return "staff"
+	case "jobs":
+		return "jobs"
+	case "products", "categories", "variants", "imports", "pricing":
+		return "products"
+	case "customers", "customer-addresses":
+		return "customers"
+	case "orders", "shipping":
+		return "orders"
+	case "conversations", "integrations":
+		return "inbox"
+	case "automations", "workflows":
+		return "automations"
+	case "billing", "wallet", "payments":
+		return "billing"
+	case "analytics", "reports":
+		return "reports"
+	case "settings":
+		return "settings"
+	default:
+		return ""
+	}
 }
 
 // connectMetaTestNumber attaches the Meta test number from env to a business,

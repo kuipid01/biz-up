@@ -60,6 +60,9 @@ type SendMessageRequest struct {
 	TemplateName     string   `json:"template_name,omitempty"`
 	TemplateLanguage string   `json:"template_language,omitempty"`
 	TemplateParams   []string `json:"template_params,omitempty"`
+	// MessageCategory is the WhatsApp pricing category: marketing, utility,
+	// authentication or service. Template sends default to utility.
+	MessageCategory string `json:"message_category,omitempty"`
 	// Interactive sends reply buttons or a list. It is Cloud API only and is
 	// subject to the same 24 hour service window as free-form text.
 	Interactive *meta.InteractiveMessage `json:"interactive,omitempty"`

@@ -64,6 +64,11 @@ func (service *Service) CreateValidatedOffer(
 	if err != nil {
 		return nil, Quote{}, err
 	}
+	if quote.RequiresReview {
+		// Above the merchant's ceiling: do not create an offer or audit it as a
+		// validated price. The quote itself is the handoff signal.
+		return nil, quote, nil
+	}
 	amount := quote.ReferencePrice
 	if suggestion != nil {
 		amount = *suggestion

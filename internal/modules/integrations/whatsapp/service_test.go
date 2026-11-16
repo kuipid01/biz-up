@@ -169,6 +169,15 @@ func (m *mockRepository) FindWebhookEventByProviderID(ctx context.Context, conne
 	return nil, nil
 }
 
+func (m *mockRepository) DeliveryByProviderID(ctx context.Context, connectionID uuid.UUID, providerMessageID string) (*models.ChannelMessageDelivery, error) {
+	for _, delivery := range m.deliveries {
+		if delivery.ConnectionID == connectionID && delivery.ProviderMessageID == providerMessageID {
+			return delivery, nil
+		}
+	}
+	return nil, nil
+}
+
 func (m *mockRepository) UpdateDeliveryStatusByProviderID(ctx context.Context, connectionID uuid.UUID, providerMessageID string, status models.ChannelMessageDeliveryStatus, lastError string) error {
 	for _, delivery := range m.deliveries {
 		if delivery.ConnectionID == connectionID && delivery.ProviderMessageID == providerMessageID {

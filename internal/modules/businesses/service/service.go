@@ -13,21 +13,60 @@ import (
 
 type Repository interface {
 	ActiveMembership(context.Context, uuid.UUID, uuid.UUID) (bool, error)
+	MemberAccess(context.Context, uuid.UUID, uuid.UUID) (models.BusinessRole, []string, error)
 	CanManage(context.Context, uuid.UUID, uuid.UUID) (bool, error)
 	ByIDForUser(context.Context, uuid.UUID, uuid.UUID) (*models.Business, error)
 	ListForUser(context.Context, uuid.UUID) ([]models.Business, error)
 	CreateOwned(context.Context, uuid.UUID, *models.Business) error
+	CountOwned(context.Context, uuid.UUID) (int64, error)
 	UpdateBusiness(context.Context, uuid.UUID, map[string]any) (*models.Business, error)
 	DeleteBusiness(context.Context, uuid.UUID) error
 	AddMember(context.Context, *models.BusinessMember) error
 }
 
+type WorkspacePolicy interface {
+	WorkspaceAllowance(context.Context, uuid.UUID) (limit int, planName string, subscribed bool, err error)
+}
+
 type Service struct {
-	repository Repository
+	repository      Repository
+	workspacePolicy WorkspacePolicy
 }
 
 func New(repository Repository) *Service {
 	return &Service{repository: repository}
+}
+
+// SetWorkspacePolicy wires the billing service after startup. It is kept as an
+// interface so workspace creation does not depend on the billing module.
+func (service *Service) SetWorkspacePolicy(policy WorkspacePolicy) {
+	service.workspacePolicy = policy
+}
+
+type WorkspaceAllowance struct {
+	Owned      int64  `json:"owned"`
+	Limit      int    `json:"limit"`
+	PlanName   string `json:"plan_name"`
+	Subscribed bool   `json:"subscribed"`
+}
+
+func (service *Service) WorkspaceAllowance(ctx context.Context, userID uuid.UUID) (WorkspaceAllowance, error) {
+	owned, err := service.repository.CountOwned(ctx, userID)
+	if err != nil {
+		return WorkspaceAllowance{}, err
+	}
+	result := WorkspaceAllowance{Owned: owned}
+	if service.workspacePolicy == nil {
+		return result, nil
+	}
+	limit, planName, subscribed, err := service.workspacePolicy.WorkspaceAllowance(ctx, userID)
+	if err != nil {
+		return WorkspaceAllowance{}, err
+	}
+	result.Limit = limit
+	result.PlanName = planName
+	result.Subscribed = subscribed
+	return result, nil
 }
 
 func (service *Service) CanAccess(
@@ -39,6 +78,31 @@ func (service *Service) CanAccess(
 		return false, fmt.Errorf("authorize business access: %w", err)
 	}
 	return allowed, nil
+}
+
+// CanUse reports whether an active member may use a workspace area. Owners and
+// admins always have access; everyone else is limited to their permissions.
+func (service *Service) CanUse(
+	ctx context.Context,
+	userID, businessID uuid.UUID,
+	permission string,
+) (bool, error) {
+	role, permissions, err := service.repository.MemberAccess(ctx, userID, businessID)
+	if err != nil {
+		return false, fmt.Errorf("authorize business permission: %w", err)
+	}
+	if role == models.BusinessRoleOwner || role == models.BusinessRoleAdmin {
+		return true, nil
+	}
+	if permission == "" {
+		return true, nil
+	}
+	for _, granted := range permissions {
+		if granted == permission {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (service *Service) CanManage(
@@ -182,6 +246,21 @@ func (service *Service) CreateForUser(
 	for _, character := range business.Country + business.Currency {
 		if character < 'A' || character > 'Z' {
 			return nil, apperrors.Invalid(fmt.Errorf("country and currency codes must contain uppercase ASCII letters"))
+		}
+	}
+	allowance, err := service.WorkspaceAllowance(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	// The first workspace is created during onboarding, before a plan is
+	// selected. Every additional workspace requires a live account plan with
+	// spare capacity.
+	if allowance.Owned > 0 {
+		if !allowance.Subscribed {
+			return nil, apperrors.Conflict(fmt.Errorf("choose a subscription plan before creating another workspace"))
+		}
+		if allowance.Limit > 0 && allowance.Owned >= int64(allowance.Limit) {
+			return nil, apperrors.Conflict(fmt.Errorf("your %s plan includes %d workspace%s; upgrade your plan to add another", allowance.PlanName, allowance.Limit, map[bool]string{true: "", false: "s"}[allowance.Limit == 1]))
 		}
 	}
 	if err := service.repository.CreateOwned(ctx, userID, business); err != nil {

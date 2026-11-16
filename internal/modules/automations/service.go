@@ -380,7 +380,6 @@ func toPaymentConfigResponse(cfg *PaymentConfig) *PaymentConfigResponse {
 		CODEnabled:                  cfg.CODEnabled,
 		CODRules:                    codRules,
 		PayConnectConnected:         cfg.PayConnectConnected,
-		PayConnectKeyLast4:          cfg.PayConnectKeyLast4,
 		PayConnectBaseURL:           cfg.PayConnectBaseURL,
 		PayConnectPreferredProvider: cfg.PayConnectPreferredProvider,
 	}

@@ -225,7 +225,7 @@ Businesses have a prepaid delivery wallet (`business_wallets`) with an append-on
 ledger (`wallet_transactions`). Card funding uses Paystack: `POST
 /businesses/:id/wallet/fund` creates a pending intent and returns an authorization URL;
 the wallet is credited only after `/wallet/fund/verify` or a signature-checked
-`/webhooks/paystack` charge. The minimum top-up defaults to ₦10,000
+`/webhooks/paystack` charge. The minimum top-up defaults to ₦1,000
 (`WALLET_MIN_FUNDING_MINOR`). A successful top-up emails `WALLET_ALERT_EMAIL` so
 operations can prefund the carrier account.
 

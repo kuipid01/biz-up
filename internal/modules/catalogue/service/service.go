@@ -29,7 +29,8 @@ type Repository interface {
 	AttributeSchema(context.Context, uuid.UUID, uuid.UUID) (uuid.UUID, []repository.SchemaAttribute, error)
 	SchemaAttributesByVersion(context.Context, uuid.UUID, uuid.UUID) ([]repository.SchemaAttribute, error)
 	CreateProduct(context.Context, *models.Product, uuid.UUID) error
-	ListProducts(context.Context, uuid.UUID, int, int) ([]models.Product, error)
+	ListProducts(context.Context, uuid.UUID, int, int, string, string) ([]models.Product, error)
+	ProductCounts(context.Context, uuid.UUID, string, string) (int64, int64, error)
 	ProductByID(context.Context, uuid.UUID, uuid.UUID) (*models.Product, error)
 	UpdateProduct(context.Context, uuid.UUID, uuid.UUID, uuid.UUID, map[string]any) (*models.Product, error)
 	CreateProductVariant(context.Context, *models.ProductVariant, uuid.UUID) error
@@ -234,6 +235,7 @@ func (service *Service) CreateProduct(
 		Description:     strings.TrimSpace(input.Description),
 		Status:          input.Status,
 		Attributes:      productAttributes,
+		ExtraData:       models.JSONB(`{}`),
 		Variants:        make([]models.ProductVariant, 0, len(input.Variants)),
 	}
 	productImages, err := normalizeImages(input.Images)
@@ -279,6 +281,7 @@ func (service *Service) CreateProduct(
 			Status:           input.Status,
 			Options:          options,
 			Attributes:       variantAttributes,
+			ExtraData:        models.JSONB(`{}`),
 			Images:           images,
 			Videos:           videos,
 		})
@@ -294,6 +297,7 @@ func (service *Service) ListProducts(
 	ctx context.Context,
 	businessID uuid.UUID,
 	limit, offset int,
+	search, categoryID string,
 ) ([]models.Product, error) {
 	if limit < 1 || limit > 100 {
 		limit = 50
@@ -301,7 +305,11 @@ func (service *Service) ListProducts(
 	if offset < 0 || offset > 100000 {
 		return nil, apperrors.Invalid(fmt.Errorf("offset must be between 0 and 100000"))
 	}
-	return service.repository.ListProducts(ctx, businessID, limit, offset)
+	return service.repository.ListProducts(ctx, businessID, limit, offset, search, categoryID)
+}
+
+func (service *Service) ProductCounts(ctx context.Context, businessID uuid.UUID, search, categoryID string) (int64, int64, error) {
+	return service.repository.ProductCounts(ctx, businessID, search, categoryID)
 }
 
 // GetProduct retrieves one product only within the authorized business scope.
@@ -494,6 +502,7 @@ func (service *Service) CreateProductVariant(
 		Status:           product.Status,
 		Options:          options,
 		Attributes:       attributes,
+		ExtraData:        models.JSONB(`{}`),
 		Images:           images,
 		Videos:           videos,
 	}

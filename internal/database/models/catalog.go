@@ -94,6 +94,7 @@ type Product struct {
 	Description     string           `gorm:"type:text;not null;default:''" json:"description"`
 	Status          ProductStatus    `gorm:"type:varchar(20);not null;default:draft;index:products_business_category_status,priority:3" json:"status"`
 	Attributes      JSONB            `gorm:"type:jsonb;not null;default:'{}'" json:"attributes"`
+	ExtraData       JSONB            `gorm:"type:jsonb;not null;default:'{}'" json:"extra_data"`
 	Images          JSONB            `gorm:"type:jsonb;not null;default:'[]'" json:"images"`
 	Videos          JSONB            `gorm:"type:jsonb;not null;default:'[]'" json:"videos"`
 	CreatedAt       time.Time        `gorm:"not null;default:now()" json:"created_at"`
@@ -112,6 +113,7 @@ type ProductVariant struct {
 	Status           ProductStatus  `gorm:"type:varchar(20);not null;default:draft;index" json:"status"`
 	Options          JSONB          `gorm:"type:jsonb;not null;default:'{}'" json:"options"`
 	Attributes       JSONB          `gorm:"type:jsonb;not null;default:'{}'" json:"attributes"`
+	ExtraData        JSONB          `gorm:"type:jsonb;not null;default:'{}'" json:"extra_data"`
 	Images           JSONB          `gorm:"type:jsonb;not null;default:'[]'" json:"images"`
 	Videos           JSONB          `gorm:"type:jsonb;not null;default:'[]'" json:"videos"`
 	CreatedAt        time.Time      `gorm:"not null;default:now()" json:"created_at"`

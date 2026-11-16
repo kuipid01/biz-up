@@ -56,11 +56,11 @@ func (s *Service) CreateCustomer(ctx context.Context, businessID uuid.UUID, dto 
 	return customer, nil
 }
 
-func (s *Service) ListCustomers(ctx context.Context, businessID uuid.UUID, limit, offset int) ([]Customer, int64, error) {
+func (s *Service) ListCustomers(ctx context.Context, businessID uuid.UUID, limit, offset int, search string) ([]Customer, int64, error) {
 	if businessID == uuid.Nil {
 		return nil, 0, apperrors.Invalid(fmt.Errorf("business_id is required"))
 	}
-	return s.repo.ListCustomers(ctx, businessID, limit, offset)
+	return s.repo.ListCustomers(ctx, businessID, limit, offset, search)
 }
 
 func (s *Service) GetCustomer(ctx context.Context, businessID, customerID uuid.UUID) (*Customer, error) {

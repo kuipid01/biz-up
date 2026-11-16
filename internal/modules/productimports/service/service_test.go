@@ -146,6 +146,277 @@ func TestStageCSVMarksExistingAndDuplicateSKUsInvalid(t *testing.T) {
 	}
 }
 
+func TestStageCSVResolvesAndCreatesPerRowCategories(t *testing.T) {
+	businessID := uuid.New()
+	defaultCategoryID := uuid.New()
+	schemaID := uuid.New()
+	repo := &testImportRepository{businessID: businessID}
+	provider := &testCategorySchemaProvider{
+		testSchemaProvider: testSchemaProvider{versionID: schemaID},
+		defaultCategoryID:  defaultCategoryID,
+		ensured:            map[string]uuid.UUID{},
+	}
+	importService := New(repo, provider, &testFileStore{})
+	job, err := importService.StageCSV(context.Background(), StageInput{
+		BusinessID:      businessID,
+		CreatedByUserID: uuid.New(),
+		SourcePlatform:  "custom",
+		CSV: []byte("Category,Name,SKU,Price\n" +
+			"Shoes,Running Shoe,SHOE-1,100000\n" +
+			"Bags,Tote Bag,BAG-1,200000\n" +
+			",Uncategorised Item,UNC-1,300000\n"),
+		Mapping: Mapping{
+			CategoryID:     defaultCategoryID,
+			TitleColumn:    "Name",
+			SKUColumn:      "SKU",
+			PriceColumn:    "Price",
+			CategoryColumn: "Category",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.ValidRows != 3 || job.FailedRows != 0 {
+		t.Fatalf("valid=%d failed=%d", job.ValidRows, job.FailedRows)
+	}
+	if provider.ensured["Shoes"] == uuid.Nil || provider.ensured["Bags"] == uuid.Nil {
+		t.Fatalf("categories were not created: %+v", provider.ensured)
+	}
+	want := []uuid.UUID{provider.ensured["Shoes"], provider.ensured["Bags"], defaultCategoryID}
+	for index, row := range job.Rows {
+		var candidate struct {
+			CategoryID string `json:"category_id"`
+		}
+		if err := json.Unmarshal(row.CandidateData, &candidate); err != nil {
+			t.Fatal(err)
+		}
+		if candidate.CategoryID != want[index].String() {
+			t.Errorf("row %d category = %q, want %q", index+1, candidate.CategoryID, want[index])
+		}
+	}
+
+	rowIDs := make([]uuid.UUID, 0, len(job.Rows))
+	for _, row := range job.Rows {
+		rowIDs = append(rowIDs, row.ID)
+	}
+	if err := importService.ApproveRows(context.Background(), businessID, job.ID, rowIDs, uuid.New()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := importService.CommitApprovedRows(context.Background(), businessID, job.ID); err != nil {
+		t.Fatal(err)
+	}
+	if len(repo.committed) != 3 {
+		t.Fatalf("committed %d products, want 3", len(repo.committed))
+	}
+	created := map[uuid.UUID]int{}
+	for _, product := range repo.committed {
+		created[product.CategoryID]++
+	}
+	for _, categoryID := range want {
+		if created[categoryID] != 1 {
+			t.Errorf("category %s produced %d products, want 1", categoryID, created[categoryID])
+		}
+	}
+}
+
+func TestCSVImportPreservesUnmappedColumns(t *testing.T) {
+	businessID := uuid.New()
+	repo := &testImportRepository{businessID: businessID}
+	importService := New(repo, testSchemaProvider{versionID: uuid.New()}, &testFileStore{})
+	job, err := importService.StageCSV(context.Background(), StageInput{
+		BusinessID:      businessID,
+		CreatedByUserID: uuid.New(),
+		SourcePlatform:  "custom",
+		CSV: []byte("Handle,Name,SKU,Price,Supplier,Internal Note\n" +
+			"tee,Cotton Tee,TEE-S,100000,Acme,fragile\n" +
+			"tee,Cotton Tee,TEE-M,100000,Acme,keep flat\n"),
+		Mapping: Mapping{
+			CategoryID:  uuid.New(),
+			TitleColumn: "Name",
+			SKUColumn:   "SKU",
+			PriceColumn: "Price",
+			GroupColumn: "Handle",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rowIDs := []uuid.UUID{job.Rows[0].ID, job.Rows[1].ID}
+	if err := importService.ApproveRows(context.Background(), businessID, job.ID, rowIDs, uuid.New()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := importService.CommitApprovedRows(context.Background(), businessID, job.ID); err != nil {
+		t.Fatal(err)
+	}
+	if len(repo.committed) != 1 {
+		t.Fatalf("committed %d products, want 1", len(repo.committed))
+	}
+	product := repo.committed[0]
+	var productExtra map[string]any
+	if err := json.Unmarshal(product.ExtraData, &productExtra); err != nil {
+		t.Fatal(err)
+	}
+	if productExtra["Supplier"] != "Acme" {
+		t.Fatalf("product extra_data = %+v", productExtra)
+	}
+	if _, exists := productExtra["Internal Note"]; exists {
+		t.Fatalf("variant-specific field leaked into product extras: %+v", productExtra)
+	}
+	for _, variant := range product.Variants {
+		var extra map[string]any
+		if err := json.Unmarshal(variant.ExtraData, &extra); err != nil {
+			t.Fatal(err)
+		}
+		if extra["Supplier"] != "Acme" || extra["Internal Note"] == "" {
+			t.Fatalf("variant extra_data = %+v", extra)
+		}
+	}
+}
+
+func TestStageCSVConvertsFormattedPriceUsingBusinessCurrency(t *testing.T) {
+	businessID := uuid.New()
+	repo := &testImportRepository{businessID: businessID, currency: "KWD"}
+	importService := New(repo, testSchemaProvider{versionID: uuid.New()}, &testFileStore{})
+	job, err := importService.StageCSV(context.Background(), StageInput{
+		BusinessID:      businessID,
+		CreatedByUserID: uuid.New(),
+		SourcePlatform:  "custom",
+		CSV:             []byte("Product Name,SKU,Price\nDinar Product,KWD-1,1.234\n"),
+		Mapping: Mapping{
+			CategoryID:  uuid.New(),
+			TitleColumn: "Product Name",
+			SKUColumn:   "SKU",
+			PriceColumn: "Price",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var candidate map[string]any
+	if err := json.Unmarshal(job.Rows[0].CandidateData, &candidate); err != nil {
+		t.Fatal(err)
+	}
+	price, ok := candidate["normal_price_minor"].(float64)
+	if !ok || int64(price) != 1234 {
+		t.Fatalf("normal_price_minor = %v, want 1234", candidate["normal_price_minor"])
+	}
+}
+
+func TestStageCSVStoresObjectCandidateForInvalidRows(t *testing.T) {
+	businessID := uuid.New()
+	repo := &testImportRepository{businessID: businessID}
+	importService := New(repo, testSchemaProvider{versionID: uuid.New()}, &testFileStore{})
+	job, err := importService.StageCSV(context.Background(), StageInput{
+		BusinessID:      businessID,
+		CreatedByUserID: uuid.New(),
+		SourcePlatform:  "custom",
+		CSV:             []byte("Product Name,SKU,Price\nNo Price,NO-PRICE,\n"),
+		Mapping: Mapping{
+			CategoryID:  uuid.New(),
+			TitleColumn: "Product Name",
+			SKUColumn:   "SKU",
+			PriceColumn: "Price",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(job.Rows) != 1 || job.Rows[0].Status != "invalid" {
+		t.Fatalf("rows = %+v", job.Rows)
+	}
+	var candidate map[string]any
+	if err := json.Unmarshal(job.Rows[0].CandidateData, &candidate); err != nil {
+		t.Fatal(err)
+	}
+	if candidate == nil {
+		t.Fatalf("candidate_data = %s, want a JSON object", job.Rows[0].CandidateData)
+	}
+}
+
+func TestStageCSVResolvesMappingHeaderDifferences(t *testing.T) {
+	businessID := uuid.New()
+	repo := &testImportRepository{businessID: businessID}
+	importService := New(repo, testSchemaProvider{versionID: uuid.New()}, &testFileStore{})
+	job, err := importService.StageCSV(context.Background(), StageInput{
+		BusinessID:      businessID,
+		CreatedByUserID: uuid.New(),
+		SourcePlatform:  "custom",
+		CSV:             []byte("product\u00a0 name,SKU,Price\nMapped Product,SKU-1,100000\n"),
+		Mapping: Mapping{
+			CategoryID:  uuid.New(),
+			TitleColumn: "Product Name",
+			SKUColumn:   "sku",
+			PriceColumn: "Price",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.ValidRows != 1 {
+		t.Fatalf("valid rows = %d, want 1", job.ValidRows)
+	}
+	var candidate map[string]any
+	if err := json.Unmarshal(job.Rows[0].CandidateData, &candidate); err != nil {
+		t.Fatal(err)
+	}
+	if candidate["title"] != "Mapped Product" {
+		t.Fatalf("title = %v", candidate["title"])
+	}
+}
+
+func TestStageCSVAcceptsBOMOnFirstHeader(t *testing.T) {
+	businessID := uuid.New()
+	repo := &testImportRepository{businessID: businessID}
+	importService := New(repo, testSchemaProvider{versionID: uuid.New()}, &testFileStore{})
+	job, err := importService.StageCSV(context.Background(), StageInput{
+		BusinessID:      businessID,
+		CreatedByUserID: uuid.New(),
+		SourcePlatform:  "custom",
+		CSV:             []byte("\ufeffProduct Name,SKU,Price\nBOM Product,BOM-1,100000\n"),
+		Mapping: Mapping{
+			CategoryID:  uuid.New(),
+			TitleColumn: "Product Name",
+			SKUColumn:   "SKU",
+			PriceColumn: "Price",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.ValidRows != 1 {
+		t.Fatalf("valid rows = %d, want 1", job.ValidRows)
+	}
+}
+
+type testCategorySchemaProvider struct {
+	testSchemaProvider
+	defaultCategoryID uuid.UUID
+	ensured           map[string]uuid.UUID
+}
+
+func (provider *testCategorySchemaProvider) AttributeSchema(
+	_ context.Context,
+	_, categoryID uuid.UUID,
+) (uuid.UUID, []repository.SchemaAttribute, error) {
+	if categoryID == provider.defaultCategoryID {
+		return provider.versionID, provider.attributes, nil
+	}
+	return provider.versionID, nil, nil
+}
+
+func (provider *testCategorySchemaProvider) EnsureCategoryByName(
+	_ context.Context,
+	_ uuid.UUID,
+	name string,
+) (uuid.UUID, error) {
+	if existing, ok := provider.ensured[name]; ok {
+		return existing, nil
+	}
+	id := uuid.New()
+	provider.ensured[name] = id
+	return id, nil
+}
+
 type testSchemaProvider struct {
 	versionID  uuid.UUID
 	attributes []repository.SchemaAttribute
@@ -178,10 +449,18 @@ func (store *testFileStore) Save(_ context.Context, data []byte) (string, string
 
 type testImportRepository struct {
 	businessID   uuid.UUID
+	currency     string
 	job          *models.ProductImport
 	mapping      *models.ProductImportMapping
 	existingSKUs map[string]struct{}
 	committed    []*models.Product
+}
+
+func (repository *testImportRepository) BusinessCurrency(_ context.Context, _ uuid.UUID) (string, error) {
+	if repository.currency == "" {
+		return "NGN", nil
+	}
+	return repository.currency, nil
 }
 
 func (repository *testImportRepository) CreateImport(

@@ -18,7 +18,7 @@ type Customer struct {
 	AvatarURL *string `gorm:"type:text" json:"avatar_url,omitempty"`
 	Notes     *string `gorm:"type:text" json:"notes,omitempty"`
 
-	Status string `gorm:"type:varchar(32);not null;default:'active'" json:"status"`
+	Status string   `gorm:"type:varchar(32);not null;default:'active'" json:"status"`
 	Tags   []string `gorm:"type:jsonb;serializer:json;not null;default:'[]'" json:"tags"`
 
 	CreatedAt time.Time `gorm:"not null;default:now()" json:"created_at"`
@@ -98,7 +98,7 @@ type CustomerImportRow struct {
 	ID        uuid.UUID `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
 	ImportID  uuid.UUID `gorm:"type:uuid;not null;index" json:"import_id"`
 	RowNumber int       `gorm:"not null" json:"row_number"`
-	RawData   string    `gorm:"type:text;not null" json:"raw_data"`        // JSON representation of row
+	RawData   string    `gorm:"type:text;not null" json:"raw_data"`                       // JSON representation of row
 	Action    string    `gorm:"type:varchar(20);not null;default:'create'" json:"action"` // create, update, skip, conflict
 	Status    string    `gorm:"type:varchar(20);not null;default:'pending'" json:"status"`
 	Errors    string    `gorm:"type:text;not null;default:''" json:"errors,omitempty"`

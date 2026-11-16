@@ -17,10 +17,25 @@ type Request struct {
 	Temperature       float64
 }
 
+// Usage is the normalized billable usage reported by the provider. Providers
+// that do not return usage leave it zero so billing can refuse to guess.
+type Usage struct {
+	InputTokens        int64
+	OutputTokens       int64
+	CachedInputTokens  int64
+	ReasoningTokens    int64
+	ImageCount         int64
+	ImageSize          string
+	ImageQuality       string
+}
+
 // Response contains the model's JSON response and the model that produced it.
 type Response struct {
-	JSON  json.RawMessage
-	Model string
+	JSON     json.RawMessage
+	Model    string
+	Provider string
+	RequestID string
+	Usage    Usage
 }
 
 // Provider generates JSON that conforms to a caller-supplied schema.

@@ -429,6 +429,45 @@ func TestTerminalAfricaDiscoverAndTest(t *testing.T) {
 	}
 }
 
+func TestTerminalAfricaSetupKeepsAddressesWhenParcelsFail(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/addresses":
+			_, _ = w.Write([]byte(`{"status":true,"data":{"addresses":[
+				{"address_id":"AD-1","name":"Main Warehouse","line1":"1 Allen Avenue","city":"Lagos","state":"Lagos","country":"NGA"}
+			]}}`))
+		case "/parcels":
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte(`{"status":false,"message":"parcels service unavailable"}`))
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+
+	discoverer, err := newProviderDiscoverer(ProviderTerminalAfrica, map[string]any{
+		"api_token": "ta_test_token",
+		"base_url":  server.URL,
+	})
+	if err != nil {
+		t.Fatalf("build discoverer: %v", err)
+	}
+	setup, err := discoverer.Discover(context.Background())
+	if err != nil {
+		t.Fatalf("discover should keep addresses when parcels fail: %v", err)
+	}
+	if len(setup.Addresses) != 1 || setup.Addresses[0].ID != "AD-1" {
+		t.Fatalf("unexpected addresses: %+v", setup.Addresses)
+	}
+	if len(setup.Parcels) != 0 {
+		t.Fatalf("unexpected parcels: %+v", setup.Parcels)
+	}
+	if !strings.Contains(setup.Warning, "saved parcels") {
+		t.Fatalf("missing parcels warning: %q", setup.Warning)
+	}
+}
+
 func TestTerminalAfricaRejectsBadKeyAndConfig(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)

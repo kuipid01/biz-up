@@ -61,13 +61,19 @@ func (h *Handler) ListOrders(c fiber.Ctx) error {
 	offset, _ := strconv.Atoi(c.Query("offset", "0"))
 	orderStatus := c.Query("order_status")
 	paymentStatus := c.Query("payment_status")
+	search := c.Query("search")
 
 	orders, total, err := h.service.ListOrders(c.Context(), businessID, OrderListFilter{
 		Limit:         limit,
 		Offset:        offset,
+		Search:        search,
 		OrderStatus:   orderStatus,
 		PaymentStatus: paymentStatus,
 	})
+	if err != nil {
+		return err
+	}
+	stats, err := h.service.OrderStats(c.Context(), businessID)
 	if err != nil {
 		return err
 	}
@@ -77,6 +83,7 @@ func (h *Handler) ListOrders(c fiber.Ctx) error {
 		"total":  total,
 		"limit":  limit,
 		"offset": offset,
+		"stats":  stats,
 	})
 }
 
@@ -205,4 +212,3 @@ func (h *Handler) ListCustomerOrders(c fiber.Ctx) error {
 		"offset": offset,
 	})
 }
-

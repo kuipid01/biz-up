@@ -96,6 +96,7 @@ type geminiRequest struct {
 }
 
 type geminiResponse struct {
+	ResponseID string `json:"responseId"`
 	Candidates []struct {
 		Content      geminiContent `json:"content"`
 		FinishReason string        `json:"finishReason"`
@@ -103,6 +104,12 @@ type geminiResponse struct {
 	PromptFeedback struct {
 		BlockReason string `json:"blockReason"`
 	} `json:"promptFeedback"`
+	UsageMetadata struct {
+		PromptTokenCount        int64 `json:"promptTokenCount"`
+		CandidatesTokenCount    int64 `json:"candidatesTokenCount"`
+		CachedContentTokenCount int64 `json:"cachedContentTokenCount"`
+		ThoughtsTokenCount      int64 `json:"thoughtsTokenCount"`
+	} `json:"usageMetadata"`
 }
 
 // GenerateStructured asks Gemini for JSON matching req.Schema.
@@ -192,7 +199,15 @@ func (g *Gemini) GenerateStructured(ctx context.Context, req Request) (Response,
 		return Response{}, fmt.Errorf("Gemini returned invalid JSON: %w", err)
 	}
 
-	return Response{JSON: raw, Model: g.model}, nil
+	return Response{
+		JSON: raw, Model: g.model, Provider: "google", RequestID: decoded.ResponseID,
+		Usage: Usage{
+			InputTokens:       decoded.UsageMetadata.PromptTokenCount,
+			OutputTokens:      decoded.UsageMetadata.CandidatesTokenCount,
+			CachedInputTokens: decoded.UsageMetadata.CachedContentTokenCount,
+			ReasoningTokens:   decoded.UsageMetadata.ThoughtsTokenCount,
+		},
+	}, nil
 }
 
 func extractJSON(value string) (json.RawMessage, error) {

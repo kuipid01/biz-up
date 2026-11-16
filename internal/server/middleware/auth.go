@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"context"
+	"fmt"
 	"strings"
 
 	"github.com/gofiber/fiber/v3"
@@ -20,6 +21,10 @@ type BusinessAuthorizer interface {
 
 type BusinessAdminAuthorizer interface {
 	CanManage(context.Context, uuid.UUID, uuid.UUID) (bool, error)
+}
+
+type BusinessPermissionAuthorizer interface {
+	CanUse(context.Context, uuid.UUID, uuid.UUID, string) (bool, error)
 }
 
 func Authenticate(authenticator Authenticator) fiber.Handler {
@@ -57,6 +62,36 @@ func RequireBusinessMembership(authorizer BusinessAuthorizer) fiber.Handler {
 			return apperrors.NotFound(nil)
 		}
 		c.Locals("business_id", businessID)
+		return c.Next()
+	}
+}
+
+// RequireBusinessPermission gates a workspace area using the member's stored
+// permissions. Routes without a mapped area stay available to every member.
+func RequireBusinessPermission(
+	authorizer BusinessPermissionAuthorizer,
+	permissionFor func(method, path string) string,
+) fiber.Handler {
+	return func(c fiber.Ctx) error {
+		userID, ok := c.Locals("user_id").(uuid.UUID)
+		if !ok {
+			return apperrors.Unauthenticated(nil)
+		}
+		businessID, err := uuid.Parse(c.Params("businessID"))
+		if err != nil {
+			return apperrors.NotFound(err)
+		}
+		permission := permissionFor(c.Method(), c.Path())
+		if permission == "" {
+			return c.Next()
+		}
+		allowed, err := authorizer.CanUse(c.Context(), userID, businessID, permission)
+		if err != nil {
+			return err
+		}
+		if !allowed {
+			return apperrors.Forbidden(fmt.Errorf("your role does not include access to %s", permission))
+		}
 		return c.Next()
 	}
 }

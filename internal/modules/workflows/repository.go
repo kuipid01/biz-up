@@ -307,6 +307,21 @@ func (r *Repository) SetProviderConnection(ctx context.Context, businessID uuid.
 	return p, nil
 }
 
+// MergeProviderConfigValue updates one config key without replacing the
+// credentials or setup values another request may have just written.
+func (r *Repository) MergeProviderConfigValue(ctx context.Context, businessID uuid.UUID, slug, key string, value any) error {
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return fmt.Errorf("encode provider config value: %w", err)
+	}
+	if err := r.db.WithContext(ctx).Model(&Provider{}).
+		Where("business_id = ? AND slug = ?", businessID, slug).
+		Update("config", gorm.Expr("COALESCE(config, '{}'::jsonb) || jsonb_build_object(?, ?::jsonb)", key, string(encoded))).Error; err != nil {
+		return fmt.Errorf("update provider config: %w", err)
+	}
+	return nil
+}
+
 func (r *Repository) GetProvider(ctx context.Context, businessID uuid.UUID, slug string) (*Provider, error) {
 	var p Provider
 	if err := r.db.WithContext(ctx).

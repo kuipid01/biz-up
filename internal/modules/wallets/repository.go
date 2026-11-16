@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -24,8 +25,8 @@ func (r *Repository) DB() *gorm.DB { return r.db }
 func (r *Repository) DefaultCurrency() string { return "NGN" }
 
 func (r *Repository) EnsureWallet(ctx context.Context, businessID uuid.UUID, currency string) (*Wallet, error) {
-	if currency == "" {
-		currency = "NGN"
+	if strings.TrimSpace(currency) == "" {
+		currency = r.BusinessCurrency(ctx, businessID)
 	}
 	var wallet Wallet
 	err := r.db.WithContext(ctx).
@@ -37,12 +38,19 @@ func (r *Repository) EnsureWallet(ctx context.Context, businessID uuid.UUID, cur
 	return &wallet, nil
 }
 
-func (r *Repository) ListTransactions(ctx context.Context, businessID uuid.UUID, limit, offset int) ([]Transaction, int64, error) {
+func (r *Repository) ListTransactions(ctx context.Context, businessID uuid.UUID, limit, offset int, search, kind string) ([]Transaction, int64, error) {
 	if limit <= 0 || limit > 100 {
 		limit = 50
 	}
 	var total int64
 	query := r.db.WithContext(ctx).Model(&Transaction{}).Where("business_id = ?", businessID)
+	if term := strings.TrimSpace(search); term != "" {
+		pattern := "%" + term + "%"
+		query = query.Where("reference ILIKE ? OR description ILIKE ? OR kind ILIKE ?", pattern, pattern, pattern)
+	}
+	if value := strings.TrimSpace(kind); value != "" && value != "all" {
+		query = query.Where("kind = ?", value)
+	}
 	if err := query.Count(&total).Error; err != nil {
 		return nil, 0, fmt.Errorf("count wallet transactions: %w", err)
 	}
@@ -51,6 +59,20 @@ func (r *Repository) ListTransactions(ctx context.Context, businessID uuid.UUID,
 		return nil, 0, fmt.Errorf("list wallet transactions: %w", err)
 	}
 	return rows, total, nil
+}
+
+func (r *Repository) TransactionStats(ctx context.Context, businessID uuid.UUID) (TransactionStats, error) {
+	var stats TransactionStats
+	err := r.db.WithContext(ctx).Model(&Transaction{}).
+		Select(`COALESCE(SUM(CASE WHEN direction = 'credit' THEN amount_minor ELSE 0 END), 0) AS total_added_minor,
+			COALESCE(SUM(CASE WHEN direction = 'debit' THEN amount_minor ELSE 0 END), 0) AS total_spent_minor,
+			COALESCE(SUM(CASE WHEN kind = 'delivery_charge' THEN 1 ELSE 0 END), 0) AS delivery_count`).
+		Where("business_id = ? AND status = 'completed'", businessID).
+		Scan(&stats).Error
+	if err != nil {
+		return stats, fmt.Errorf("wallet transaction stats: %w", err)
+	}
+	return stats, nil
 }
 
 func (r *Repository) TransactionByReference(ctx context.Context, reference string) (*Transaction, error) {
@@ -200,7 +222,7 @@ func (r *Repository) Debit(ctx context.Context, businessID uuid.UUID, amountMino
 		} else if err != gorm.ErrRecordNotFound {
 			return fmt.Errorf("check transaction reference: %w", err)
 		}
-		if wallet.BalanceMinor < amountMinor {
+		if wallet.BalanceMinor-wallet.ReservedMinor < amountMinor {
 			return ErrInsufficientBalance
 		}
 		balance := wallet.BalanceMinor - amountMinor
@@ -286,7 +308,13 @@ func lockWallet(tx *gorm.DB, businessID uuid.UUID) (*Wallet, error) {
 	err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
 		Where("business_id = ?", businessID).First(&wallet).Error
 	if err == gorm.ErrRecordNotFound {
-		wallet = Wallet{BusinessID: businessID, Currency: "NGN", BalanceMinor: 0, Version: 1}
+		var business struct{ Currency string }
+		_ = tx.Table("businesses").Select("currency").Where("id = ?", businessID).Scan(&business).Error
+		currency := strings.ToUpper(strings.TrimSpace(business.Currency))
+		if currency == "" {
+			currency = "NGN"
+		}
+		wallet = Wallet{BusinessID: businessID, Currency: currency, BalanceMinor: 0, Version: 1}
 		if err := tx.Create(&wallet).Error; err != nil {
 			return nil, fmt.Errorf("create wallet: %w", err)
 		}

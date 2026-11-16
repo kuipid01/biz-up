@@ -29,6 +29,10 @@ const (
 
 type InboundHook func(ctx context.Context, msg *NormalizedInboundMessage) error
 
+// DeliveryUsageHook is called once a provider confirms an outbound message was
+// delivered. Billing decides whether that delivery is billable.
+type DeliveryUsageHook func(ctx context.Context, delivery *models.ChannelMessageDelivery, occurredAt time.Time) error
+
 type Repository interface {
 	CreateConnection(ctx context.Context, connection *models.ChannelConnection) error
 	UpdateConnection(ctx context.Context, connection *models.ChannelConnection) error
@@ -45,6 +49,7 @@ type Repository interface {
 	CreateWebhookEvent(ctx context.Context, event *models.ChannelWebhookEvent) error
 	CreateDelivery(ctx context.Context, delivery *models.ChannelMessageDelivery) error
 	UpdateDeliveryStatusByProviderID(ctx context.Context, connectionID uuid.UUID, providerMessageID string, status models.ChannelMessageDeliveryStatus, lastError string) error
+	DeliveryByProviderID(ctx context.Context, connectionID uuid.UUID, providerMessageID string) (*models.ChannelMessageDelivery, error)
 	FindWebhookEventByProviderID(ctx context.Context, connectionID uuid.UUID, providerMessageID string) (*models.ChannelWebhookEvent, error)
 }
 
@@ -53,6 +58,7 @@ type Service struct {
 	twilioClient               *twilio.Client
 	metaClient                 *meta.Client
 	inboundHook                InboundHook
+	deliveryUsageHook          DeliveryUsageHook
 	managedTwilioAccountSID    string
 	managedTwilioAuthToken     string
 	managedWhatsAppNumber      string
@@ -95,6 +101,8 @@ func NewServiceWithClients(repository Repository, twilioClient *twilio.Client, m
 		now:          time.Now,
 	}
 }
+
+func (s *Service) SetDeliveryUsageHook(hook DeliveryUsageHook) { s.deliveryUsageHook = hook }
 
 func (s *Service) SetInboundHook(hook InboundHook) {
 	s.inboundHook = hook
@@ -431,6 +439,18 @@ func (s *Service) ProvisionManagedNumber(ctx context.Context, businessID uuid.UU
 }
 
 // SendMessage sends an outbound WhatsApp text or media message through Twilio or BizUp Managed.
+func normalizeWhatsAppCategory(req SendMessageRequest) string {
+	category := strings.ToLower(strings.TrimSpace(req.MessageCategory))
+	switch category {
+	case "marketing", "utility", "authentication", "service":
+		return category
+	}
+	if strings.TrimSpace(req.TemplateName) != "" {
+		return "utility"
+	}
+	return "service"
+}
+
 func (s *Service) SendMessage(ctx context.Context, req SendMessageRequest) (*models.ChannelMessageDelivery, error) {
 	if req.ConnectionID == uuid.Nil {
 		return nil, apperrors.Invalid(fmt.Errorf("connection_id is required"))
@@ -510,6 +530,7 @@ func (s *Service) SendMessage(ctx context.Context, req SendMessageRequest) (*mod
 		MediaURL:          strings.TrimSpace(req.MediaURL),
 		Caption:           strings.TrimSpace(req.Caption),
 		ProviderMessageID: providerMessageID,
+		MessageCategory:   normalizeWhatsAppCategory(req),
 		Status:            models.ChannelMessageDeliveryStatusSent,
 	}
 
@@ -843,6 +864,18 @@ func (r *GormRepository) ByPhoneNumberID(ctx context.Context, phoneNumberID stri
 		return nil, fmt.Errorf("load connection by phone number id: %w", err)
 	}
 	return &connection, nil
+}
+
+func (r *GormRepository) DeliveryByProviderID(ctx context.Context, connectionID uuid.UUID, providerMessageID string) (*models.ChannelMessageDelivery, error) {
+	var delivery models.ChannelMessageDelivery
+	err := r.db.WithContext(ctx).Where("connection_id = ? AND provider_message_id = ?", connectionID, providerMessageID).First(&delivery).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("load delivery: %w", err)
+	}
+	return &delivery, nil
 }
 
 func (r *GormRepository) UpdateDeliveryStatusByProviderID(ctx context.Context, connectionID uuid.UUID, providerMessageID string, status models.ChannelMessageDeliveryStatus, lastError string) error {

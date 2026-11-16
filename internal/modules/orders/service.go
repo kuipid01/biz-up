@@ -150,6 +150,13 @@ func (s *Service) ListOrders(ctx context.Context, businessID uuid.UUID, filter O
 	return s.repo.ListOrders(ctx, businessID, filter)
 }
 
+func (s *Service) OrderStats(ctx context.Context, businessID uuid.UUID) (OrderListStats, error) {
+	if businessID == uuid.Nil {
+		return OrderListStats{}, apperrors.Invalid(fmt.Errorf("business_id is required"))
+	}
+	return s.repo.OrderStats(ctx, businessID)
+}
+
 func (s *Service) GetOrder(ctx context.Context, businessID, orderID uuid.UUID) (*Order, error) {
 	if businessID == uuid.Nil || orderID == uuid.Nil {
 		return nil, apperrors.Invalid(fmt.Errorf("business_id and order_id are required"))

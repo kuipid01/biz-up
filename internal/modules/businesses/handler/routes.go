@@ -10,6 +10,7 @@ func RegisterRoutes(
 ) {
 	router.Post("/", handler.Create)
 	router.Get("/", handler.GetAll)
+	router.Get("/workspace-limit", handler.WorkspaceLimit)
 	router.Get("/:businessID", requireBusinessMembership, handler.Get)
 	router.Patch("/:businessID", requireBusinessAdmin, handler.Update)
 	router.Delete("/:businessID", requireBusinessAdmin, handler.Delete)

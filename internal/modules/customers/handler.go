@@ -63,7 +63,7 @@ func (h *Handler) ListCustomers(c fiber.Ctx) error {
 	limit, _ := strconv.Atoi(c.Query("limit", "10"))
 	offset, _ := strconv.Atoi(c.Query("offset", "0"))
 
-	customers, total, err := h.service.ListCustomers(c.Context(), businessID, limit, offset)
+	customers, total, err := h.service.ListCustomers(c.Context(), businessID, limit, offset, c.Query("search"))
 	if err != nil {
 		return err
 	}

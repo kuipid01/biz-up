@@ -1,0 +1,199 @@
+package billing
+
+import (
+	"context"
+	"fmt"
+	"math/big"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+
+	apperrors "github.com/kuipid01/bizup/internal/platform/errors"
+)
+
+type CountryPricingOption struct {
+	Code     string `json:"code"`
+	Name     string `json:"name"`
+	Currency string `json:"currency"`
+}
+
+type LocalizedPlan struct {
+	ID              string            `json:"id"`
+	Name            string            `json:"name"`
+	Slug            string            `json:"slug"`
+	Description     string            `json:"description"`
+	BillingInterval string            `json:"billing_interval"`
+	Currency        string            `json:"currency"`
+	PriceMinor      int64             `json:"price_minor"`
+	BaseCurrency    string            `json:"base_currency"`
+	BasePriceMinor  int64             `json:"base_price_minor"`
+	CountryCode     string            `json:"country_code"`
+	Active          bool              `json:"active"`
+	Entitlements    []PlanEntitlement `json:"entitlements,omitempty"`
+}
+
+type LocalizedPricing struct {
+	Country          string                 `json:"country"`
+	CountryName      string                 `json:"country_name"`
+	Currency         string                 `json:"currency"`
+	GDPPerCapitaUSD  float64                `json:"gdp_per_capita_usd"`
+	GDPMultiplierBPS int64                  `json:"gdp_multiplier_bps"`
+	Plans            []LocalizedPlan        `json:"plans"`
+	Countries        []CountryPricingOption `json:"countries"`
+}
+
+// gdpMultiplierBPS prices richer markets above the NGN base and poorer markets
+// below it. Nigeria's $1,620 GDP per capita is the base; every $1,000 difference
+// moves the price by 5 percentage points, capped between 0.85x and 1.60x.
+func gdpMultiplierBPS(gdpPerCapitaUSD float64) int64 {
+	if gdpPerCapitaUSD <= 0 {
+		return 10_000
+	}
+	bps := 10_000 + (gdpPerCapitaUSD-1_620)*0.5
+	if bps < 8_500 {
+		bps = 8_500
+	}
+	if bps > 16_000 {
+		bps = 16_000
+	}
+	return int64(bps + 0.5)
+}
+
+func pow10Int64(exponent int) *big.Int {
+	return new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(exponent)), nil)
+}
+
+// convertMinor converts between currencies using the stored NGN-per-base rate.
+func convertMinor(amountMinor int64, fromCurrency, toCurrency string, rateNanos int64) (int64, error) {
+	fromCurrency = strings.ToUpper(strings.TrimSpace(fromCurrency))
+	toCurrency = strings.ToUpper(strings.TrimSpace(toCurrency))
+	if amountMinor == 0 {
+		return 0, nil
+	}
+	if fromCurrency == toCurrency {
+		return amountMinor, nil
+	}
+	if fromCurrency != "NGN" || toCurrency == "NGN" {
+		return 0, fmt.Errorf("unsupported plan conversion from %s to %s", fromCurrency, toCurrency)
+	}
+	if rateNanos <= 0 {
+		return 0, fmt.Errorf("missing FX rate for %s", toCurrency)
+	}
+	fromExponent := currencyExponent(fromCurrency)
+	toExponent := currencyExponent(toCurrency)
+	numerator := new(big.Int).Mul(big.NewInt(amountMinor), pow10Int64(toExponent+9))
+	denominator := new(big.Int).Mul(pow10Int64(fromExponent), big.NewInt(rateNanos))
+	quotient, remainder := new(big.Int).QuoRem(numerator, denominator, new(big.Int))
+	if new(big.Int).Mul(remainder, big.NewInt(2)).Cmp(denominator) >= 0 {
+		quotient.Add(quotient, big.NewInt(1))
+	}
+	if !quotient.IsInt64() {
+		return 0, fmt.Errorf("localized plan price is too large")
+	}
+	return quotient.Int64(), nil
+}
+
+func roundPriceMinor(amount int64) int64 {
+	const step = 100
+	if amount <= 0 {
+		return 0
+	}
+	remainder := amount % step
+	rounded := amount - remainder
+	if remainder >= step/2 {
+		rounded += step
+	}
+	if rounded < step {
+		return step
+	}
+	return rounded
+}
+
+func (s *Service) LocalizedPlansForBusiness(ctx context.Context, businessID uuid.UUID) ([]LocalizedPlan, string, error) {
+	country, err := s.repo.BusinessCountry(ctx, businessID)
+	if err != nil {
+		return nil, "", err
+	}
+	pricing, err := s.LocalizedPlans(ctx, country)
+	if err != nil {
+		return nil, "", err
+	}
+	return pricing.Plans, pricing.Country, nil
+}
+
+func (s *Service) localizedPlanForBusiness(ctx context.Context, businessID, planID uuid.UUID) (*LocalizedPlan, error) {
+	plans, _, err := s.LocalizedPlansForBusiness(ctx, businessID)
+	if err != nil {
+		return nil, err
+	}
+	for i := range plans {
+		if plans[i].ID == planID.String() {
+			return &plans[i], nil
+		}
+	}
+	return nil, apperrors.NotFound(fmt.Errorf("subscription plan not found"))
+}
+
+func (s *Service) LocalizedPlans(ctx context.Context, requestedCountry string) (*LocalizedPricing, error) {
+	profiles, err := s.repo.CountryPricingProfiles(ctx, true)
+	if err != nil {
+		return nil, err
+	}
+	if len(profiles) == 0 {
+		return nil, fmt.Errorf("no country pricing profiles configured")
+	}
+	byCode := make(map[string]CountryPricingProfile, len(profiles))
+	countries := make([]CountryPricingOption, 0, len(profiles))
+	for _, profile := range profiles {
+		byCode[profile.CountryCode] = profile
+		countries = append(countries, CountryPricingOption{
+			Code: profile.CountryCode, Name: profile.CountryName, Currency: profile.Currency,
+		})
+	}
+	requestedCountry = strings.ToUpper(strings.TrimSpace(requestedCountry))
+	profile, ok := byCode[requestedCountry]
+	if !ok {
+		profile, ok = byCode["US"]
+	}
+	if !ok {
+		profile = profiles[0]
+	}
+
+	plans, err := s.repo.ListPlans(ctx, true)
+	if err != nil {
+		return nil, err
+	}
+	fxRate := int64(1_000_000_000)
+	if profile.Currency != "NGN" {
+		fx, err := s.repo.FXRateFor(ctx, profile.Currency, time.Now().UTC())
+		if err != nil {
+			return nil, fmt.Errorf("load FX rate for %s: %w", profile.Currency, err)
+		}
+		fxRate = fx.RateNanos
+	}
+	multiplier := gdpMultiplierBPS(profile.GDPPerCapitaUSD)
+	localized := make([]LocalizedPlan, 0, len(plans))
+	for _, plan := range plans {
+		baseMinor := plan.PriceMinor
+		if strings.ToUpper(plan.Currency) != "NGN" {
+			return nil, fmt.Errorf("plan %s uses unsupported base currency %s", plan.Slug, plan.Currency)
+		}
+		adjustedNGN := roundPriceMinor(baseMinor * multiplier / 10_000)
+		priceMinor, err := convertMinor(adjustedNGN, "NGN", profile.Currency, fxRate)
+		if err != nil {
+			return nil, err
+		}
+		localized = append(localized, LocalizedPlan{
+			ID: plan.ID.String(), Name: plan.Name, Slug: plan.Slug, Description: plan.Description,
+			BillingInterval: plan.BillingInterval, Currency: profile.Currency,
+			PriceMinor: roundPriceMinor(priceMinor), BaseCurrency: plan.Currency, BasePriceMinor: baseMinor,
+			CountryCode: profile.CountryCode, Active: plan.Active, Entitlements: plan.Entitlements,
+		})
+	}
+	return &LocalizedPricing{
+		Country: profile.CountryCode, CountryName: profile.CountryName, Currency: profile.Currency,
+		GDPPerCapitaUSD: profile.GDPPerCapitaUSD, GDPMultiplierBPS: multiplier,
+		Plans: localized, Countries: countries,
+	}, nil
+}

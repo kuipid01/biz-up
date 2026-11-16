@@ -46,6 +46,7 @@ type mappingRequest struct {
 	PriceColumn       string            `json:"price_column"`
 	BarcodeColumn     string            `json:"barcode_column"`
 	GroupColumn       string            `json:"group_column"`
+	CategoryColumn    string            `json:"category_column"`
 	AttributeColumns  map[string]string `json:"attribute_columns"`
 	OptionColumns     map[string]string `json:"option_columns"`
 }
@@ -103,6 +104,7 @@ func (handler *Handler) StageCSV(c fiber.Ctx) error {
 			PriceColumn:       request.PriceColumn,
 			BarcodeColumn:     request.BarcodeColumn,
 			GroupColumn:       request.GroupColumn,
+			CategoryColumn:    request.CategoryColumn,
 			AttributeColumns:  request.AttributeColumns,
 			OptionColumns:     request.OptionColumns,
 		},

@@ -133,7 +133,7 @@ func (s *Service) ActivateProvider(ctx context.Context, businessID uuid.UUID, sl
 
 // ProviderSetupOptions lists the addresses, categories and parcels saved on the
 // provider account so the merchant can pick from them instead of typing codes.
-func (s *Service) ProviderSetupOptions(ctx context.Context, businessID uuid.UUID, slug string) (*ProviderSetup, error) {
+func (s *Service) ProviderSetupOptions(ctx context.Context, businessID uuid.UUID, slug string, refresh bool) (*ProviderSetup, error) {
 	slug = strings.ToLower(strings.TrimSpace(slug))
 	name := providerNames[slug]
 	if name == "" {
@@ -147,10 +147,30 @@ func (s *Service) ProviderSetupOptions(ctx context.Context, businessID uuid.UUID
 	if err != nil {
 		return nil, apperrors.Invalid(err)
 	}
+
+	cached, hasCache := readProviderSetupCache(*provider)
+	// Serve the last good lists immediately. Stale data is refreshed in the
+	// background so opening the setup sheet never waits on a slow carrier.
+	if hasCache && !refresh {
+		if time.Since(cached.SavedAt) >= providerSetupRefreshAfter {
+			s.refreshProviderSetup(ctx, businessID, slug, *provider, cached)
+		}
+		setup := cached.setup()
+		return &setup, nil
+	}
+
 	setup, err := discoverer.Discover(ctx)
 	if err != nil {
 		return nil, classifiedOrUnavailable(fmt.Errorf("could not read %s setup options: %w", slug, err))
 	}
+	// A manual refresh replaces the cache with what the carrier returned now;
+	// only the background refresh keeps old parcels around when that one call
+	// fails. This is what makes "Refresh" mean discard and re-read.
+	previous := cached
+	if refresh {
+		previous = cachedProviderSetup{}
+	}
+	s.saveProviderSetupCache(ctx, businessID, slug, previous, setup)
 	return &setup, nil
 }
 

@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"time"
 
+	"github.com/google/uuid"
 	"github.com/kuipid01/bizup/internal/platform/ai"
 	apperrors "github.com/kuipid01/bizup/internal/platform/errors"
 )
@@ -45,6 +47,13 @@ type ProductDraftInput struct {
 // structured-output provider.
 type Drafter struct {
 	provider ai.Provider
+	meter    AIUsageMeter
+}
+
+// AIUsageMeter records real provider usage against the merchant's billing
+// account. It is optional so tests and deployments without billing still work.
+type AIUsageMeter interface {
+	RecordAIUsage(ctx context.Context, businessID uuid.UUID, response ai.Response, occurredAt time.Time) error
 }
 
 // NewDrafter creates a product drafter. A nil provider becomes unavailable.
@@ -55,8 +64,14 @@ func NewDrafter(provider ai.Provider) *Drafter {
 	return &Drafter{provider: provider}
 }
 
+func (d *Drafter) SetUsageMeter(meter AIUsageMeter) { d.meter = meter }
+
 // Draft generates and normalizes a product draft.
 func (d *Drafter) Draft(ctx context.Context, input ProductDraftInput) (ProductDraft, error) {
+	return d.DraftForBusiness(ctx, uuid.Nil, input)
+}
+
+func (d *Drafter) DraftForBusiness(ctx context.Context, businessID uuid.UUID, input ProductDraftInput) (ProductDraft, error) {
 	prompt := strings.TrimSpace(input.Prompt)
 	if prompt == "" {
 		return ProductDraft{}, apperrors.Invalid(fmt.Errorf("prompt is required"))
@@ -85,6 +100,11 @@ func (d *Drafter) Draft(ctx context.Context, input ProductDraftInput) (ProductDr
 			return ProductDraft{}, apperrors.Unavailable(err)
 		}
 		return ProductDraft{}, apperrors.Unavailable(fmt.Errorf("generate product draft: %w", err))
+	}
+	if d.meter != nil && businessID != uuid.Nil {
+		if err := d.meter.RecordAIUsage(ctx, businessID, response, time.Now().UTC()); err != nil {
+			return ProductDraft{}, err
+		}
 	}
 
 	var payload ProductDraft

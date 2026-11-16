@@ -37,8 +37,15 @@ type UpdateOrderDTO struct {
 type OrderListFilter struct {
 	Limit         int
 	Offset        int
+	Search        string
 	OrderStatus   string
 	PaymentStatus string
 	CustomerID    *uuid.UUID
 }
 
+type OrderListStats struct {
+	Total          int64 `json:"total"`
+	PendingPayment int64 `json:"pending_payment"`
+	Paid           int64 `json:"paid"`
+	TotalValue     int64 `json:"total_value"`
+}

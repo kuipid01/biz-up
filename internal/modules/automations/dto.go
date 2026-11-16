@@ -63,7 +63,6 @@ type PaymentConfigResponse struct {
 	CODEnabled                  bool           `json:"cod_enabled"`
 	CODRules                    map[string]any `json:"cod_rules"`
 	PayConnectConnected         bool           `json:"payconnect_connected"`
-	PayConnectKeyLast4          string         `json:"payconnect_key_last4,omitempty"`
 	PayConnectBaseURL           string         `json:"payconnect_base_url,omitempty"`
 	PayConnectPreferredProvider string         `json:"payconnect_preferred_provider,omitempty"`
 }
@@ -75,11 +74,14 @@ type PayConnectProvider struct {
 	Name            string `json:"name"`
 	DefaultCurrency string `json:"default_currency,omitempty"`
 	Connected       bool   `json:"connected"`
+	LiveConnected   bool   `json:"live_connected"`
+	TestConnected   bool   `json:"test_connected"`
 }
 
 type PayConnectProvidersResponse struct {
 	Providers         []PayConnectProvider `json:"providers"`
 	PreferredProvider string               `json:"preferred_provider,omitempty"`
+	HasLiveProvider   bool                 `json:"has_live_provider"`
 }
 
 type ResolveBankAccountInput struct {

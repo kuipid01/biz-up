@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/google/uuid"
 	"gorm.io/gorm"
@@ -47,6 +48,16 @@ func (r *Repository) ListOrders(ctx context.Context, businessID uuid.UUID, filte
 	if filter.CustomerID != nil && *filter.CustomerID != uuid.Nil {
 		query = query.Where("customer_id = ?", *filter.CustomerID)
 	}
+	if search := strings.TrimSpace(filter.Search); search != "" {
+		pattern := "%" + search + "%"
+		query = query.Where(`order_number ILIKE ? OR customer_id IN (
+			SELECT id FROM customers WHERE business_id = ? AND (
+				first_name ILIKE ? OR last_name ILIKE ? OR (first_name || ' ' || last_name) ILIKE ? OR email ILIKE ? OR phone ILIKE ?
+			)
+		) OR EXISTS (
+			SELECT 1 FROM order_items WHERE order_items.order_id = orders.id AND order_items.product_name ILIKE ?
+		)`, pattern, businessID, pattern, pattern, pattern, pattern, pattern, pattern)
+	}
 
 	if err := query.Count(&total).Error; err != nil {
 		return nil, 0, fmt.Errorf("count orders: %w", err)
@@ -69,6 +80,20 @@ func (r *Repository) ListOrders(ctx context.Context, businessID uuid.UUID, filte
 		return nil, 0, fmt.Errorf("list orders: %w", err)
 	}
 	return orders, total, nil
+}
+
+func (r *Repository) OrderStats(ctx context.Context, businessID uuid.UUID) (OrderListStats, error) {
+	var stats OrderListStats
+	err := r.db.WithContext(ctx).Model(&Order{}).
+		Select(`COUNT(*) AS total,
+			COALESCE(SUM(CASE WHEN payment_status = 'pending' THEN 1 ELSE 0 END), 0) AS pending_payment,
+			COALESCE(SUM(CASE WHEN payment_status = 'paid' THEN 1 ELSE 0 END), 0) AS paid,
+			COALESCE(SUM(total), 0) AS total_value`).
+		Where("business_id = ?", businessID).Scan(&stats).Error
+	if err != nil {
+		return stats, fmt.Errorf("order stats: %w", err)
+	}
+	return stats, nil
 }
 
 func (r *Repository) GetOrderByID(ctx context.Context, businessID, orderID uuid.UUID) (*Order, error) {
@@ -132,4 +157,3 @@ func (r *Repository) GetOrderByReferenceOrNumber(ctx context.Context, businessID
 	}
 	return &order, nil
 }
-

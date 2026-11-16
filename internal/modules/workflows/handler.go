@@ -410,7 +410,7 @@ func (h *Handler) ProviderSetupOptions(c fiber.Ctx) error {
 	if err != nil {
 		return err
 	}
-	setup, err := h.service.ProviderSetupOptions(c.Context(), businessID, c.Params("slug"))
+	setup, err := h.service.ProviderSetupOptions(c.Context(), businessID, c.Params("slug"), c.Query("refresh") == "true")
 	if err != nil {
 		return mapError(err)
 	}

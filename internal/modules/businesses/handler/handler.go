@@ -118,6 +118,18 @@ func businessResponse(business *models.Business) dto.BusinessResponse {
 	}
 }
 
+func (handler *Handler) WorkspaceLimit(c fiber.Ctx) error {
+	userID, ok := c.Locals("user_id").(uuid.UUID)
+	if !ok {
+		return apperrors.Unauthenticated(nil)
+	}
+	allowance, err := handler.service.WorkspaceAllowance(c.Context(), userID)
+	if err != nil {
+		return err
+	}
+	return c.JSON(allowance)
+}
+
 func (handler *Handler) Create(c fiber.Ctx) error {
 	userID, ok := c.Locals("user_id").(uuid.UUID)
 	if !ok {

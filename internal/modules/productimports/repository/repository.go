@@ -53,6 +53,22 @@ func (repository *Repository) CreateImport(
 	})
 }
 
+// BusinessCurrency returns the currency used to interpret imported prices.
+func (repository *Repository) BusinessCurrency(ctx context.Context, businessID uuid.UUID) (string, error) {
+	var business models.Business
+	err := repository.db.WithContext(ctx).
+		Select("currency").
+		Where("id = ?", businessID).
+		First(&business).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return "", apperrors.NotFound(fmt.Errorf("business not found"))
+		}
+		return "", fmt.Errorf("load business currency: %w", err)
+	}
+	return business.Currency, nil
+}
+
 // ImportByID returns a business-owned import with rows ordered as in the
 // uploaded file, hiding imports belonging to other businesses.
 func (repository *Repository) ImportByID(
@@ -211,6 +227,14 @@ func (repository *Repository) CommitRows(
 					ImportRowID:  &rowID,
 				},
 				{
+					ProductID:    &productID,
+					FieldKey:     "extra_data",
+					Source:       "csv_import",
+					NewValue:     product.ExtraData,
+					ReviewStatus: "not_required",
+					ImportRowID:  &rowID,
+				},
+				{
 					ProductVariantID: &variantID,
 					FieldKey:         "sku",
 					Source:           "csv_import",
@@ -223,6 +247,14 @@ func (repository *Repository) CommitRows(
 					FieldKey:         "normal_price_minor",
 					Source:           "csv_import",
 					NewValue:         jsonValue(variant.NormalPriceMinor),
+					ReviewStatus:     "not_required",
+					ImportRowID:      &rowID,
+				},
+				{
+					ProductVariantID: &variantID,
+					FieldKey:         "extra_data",
+					Source:           "csv_import",
+					NewValue:         variant.ExtraData,
 					ReviewStatus:     "not_required",
 					ImportRowID:      &rowID,
 				},

@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -44,6 +45,35 @@ func (repository *Repository) ActiveMembership(
 		return false, fmt.Errorf("check business membership: %w", err)
 	}
 	return count != 0, nil
+}
+
+// MemberAccess returns the active member's role and explicit permissions so
+// route middleware can enforce the access configured for that person.
+func (repository *Repository) MemberAccess(
+	ctx context.Context,
+	userID, businessID uuid.UUID,
+) (models.BusinessRole, []string, error) {
+	var member models.BusinessMember
+	err := repository.db.WithContext(ctx).
+		Joins("JOIN businesses ON businesses.id = business_members.business_id AND businesses.deleted_at IS NULL").
+		Where(
+			"business_members.user_id = ? AND business_members.business_id = ? "+
+				"AND business_members.status = ? AND business_members.joined_at IS NOT NULL "+
+				"AND businesses.status = ?",
+			userID, businessID, models.MembershipStatusActive, models.BusinessStatusActive,
+		).
+		First(&member).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return "", nil, apperrors.NotFound(fmt.Errorf("business not found"))
+		}
+		return "", nil, fmt.Errorf("load business member access: %w", err)
+	}
+	var permissions []string
+	if len(member.Permissions) > 0 {
+		_ = json.Unmarshal(member.Permissions, &permissions)
+	}
+	return member.Role, permissions, nil
 }
 
 func (repository *Repository) CanManage(
@@ -151,6 +181,27 @@ func (repository *Repository) DeleteBusiness(ctx context.Context, businessID uui
 		return apperrors.NotFound(fmt.Errorf("business not found"))
 	}
 	return nil
+}
+
+func (repository *Repository) CountOwned(ctx context.Context, userID uuid.UUID) (int64, error) {
+	var count int64
+	err := repository.db.WithContext(ctx).
+		Model(&models.BusinessMember{}).
+		Joins("JOIN businesses ON businesses.id = business_members.business_id AND businesses.deleted_at IS NULL").
+		Where(
+			"business_members.user_id = ? AND business_members.role = ? "+
+				"AND business_members.status = ? AND business_members.joined_at IS NOT NULL "+
+				"AND businesses.status = ?",
+			userID,
+			models.BusinessRoleOwner,
+			models.MembershipStatusActive,
+			models.BusinessStatusActive,
+		).
+		Count(&count).Error
+	if err != nil {
+		return 0, fmt.Errorf("count owned workspaces: %w", err)
+	}
+	return count, nil
 }
 
 // CreateOwned persists a business, its default hard pricing limits, and the

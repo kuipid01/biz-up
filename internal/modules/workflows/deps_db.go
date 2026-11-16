@@ -16,6 +16,7 @@ import (
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 
+	"github.com/kuipid01/bizup/internal/modules/billing"
 	"github.com/kuipid01/bizup/internal/modules/wallets"
 	apperrors "github.com/kuipid01/bizup/internal/platform/errors"
 )
@@ -31,6 +32,7 @@ type DBDeps struct {
 	db       *gorm.DB
 	notifier Notifier
 	wallets  *wallets.Service
+	billing  *billing.Service
 }
 
 func NewDBDeps(db *gorm.DB, notifier Notifier, walletServices ...*wallets.Service) *DBDeps {
@@ -40,6 +42,8 @@ func NewDBDeps(db *gorm.DB, notifier Notifier, walletServices ...*wallets.Servic
 	}
 	return deps
 }
+
+func (d *DBDeps) SetBilling(service *billing.Service) { d.billing = service }
 
 func (d *DBDeps) FindRider(ctx context.Context, businessID uuid.UUID, zone string) (*Rider, error) {
 	var riders []Rider
@@ -74,29 +78,60 @@ func (d *DBDeps) RequestQuote(ctx context.Context, businessID uuid.UUID, zone st
 		return nil, err
 	}
 	if len(providers) == 0 {
-		return nil, fmt.Errorf("no delivery provider is connected")
+		return nil, apperrors.Invalid(fmt.Errorf("no delivery provider is connected"))
 	}
 
 	var quotes []Quote
 	failures := make([]string, 0, len(providers))
+	failureErrors := make([]error, 0, len(providers))
 	for _, p := range providers {
 		adapter, err := newDeliveryAdapter(p.Slug, providerConfigMap(p), d.db)
 		if err != nil {
-			failures = append(failures, fmt.Sprintf("%s: %v", p.Slug, err))
+			failures = append(failures, providerFailureReason(p.Slug, err))
+			failureErrors = append(failureErrors, err)
 			continue
 		}
 		found, err := adapter.Quote(ctx, businessID, DeliveryQuoteRequest{Zone: zone, OrderTotalMinor: totalMinor})
 		if err != nil {
-			failures = append(failures, fmt.Sprintf("%s: %v", p.Slug, err))
+			failures = append(failures, providerFailureReason(p.Slug, err))
+			failureErrors = append(failureErrors, err)
 			continue
 		}
 		quotes = append(quotes, found...)
 	}
 	if len(quotes) == 0 {
-		return nil, fmt.Errorf("no delivery quote could be obtained (%s)", strings.Join(failures, "; "))
+		message := fmt.Sprintf("no delivery quote could be obtained (%s)", strings.Join(failures, "; "))
+		// Keep a provider rejection (bad address, no courier on this route) as
+		// a 4xx instead of flattening it into an opaque 503. Only a genuine
+		// provider/config failure should look like an outage.
+		if len(failureErrors) > 0 && allCallerFixable(failureErrors) {
+			return nil, apperrors.Invalid(fmt.Errorf("%s", message))
+		}
+		return nil, fmt.Errorf("%s", message)
 	}
 	sort.SliceStable(quotes, func(i, j int) bool { return quotes[i].PriceMinor < quotes[j].PriceMinor })
 	return quotes, nil
+}
+
+func providerFailureReason(slug string, err error) string {
+	message := err.Error()
+	if strings.HasPrefix(message, slug+":") {
+		return message
+	}
+	return fmt.Sprintf("%s: %s", slug, message)
+}
+
+func allCallerFixable(failures []error) bool {
+	if len(failures) == 0 {
+		return false
+	}
+	for _, failure := range failures {
+		status, ok := apperrors.HTTPStatus(failure)
+		if !ok || status < http.StatusBadRequest || status >= http.StatusInternalServerError {
+			return false
+		}
+	}
+	return true
 }
 
 func (d *DBDeps) BookDelivery(ctx context.Context, businessID uuid.UUID, quoteID string) (map[string]any, error) {
@@ -127,8 +162,19 @@ func (d *DBDeps) BookDelivery(ctx context.Context, businessID uuid.UUID, quoteID
 		if err != nil {
 			return nil, fmt.Errorf("load delivery wallet: %w", err)
 		}
-		if balance < quote.PriceMinor {
-			return nil, apperrors.Conflict(fmt.Errorf("insufficient wallet balance: the quote costs %d minor units but the wallet has %d; fund the wallet first", quote.PriceMinor, balance))
+		// The carrier cost is the provider cost and BizUp adds its configured
+		// service fee. Use the billing engine's quote when available so the
+		// pre-check matches the price that will actually be charged.
+		required := quote.PriceMinor + (quote.PriceMinor*5+99)/100
+		if d.billing != nil {
+			priced, err := d.billing.QuoteShippingBooking(ctx, businessID, quote.Provider, quoteID, quote.PriceMinor, time.Now().UTC())
+			if err != nil {
+				return nil, fmt.Errorf("price delivery booking: %w", err)
+			}
+			required = priced.MerchantChargeMinor
+		}
+		if balance < required {
+			return nil, apperrors.Conflict(fmt.Errorf("insufficient wallet balance: the quote and service fee require %d minor units but the wallet has %d; fund the wallet first", required, balance))
 		}
 	}
 
@@ -138,18 +184,24 @@ func (d *DBDeps) BookDelivery(ctx context.Context, businessID uuid.UUID, quoteID
 	}
 	booking["quote_id"] = quoteID
 
-	if d.wallets != nil {
-		charge := quote.PriceMinor
-		if fee, ok := booking["shipping_fee_minor"].(int64); ok && fee > 0 {
-			charge = fee
-		}
-		if charge > 0 {
+	charge := quote.PriceMinor
+	if fee, ok := booking["shipping_fee_minor"].(int64); ok && fee > 0 {
+		charge = fee
+	}
+	if charge > 0 {
+		bookingRef := fmt.Sprint(booking["provider_order_id"])
+		switch {
+		case d.billing != nil:
+			if err := d.billing.RecordShippingBooking(ctx, businessID, quote.Provider, bookingRef, charge, time.Now().UTC()); err != nil {
+				return nil, fmt.Errorf("delivery was booked as %s but the usage charge failed: %w", bookingRef, err)
+			}
+		case d.wallets != nil:
 			reference := fmt.Sprintf("delivery:%s:%v", quote.Provider, booking["provider_order_id"])
 			if _, err := d.wallets.ChargeDelivery(ctx, businessID, charge, reference, "Delivery booking via "+quote.Provider); err != nil {
 				return nil, fmt.Errorf("delivery was booked as %v but the wallet charge failed: %w", booking["provider_order_id"], err)
 			}
-			booking["wallet_charge_minor"] = charge
 		}
+		booking["wallet_charge_minor"] = charge
 	}
 	return booking, nil
 }

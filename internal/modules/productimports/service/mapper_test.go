@@ -77,7 +77,7 @@ func TestColumnMapperFallsBackToHeaderNames(t *testing.T) {
 	mapper := NewColumnMapper(provider)
 	suggestion, err := mapper.Suggest(context.Background(), ColumnMappingInput{
 		CategoryID: uuid.New(),
-		Headers:    []string{"Handle", "Product Name", "Description", "Variant SKU", "Variant Price", "Barcode", "Colour", "Size"},
+		Headers:    []string{"Handle", "Product Name", "Product Category", "Description", "Variant SKU", "Variant Price", "Barcode", "Colour", "Size"},
 		Attributes: []repository.SchemaAttribute{{Key: "color", ValueType: "string"}},
 	})
 	if err != nil {
@@ -89,7 +89,8 @@ func TestColumnMapperFallsBackToHeaderNames(t *testing.T) {
 	if suggestion.Mapping.TitleColumn != "Product Name" ||
 		suggestion.Mapping.SKUColumn != "Variant SKU" ||
 		suggestion.Mapping.PriceColumn != "Variant Price" ||
-		suggestion.Mapping.GroupColumn != "Handle" {
+		suggestion.Mapping.GroupColumn != "Handle" ||
+		suggestion.Mapping.CategoryColumn != "Product Category" {
 		t.Fatalf("mapping = %+v", suggestion.Mapping)
 	}
 	if suggestion.Mapping.AttributeColumns["color"] != "Colour" {

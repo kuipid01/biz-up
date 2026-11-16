@@ -27,20 +27,32 @@ const (
 
 // Wallet is a prepaid business balance in minor units.
 type Wallet struct {
-	ID                       uuid.UUID `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
-	BusinessID               uuid.UUID `gorm:"type:uuid;not null;uniqueIndex" json:"business_id"`
-	Currency                 string    `gorm:"type:varchar(3);not null;default:'NGN'" json:"currency"`
-	BalanceMinor             int64     `gorm:"not null;default:0" json:"balance_minor"`
-	LowBalanceThresholdMinor int64     `gorm:"not null;default:0" json:"low_balance_threshold_minor"`
-	Version                  int       `gorm:"not null;default:1" json:"-"`
-	CreatedAt                time.Time `gorm:"not null;default:now()" json:"created_at"`
-	UpdatedAt                time.Time `gorm:"not null;default:now()" json:"updated_at"`
+	ID                         uuid.UUID `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
+	BusinessID                 uuid.UUID `gorm:"type:uuid;not null;uniqueIndex" json:"business_id"`
+	Currency                   string    `gorm:"type:varchar(3);not null;default:'NGN'" json:"currency"`
+	BalanceMinor               int64     `gorm:"not null;default:0" json:"balance_minor"`
+	ReservedMinor              int64     `gorm:"not null;default:0" json:"reserved_minor"`
+	LowBalanceThresholdMinor   int64     `gorm:"not null;default:0" json:"low_balance_threshold_minor"`
+	AutoTopUpEnabled           bool      `gorm:"not null;default:false" json:"auto_top_up_enabled"`
+	AutoTopUpThresholdMinor    int64     `gorm:"not null;default:0" json:"auto_top_up_threshold_minor"`
+	AutoTopUpAmountMinor       int64     `gorm:"not null;default:0" json:"auto_top_up_amount_minor"`
+	AutoTopUpMonthlyLimitMinor int64     `gorm:"not null;default:0" json:"auto_top_up_monthly_limit_minor"`
+	AutoTopUpMonthSpentMinor   int64     `gorm:"not null;default:0" json:"auto_top_up_month_spent_minor"`
+	Version                    int       `gorm:"not null;default:1" json:"-"`
+	CreatedAt                  time.Time `gorm:"not null;default:now()" json:"created_at"`
+	UpdatedAt                  time.Time `gorm:"not null;default:now()" json:"updated_at"`
 }
 
 func (Wallet) TableName() string { return "business_wallets" }
 
 // Transaction is one ledger row. Pending rows are funding intents; they only
 // affect the balance once a verified Paystack payment settles them.
+type TransactionStats struct {
+	TotalAddedMinor int64 `json:"total_added_minor"`
+	TotalSpentMinor int64 `json:"total_spent_minor"`
+	DeliveryCount   int64 `json:"delivery_count"`
+}
+
 type Transaction struct {
 	ID                uuid.UUID    `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
 	WalletID          uuid.UUID    `gorm:"type:uuid;not null;index" json:"wallet_id"`

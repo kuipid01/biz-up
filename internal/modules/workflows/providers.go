@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -174,6 +175,7 @@ type ProviderSetup struct {
 	Addresses  []ProviderAddress  `json:"addresses"`
 	Categories []ProviderCategory `json:"categories"`
 	Parcels    []ProviderParcel   `json:"parcels,omitempty"`
+	Warning    string             `json:"warning,omitempty"`
 }
 
 func joinAddressParts(parts ...string) string {
@@ -721,7 +723,7 @@ func (a *shipbubbleAdapter) Quote(ctx context.Context, businessID uuid.UUID, req
 		})
 	}
 	if len(quotes) == 0 {
-		return nil, fmt.Errorf("shipbubble returned no courier rates for this delivery")
+		return nil, apperrors.Invalid(fmt.Errorf("shipbubble returned no courier rates for this delivery"))
 	}
 	sort.SliceStable(quotes, func(i, j int) bool { return quotes[i].PriceMinor < quotes[j].PriceMinor })
 	return quotes, nil
@@ -976,9 +978,6 @@ func (a *terminalAfricaAdapter) Discover(ctx context.Context) (ProviderSetup, er
 			Phone     string `json:"phone"`
 		} `json:"addresses"`
 	}
-	if err := a.do(ctx, http.MethodGet, "/addresses?perPage=100", nil, &addresses); err != nil {
-		return ProviderSetup{}, err
-	}
 	var parcels struct {
 		Parcels []struct {
 			ParcelID    string  `json:"parcel_id"`
@@ -988,13 +987,34 @@ func (a *terminalAfricaAdapter) Discover(ctx context.Context) (ProviderSetup, er
 			WeightUnit  string  `json:"weight_unit"`
 		} `json:"parcels"`
 	}
-	if err := a.do(ctx, http.MethodGet, "/parcels?perPage=100", nil, &parcels); err != nil {
-		return ProviderSetup{}, err
+
+	// Fetch both lists together. Terminal Africa can take a long time on the
+	// parcels list; a slow parcels call must not hide the pickup addresses the
+	// merchant can already use.
+	discoveryCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	var wg sync.WaitGroup
+	var addressesErr, parcelsErr error
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		addressesErr = a.do(discoveryCtx, http.MethodGet, "/addresses?perPage=100", nil, &addresses)
+	}()
+	go func() {
+		defer wg.Done()
+		parcelsErr = a.do(discoveryCtx, http.MethodGet, "/parcels?perPage=100", nil, &parcels)
+	}()
+	wg.Wait()
+	if addressesErr != nil {
+		return ProviderSetup{}, addressesErr
 	}
 
 	setup := ProviderSetup{
 		Addresses: make([]ProviderAddress, 0, len(addresses.Addresses)),
 		Parcels:   make([]ProviderParcel, 0, len(parcels.Parcels)),
+	}
+	if parcelsErr != nil {
+		setup.Warning = fmt.Sprintf("Terminal Africa did not return saved parcels (%v). Retry setup to load parcel presets.", parcelsErr)
 	}
 	for _, row := range addresses.Addresses {
 		if strings.TrimSpace(row.AddressID) == "" {

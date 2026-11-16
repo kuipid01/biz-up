@@ -36,11 +36,18 @@ func (r *Repository) CreateCustomer(ctx context.Context, customer *Customer) err
 	return nil
 }
 
-func (r *Repository) ListCustomers(ctx context.Context, businessID uuid.UUID, limit, offset int) ([]Customer, int64, error) {
+func (r *Repository) ListCustomers(ctx context.Context, businessID uuid.UUID, limit, offset int, search string) ([]Customer, int64, error) {
 	var customers []Customer
 	var total int64
 
 	query := r.db.WithContext(ctx).Model(&Customer{}).Where("business_id = ?", businessID)
+	if term := strings.TrimSpace(search); term != "" {
+		pattern := "%" + term + "%"
+		query = query.Where(
+			"first_name ILIKE ? OR last_name ILIKE ? OR (first_name || ' ' || last_name) ILIKE ? OR email ILIKE ? OR phone ILIKE ?",
+			pattern, pattern, pattern, pattern, pattern,
+		)
+	}
 	if err := query.Count(&total).Error; err != nil {
 		return nil, 0, fmt.Errorf("count customers: %w", err)
 	}

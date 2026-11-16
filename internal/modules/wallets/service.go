@@ -29,11 +29,31 @@ type Config struct {
 const defaultIntentTTL = 24 * time.Hour
 
 type Service struct {
-	repo    *Repository
-	gateway Gateway
-	sender  email.Sender
-	cfg     Config
-	logger  *slog.Logger
+	repo            *Repository
+	gateway         Gateway
+	router          *GatewayRouter
+	sender          email.Sender
+	cfg             Config
+	logger          *slog.Logger
+	paymentFallback func(ctx context.Context, provider, reference string) error
+}
+
+func (s *Service) UseGatewayRouter(router *GatewayRouter) { s.router = router }
+
+// SetPaymentFallback lets non-wallet payment references (for example a direct
+// subscription checkout) be handled by the owning module after the provider
+// webhook has been authenticated here.
+func (s *Service) SetPaymentFallback(fn func(ctx context.Context, provider, reference string) error) {
+	s.paymentFallback = fn
+}
+
+func (s *Service) gatewayFor(provider string) Gateway {
+	if s.router != nil {
+		if gateway := s.router.ForProvider(provider); gateway != nil {
+			return gateway
+		}
+	}
+	return s.gateway
 }
 
 func NewService(repo *Repository, gateway Gateway, sender email.Sender, cfg Config, logger *slog.Logger) *Service {
@@ -41,7 +61,7 @@ func NewService(repo *Repository, gateway Gateway, sender email.Sender, cfg Conf
 		cfg.Currency = "NGN"
 	}
 	if cfg.MinFundingMinor <= 0 {
-		cfg.MinFundingMinor = 1000000 // ₦10,000 in kobo
+		cfg.MinFundingMinor = 100000 // ₦1,000 in kobo
 	}
 	if logger == nil {
 		logger = slog.Default()
@@ -66,30 +86,66 @@ type Funding struct {
 }
 
 func (s *Service) Summary(ctx context.Context, businessID uuid.UUID) (*Summary, error) {
-	wallet, err := s.repo.EnsureWallet(ctx, businessID, s.cfg.Currency)
+	wallet, err := s.repo.EnsureWallet(ctx, businessID, "")
+	if err != nil {
+		return nil, err
+	}
+	minimum, err := s.minFunding(ctx, wallet.Currency)
 	if err != nil {
 		return nil, err
 	}
 	return &Summary{
 		Wallet:            *wallet,
-		MinFundingMinor:   s.cfg.MinFundingMinor,
+		MinFundingMinor:   minimum,
 		Currency:          wallet.Currency,
-		PaymentConfigured: s.gateway != nil && s.gateway.Configured(),
+		PaymentConfigured: s.paymentConfigured(wallet.Currency),
 		LowBalance:        wallet.LowBalanceThresholdMinor > 0 && wallet.BalanceMinor < wallet.LowBalanceThresholdMinor,
 	}, nil
 }
 
-func (s *Service) Transactions(ctx context.Context, businessID uuid.UUID, limit, offset int) ([]Transaction, int64, error) {
-	return s.repo.ListTransactions(ctx, businessID, limit, offset)
+func (s *Service) minFunding(ctx context.Context, currency string) (int64, error) {
+	currency = strings.ToUpper(strings.TrimSpace(currency))
+	if currency == "" || currency == "NGN" {
+		return s.cfg.MinFundingMinor, nil
+	}
+	rate, err := s.repo.NGNPerCurrency(ctx, currency, time.Now().UTC())
+	if err != nil {
+		return 0, fmt.Errorf("load minimum funding rate for %s: %w", currency, err)
+	}
+	return convertFromNGN(s.cfg.MinFundingMinor, currency, rate)
+}
+
+func (s *Service) paymentConfigured(currency string) bool {
+	if s.router != nil {
+		if _, gateway := s.router.ForCurrency(currency); gateway != nil {
+			return gateway.Configured()
+		}
+		return false
+	}
+	return s.gateway != nil && s.gateway.Configured()
+}
+
+func (s *Service) Transactions(ctx context.Context, businessID uuid.UUID, limit, offset int, search, kind string) ([]Transaction, int64, error) {
+	return s.repo.ListTransactions(ctx, businessID, limit, offset, search, kind)
+}
+
+func (s *Service) TransactionStats(ctx context.Context, businessID uuid.UUID) (TransactionStats, error) {
+	return s.repo.TransactionStats(ctx, businessID)
 }
 
 // StartFunding creates a Paystack transaction and a pending ledger intent.
 func (s *Service) StartFunding(ctx context.Context, businessID uuid.UUID, amountMinor int64, emailOverride string) (*Funding, error) {
-	if s.gateway == nil || !s.gateway.Configured() {
-		return nil, apperrors.Unavailable(fmt.Errorf("card funding is not configured; PAYSTACK_SECRET_KEY is required"))
+	wallet, err := s.repo.EnsureWallet(ctx, businessID, "")
+	if err != nil {
+		return nil, err
 	}
-	if amountMinor < s.cfg.MinFundingMinor {
-		return nil, apperrors.Invalid(fmt.Errorf("minimum wallet funding is %d %s minor units", s.cfg.MinFundingMinor, s.cfg.Currency))
+	currency := wallet.Currency
+	minimum, err := s.minFunding(ctx, currency)
+	if err != nil {
+		return nil, err
+	}
+	if amountMinor < minimum {
+		return nil, apperrors.Invalid(fmt.Errorf("minimum wallet funding is %d %s minor units", minimum, currency))
 	}
 	email := strings.TrimSpace(emailOverride)
 	if email == "" {
@@ -99,10 +155,18 @@ func (s *Service) StartFunding(ctx context.Context, businessID uuid.UUID, amount
 		return nil, apperrors.Invalid(fmt.Errorf("an email address is required to start a payment"))
 	}
 	reference := "wal_" + strings.ReplaceAll(uuid.NewString(), "-", "")
-	result, err := s.gateway.Initialize(ctx, InitializeRequest{
+	provider := "paystack"
+	gateway := s.gateway
+	if s.router != nil {
+		provider, gateway = s.router.ForCurrency(currency)
+	}
+	if gateway == nil || !gateway.Configured() {
+		return nil, apperrors.Unavailable(fmt.Errorf("card funding is not configured for %s", currency))
+	}
+	result, err := gateway.Initialize(ctx, InitializeRequest{
 		Email:       email,
 		AmountMinor: amountMinor,
-		Currency:    s.cfg.Currency,
+		Currency:    currency,
 		Reference:   reference,
 		CallbackURL: s.cfg.CallbackURL,
 		Metadata:    map[string]any{"business_id": businessID.String(), "purpose": "wallet_funding"},
@@ -110,15 +174,15 @@ func (s *Service) StartFunding(ctx context.Context, businessID uuid.UUID, amount
 	if err != nil {
 		return nil, apperrors.Unavailable(fmt.Errorf("start payment: %w", err))
 	}
-	if _, err := s.repo.CreatePendingFunding(ctx, businessID, reference, amountMinor, "paystack", "Wallet funding"); err != nil {
+	if _, err := s.repo.CreatePendingFunding(ctx, businessID, reference, amountMinor, provider, "Wallet funding"); err != nil {
 		return nil, err
 	}
 	return &Funding{
 		AuthorizationURL: result.AuthorizationURL,
 		Reference:        reference,
 		AmountMinor:      amountMinor,
-		Currency:         s.cfg.Currency,
-		MinFundingMinor:  s.cfg.MinFundingMinor,
+		Currency:         currency,
+		MinFundingMinor:  minimum,
 	}, nil
 }
 
@@ -133,13 +197,14 @@ func (s *Service) VerifyFunding(ctx context.Context, businessID uuid.UUID, refer
 		return nil, nil, apperrors.NotFound(fmt.Errorf("funding reference not found"))
 	}
 	if intent.Status == TransactionCompleted {
-		wallet, err := s.repo.EnsureWallet(ctx, businessID, s.cfg.Currency)
+		wallet, err := s.repo.EnsureWallet(ctx, businessID, "")
 		return wallet, intent, err
 	}
-	if s.gateway == nil || !s.gateway.Configured() {
+	gateway := s.gatewayFor(intent.Provider)
+	if gateway == nil || !gateway.Configured() {
 		return nil, nil, apperrors.Unavailable(fmt.Errorf("card funding is not configured"))
 	}
-	payment, err := s.gateway.Verify(ctx, reference)
+	payment, err := gateway.Verify(ctx, reference)
 	if err != nil {
 		return nil, nil, apperrors.Unavailable(fmt.Errorf("verify payment: %w", err))
 	}
@@ -175,6 +240,9 @@ func (s *Service) HandleWebhook(ctx context.Context, body []byte, signature stri
 	}
 	intent, err := s.repo.TransactionByReference(ctx, event.Data.Reference)
 	if err != nil {
+		if strings.HasPrefix(event.Data.Reference, "subchk_") && s.paymentFallback != nil {
+			return s.paymentFallback(ctx, "paystack", event.Data.Reference)
+		}
 		// Not a wallet funding reference; acknowledge so Paystack stops retrying.
 		return nil
 	}
@@ -189,13 +257,16 @@ func (s *Service) HandleWebhook(ctx context.Context, body []byte, signature stri
 }
 
 func (s *Service) settle(ctx context.Context, reference string, payment *Payment) (*Wallet, *Transaction, error) {
-	providerRef := fmt.Sprintf("%d", payment.ID)
+	providerRef := strings.TrimSpace(payment.ProviderReference)
+	if providerRef == "" {
+		providerRef = fmt.Sprintf("%d", payment.ID)
+	}
 	wallet, txn, created, err := s.repo.SettleFunding(ctx, reference, providerRef, payment.Amount, payment.Currency)
 	if err != nil {
 		return nil, nil, err
 	}
 	if created {
-		s.notifyFunding(ctx, wallet.BusinessID, txn.AmountMinor, wallet.BalanceMinor, reference)
+		s.notifyFunding(ctx, wallet.BusinessID, txn.AmountMinor, wallet.BalanceMinor, wallet.Currency, reference)
 	}
 	return wallet, txn, nil
 }
@@ -304,14 +375,14 @@ func (s *Service) StartFundingJanitor(ctx context.Context, interval time.Duratio
 }
 
 func (s *Service) Balance(ctx context.Context, businessID uuid.UUID) (int64, string, error) {
-	wallet, err := s.repo.EnsureWallet(ctx, businessID, s.cfg.Currency)
+	wallet, err := s.repo.EnsureWallet(ctx, businessID, "")
 	if err != nil {
 		return 0, "", err
 	}
 	return wallet.BalanceMinor, wallet.Currency, nil
 }
 
-func (s *Service) notifyFunding(ctx context.Context, businessID uuid.UUID, amountMinor, balanceMinor int64, reference string) {
+func (s *Service) notifyFunding(ctx context.Context, businessID uuid.UUID, amountMinor, balanceMinor int64, currency, reference string) {
 	if s.sender == nil || strings.TrimSpace(s.cfg.AlertEmail) == "" {
 		s.logger.Info("wallet funded (no ops alert configured)",
 			"business_id", businessID, "amount_minor", amountMinor, "balance_minor", balanceMinor, "reference", reference)
@@ -321,10 +392,10 @@ func (s *Service) notifyFunding(ctx context.Context, businessID uuid.UUID, amoun
 	if name == "" {
 		name = businessID.String()
 	}
-	subject := fmt.Sprintf("Wallet funded: %s", formatMinor(amountMinor))
+	subject := fmt.Sprintf("Wallet funded: %s", formatMinor(amountMinor, currency))
 	text := fmt.Sprintf(
-		"%s funded their BizUp delivery wallet.\n\nAmount: %s\nNew balance: %s\nReference: %s\nBusiness: %s\n\nPrefund the carrier account before the next shipment is dispatched.",
-		name, formatMinor(amountMinor), formatMinor(balanceMinor), reference, businessID,
+		"%s funded their BizUp service wallet.\n\nAmount: %s\nNew balance: %s\nReference: %s\nBusiness: %s",
+		name, formatMinor(amountMinor, currency), formatMinor(balanceMinor, currency), reference, businessID,
 	)
 	alertCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -333,12 +404,16 @@ func (s *Service) notifyFunding(ctx context.Context, businessID uuid.UUID, amoun
 	}
 }
 
-func formatMinor(amount int64) string {
-	currency := "NGN"
+func formatMinor(amount int64, currency string) string {
 	sign := ""
 	if amount < 0 {
 		sign = "-"
 		amount = -amount
 	}
-	return fmt.Sprintf("%s%s %d.%02d", sign, currency, amount/100, amount%100)
+	exponent := currencyExponent(currency)
+	scale := int64(1)
+	for i := 0; i < exponent; i++ {
+		scale *= 10
+	}
+	return fmt.Sprintf("%s%s %d.%0*d", sign, currency, amount/scale, exponent, amount%scale)
 }

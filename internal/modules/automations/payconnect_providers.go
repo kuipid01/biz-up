@@ -27,6 +27,8 @@ type payconnectProviderPayload struct {
 	Provider        string `json:"provider"`
 	DefaultCurrency string `json:"default_currency"`
 	Connected       bool   `json:"connected"`
+	LiveConnected   bool   `json:"live_connected"`
+	TestConnected   bool   `json:"test_connected"`
 }
 
 type payconnectAPIError struct {
@@ -87,14 +89,19 @@ func fetchPayConnectProviders(ctx context.Context, baseURL, apiKey string) ([]Pa
 	}
 	providers := make([]PayConnectProvider, 0, len(rows))
 	for _, row := range rows {
-		if !row.Connected || strings.TrimSpace(row.Provider) == "" {
+		if strings.TrimSpace(row.Provider) == "" {
+			continue
+		}
+		if !row.Connected && !row.LiveConnected && !row.TestConnected {
 			continue
 		}
 		providers = append(providers, PayConnectProvider{
 			Provider:        row.Provider,
 			Name:            providerDisplayName(row.Provider),
 			DefaultCurrency: row.DefaultCurrency,
-			Connected:       true,
+			Connected:       row.Connected,
+			LiveConnected:   row.LiveConnected,
+			TestConnected:   row.TestConnected,
 		})
 	}
 	return providers, nil
@@ -135,7 +142,11 @@ func (s *Service) ListPayConnectProviders(ctx context.Context, businessID uuid.U
 	if cfg, cfgErr := s.repo.GetPaymentConfig(ctx, businessID); cfgErr == nil && cfg != nil {
 		preferred = cfg.PayConnectPreferredProvider
 	}
-	return &PayConnectProvidersResponse{Providers: providers, PreferredProvider: preferred}, nil
+	return &PayConnectProvidersResponse{
+		Providers:         providers,
+		PreferredProvider: preferred,
+		HasLiveProvider:   hasLiveProvider(providers),
+	}, nil
 }
 
 // SetPayConnectPreferredProvider validates the processor against the connected
@@ -156,13 +167,13 @@ func (s *Service) SetPayConnectPreferredProvider(ctx context.Context, businessID
 	}
 	connected := false
 	for _, candidate := range providers {
-		if strings.EqualFold(candidate.Provider, provider) {
+		if strings.EqualFold(candidate.Provider, provider) && candidate.LiveConnected {
 			connected = true
 			break
 		}
 	}
 	if !connected {
-		return nil, apperrors.Invalid(fmt.Errorf("%s is not connected in your PayConnect account", provider))
+		return nil, apperrors.Invalid(fmt.Errorf("%s has no live connection in your PayConnect account", provider))
 	}
 	if err := payConnectRequest(ctx, baseURL, apiKey, http.MethodPatch, "/routing/default",
 		map[string]string{"default_provider": provider}, nil); err != nil {
@@ -171,5 +182,18 @@ func (s *Service) SetPayConnectPreferredProvider(ctx context.Context, businessID
 	if err := s.repo.SetPayConnectPreferredProvider(ctx, businessID, provider); err != nil {
 		return nil, err
 	}
-	return &PayConnectProvidersResponse{Providers: providers, PreferredProvider: provider}, nil
+	return &PayConnectProvidersResponse{
+		Providers:         providers,
+		PreferredProvider: provider,
+		HasLiveProvider:   hasLiveProvider(providers),
+	}, nil
+}
+
+func hasLiveProvider(providers []PayConnectProvider) bool {
+	for _, provider := range providers {
+		if provider.LiveConnected {
+			return true
+		}
+	}
+	return false
 }

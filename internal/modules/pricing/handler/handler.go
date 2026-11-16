@@ -74,9 +74,14 @@ func (handler *Handler) CreateOffer(c fiber.Ctx) error {
 	if err != nil {
 		return err
 	}
-	return c.Status(fiber.StatusCreated).JSON(fiber.Map{
-		"offer": offer,
-		"quote": quote,
+	status := fiber.StatusCreated
+	if quote.RequiresReview {
+		status = fiber.StatusAccepted
+	}
+	return c.Status(status).JSON(fiber.Map{
+		"offer":  offer,
+		"quote":  quote,
+		"review": quote.RequiresReview,
 	})
 }
 

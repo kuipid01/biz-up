@@ -12,4 +12,3 @@ func RegisterRoutes(router fiber.Router, handler *Handler) {
 	router.Post("/orders/:orderId/verify-payment", handler.VerifyOrderPayment)
 	router.Get("/customers/:customerId/orders", handler.ListCustomerOrders)
 }
-

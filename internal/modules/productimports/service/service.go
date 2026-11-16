@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
@@ -39,6 +40,7 @@ type Repository interface {
 	CommitRows(context.Context, uuid.UUID, uuid.UUID, []models.ProductImportRow, *models.Product) error
 	MarkRowsFailed(context.Context, uuid.UUID, uuid.UUID, []uuid.UUID, models.JSONB) error
 	CompleteImport(context.Context, uuid.UUID, uuid.UUID) error
+	BusinessCurrency(context.Context, uuid.UUID) (string, error)
 }
 
 // SchemaProvider resolves schemas for import validation and revalidates the
@@ -46,6 +48,18 @@ type Repository interface {
 type SchemaProvider interface {
 	AttributeSchema(context.Context, uuid.UUID, uuid.UUID) (uuid.UUID, []repository.SchemaAttribute, error)
 	SchemaAttributesByVersion(context.Context, uuid.UUID, uuid.UUID) ([]repository.SchemaAttribute, error)
+}
+
+// CategoryResolver finds or creates a business-owned category by its display
+// name. Imported categories start with an empty attribute schema.
+type CategoryResolver interface {
+	EnsureCategoryByName(context.Context, uuid.UUID, string) (uuid.UUID, error)
+}
+
+type productCategory struct {
+	ID              uuid.UUID
+	SchemaVersionID uuid.UUID
+	Schema          []repository.SchemaAttribute
 }
 
 // FileStore keeps original upload bytes outside the relational database.
@@ -81,6 +95,7 @@ type Mapping struct {
 	PriceColumn       string            `json:"price_column"`
 	BarcodeColumn     string            `json:"barcode_column"`
 	GroupColumn       string            `json:"group_column"`
+	CategoryColumn    string            `json:"category_column"`
 	AttributeColumns  map[string]string `json:"attribute_columns"`
 	OptionColumns     map[string]string `json:"option_columns"`
 }
@@ -113,9 +128,47 @@ func (service *Service) StageCSV(ctx context.Context, input StageInput) (*models
 	if input.Mapping.CategoryID == uuid.Nil {
 		return nil, apperrors.Invalid(fmt.Errorf("mapping category_id is required"))
 	}
+	currency, err := service.repository.BusinessCurrency(ctx, input.BusinessID)
+	if err != nil {
+		return nil, err
+	}
+	priceExponent := currencyMinorUnitExponent(currency)
 	schemaVersionID, schema, err := service.schemas.AttributeSchema(ctx, input.BusinessID, input.Mapping.CategoryID)
 	if err != nil {
 		return nil, err
+	}
+	defaultCategory := productCategory{
+		ID:              input.Mapping.CategoryID,
+		SchemaVersionID: schemaVersionID,
+		Schema:          schema,
+	}
+	categories := map[string]productCategory{
+		strings.ToLower(strings.TrimSpace(input.Mapping.CategoryColumn)): defaultCategory,
+	}
+	resolver, canResolveCategories := service.schemas.(CategoryResolver)
+	if input.Mapping.CategoryColumn != "" && !canResolveCategories {
+		return nil, apperrors.Invalid(fmt.Errorf("category column requires category creation support"))
+	}
+	resolveCategory := func(name string) (productCategory, error) {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			return defaultCategory, nil
+		}
+		key := strings.ToLower(name)
+		if category, ok := categories[key]; ok {
+			return category, nil
+		}
+		categoryID, err := resolver.EnsureCategoryByName(ctx, input.BusinessID, name)
+		if err != nil {
+			return productCategory{}, err
+		}
+		versionID, attributes, err := service.schemas.AttributeSchema(ctx, input.BusinessID, categoryID)
+		if err != nil {
+			return productCategory{}, err
+		}
+		category := productCategory{ID: categoryID, SchemaVersionID: versionID, Schema: attributes}
+		categories[key] = category
+		return category, nil
 	}
 	reader := csv.NewReader(bytes.NewReader(input.CSV))
 	reader.FieldsPerRecord = -1
@@ -130,7 +183,10 @@ func (service *Service) StageCSV(ctx context.Context, input StageInput) (*models
 	}
 	headerSet := make(map[string]struct{}, len(headers))
 	for index, header := range headers {
-		header = strings.TrimSpace(header)
+		// Match the preview parser exactly: Excel exports often prefix the
+		// first header with a UTF-8 BOM, which would otherwise make the
+		// mapping's first column look non-existent.
+		header = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(header), "\ufeff"))
 		if header == "" {
 			return nil, apperrors.Invalid(fmt.Errorf("CSV column %d has an empty header", index+1))
 		}
@@ -140,9 +196,11 @@ func (service *Service) StageCSV(ctx context.Context, input StageInput) (*models
 		headers[index] = header
 		headerSet[header] = struct{}{}
 	}
-	if err := validateMappingHeaders(input.Mapping, headerSet, schema); err != nil {
+	resolvedMapping := resolveMappingHeaders(input.Mapping, headers)
+	if err := validateMappingHeaders(resolvedMapping, headerSet, schema); err != nil {
 		return nil, apperrors.Invalid(err)
 	}
+	input.Mapping = resolvedMapping
 
 	rows := make([]models.ProductImportRow, 0)
 	skuRows := make(map[string][]int)
@@ -166,7 +224,14 @@ func (service *Service) StageCSV(ctx context.Context, input StageInput) (*models
 		for index, header := range headers {
 			raw[header] = record[index]
 		}
-		candidate, group, sku, validationErr := mapCandidate(input.Mapping, raw, schema, total+1)
+		category := defaultCategory
+		if input.Mapping.CategoryColumn != "" {
+			category, err = resolveCategory(raw[input.Mapping.CategoryColumn])
+			if err != nil {
+				return nil, err
+			}
+		}
+		candidate, group, sku, validationErr := mapCandidate(input.Mapping, raw, category, total+1, priceExponent)
 		status := "valid"
 		errorsJSON := models.JSONB(`[]`)
 		if validationErr != nil {
@@ -174,6 +239,11 @@ func (service *Service) StageCSV(ctx context.Context, input StageInput) (*models
 			errorsJSON, _ = json.Marshal([]string{validationErr.Error()})
 		} else {
 			skuRows[sku] = append(skuRows[sku], len(rows))
+		}
+		if candidate == nil {
+			// candidate_data has a database check requiring a JSON object even
+			// for invalid rows. A nil map marshals to null, so use an empty one.
+			candidate = map[string]any{}
 		}
 		rawJSON, _ := json.Marshal(raw)
 		candidateJSON, _ := json.Marshal(candidate)
@@ -354,10 +424,6 @@ func (service *Service) CommitApprovedRows(
 	if err := json.Unmarshal(mapping.MappingConfig, &config); err != nil {
 		return nil, fmt.Errorf("decode import mapping: %w", err)
 	}
-	schema, err := service.schemas.SchemaAttributesByVersion(ctx, businessID, mapping.TargetSchemaVersionID)
-	if err != nil {
-		return nil, err
-	}
 	groups := make(map[string][]models.ProductImportRow)
 	keys := make([]string, 0)
 	for _, row := range job.Rows {
@@ -373,9 +439,25 @@ func (service *Service) CommitApprovedRows(
 		return nil, apperrors.Invalid(fmt.Errorf("import has no approved rows to commit"))
 	}
 	sort.Strings(keys)
+	schemaCache := make(map[uuid.UUID][]repository.SchemaAttribute)
 	for _, key := range keys {
 		groupRows := groups[key]
-		product, rowIDs, buildErr := buildProductFromRows(businessID, config.CategoryID, mapping.TargetSchemaVersionID, groupRows, schema)
+		categoryID, schemaVersionID, categoryErr := groupProductCategory(groupRows, config.CategoryID, mapping.TargetSchemaVersionID)
+		if categoryErr != nil {
+			if err := service.repository.MarkRowsFailed(ctx, businessID, importID, rowIDsFor(groupRows), jsonMessage(categoryErr.Error())); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		schema, cached := schemaCache[schemaVersionID]
+		if !cached {
+			schema, err = service.schemas.SchemaAttributesByVersion(ctx, businessID, schemaVersionID)
+			if err != nil {
+				return nil, err
+			}
+			schemaCache[schemaVersionID] = schema
+		}
+		product, rowIDs, buildErr := buildProductFromRows(businessID, categoryID, schemaVersionID, groupRows, schema)
 		if buildErr != nil {
 			if err := service.repository.MarkRowsFailed(ctx, businessID, importID, rowIDsFor(groupRows), jsonMessage(buildErr.Error())); err != nil {
 				return nil, err
@@ -394,6 +476,75 @@ func (service *Service) CommitApprovedRows(
 	return service.repository.ImportByID(ctx, businessID, importID)
 }
 
+// resolveMappingHeaders matches mapping values to the actual CSV headers.
+// The mapping UI and the uploaded file can disagree on invisible characters,
+// non-breaking spaces, repeated whitespace, or letter case, so exact string
+// equality is too strict for a column the merchant explicitly selected.
+func resolveMappingHeaders(mapping Mapping, headers []string) Mapping {
+	exact := make(map[string]struct{}, len(headers))
+	normalized := make(map[string]string, len(headers))
+	for _, header := range headers {
+		exact[header] = struct{}{}
+		normalized[normalizeHeaderForMatch(header)] = header
+	}
+	resolve := func(header string) string {
+		if strings.TrimSpace(header) == "" {
+			return header
+		}
+		if _, exists := exact[header]; exists {
+			return header
+		}
+		if actual, exists := normalized[normalizeHeaderForMatch(header)]; exists {
+			return actual
+		}
+		return header
+	}
+	mapping.TitleColumn = resolve(mapping.TitleColumn)
+	mapping.DescriptionColumn = resolve(mapping.DescriptionColumn)
+	mapping.SKUColumn = resolve(mapping.SKUColumn)
+	mapping.PriceColumn = resolve(mapping.PriceColumn)
+	mapping.BarcodeColumn = resolve(mapping.BarcodeColumn)
+	mapping.GroupColumn = resolve(mapping.GroupColumn)
+	mapping.CategoryColumn = resolve(mapping.CategoryColumn)
+	if mapping.AttributeColumns != nil {
+		attributes := make(map[string]string, len(mapping.AttributeColumns))
+		for key, header := range mapping.AttributeColumns {
+			attributes[key] = resolve(header)
+		}
+		mapping.AttributeColumns = attributes
+	}
+	if mapping.OptionColumns != nil {
+		options := make(map[string]string, len(mapping.OptionColumns))
+		for key, header := range mapping.OptionColumns {
+			options[key] = resolve(header)
+		}
+		mapping.OptionColumns = options
+	}
+	return mapping
+}
+
+func normalizeHeaderForMatch(header string) string {
+	header = strings.TrimPrefix(strings.TrimSpace(header), "\ufeff")
+	var normalized strings.Builder
+	sawSpace := false
+	for _, r := range header {
+		switch r {
+		case '\u200b', '\u200c', '\u200d', '\u200e', '\u200f', '\u2060', '\ufeff':
+			continue
+		}
+		if unicode.IsSpace(r) {
+			if !sawSpace {
+				normalized.WriteByte(' ')
+				sawSpace = true
+			}
+			continue
+		}
+		sawSpace = false
+		normalized.WriteRune(unicode.ToLower(r))
+	}
+	return strings.TrimSpace(normalized.String())
+}
+
 func validateMappingHeaders(mapping Mapping, headers map[string]struct{}, schema []repository.SchemaAttribute) error {
 	required := []string{mapping.TitleColumn, mapping.SKUColumn, mapping.PriceColumn}
 	for _, header := range required {
@@ -404,7 +555,7 @@ func validateMappingHeaders(mapping Mapping, headers map[string]struct{}, schema
 			return fmt.Errorf("mapped CSV column %q does not exist", header)
 		}
 	}
-	for _, header := range []string{mapping.DescriptionColumn, mapping.BarcodeColumn, mapping.GroupColumn} {
+	for _, header := range []string{mapping.DescriptionColumn, mapping.BarcodeColumn, mapping.GroupColumn, mapping.CategoryColumn} {
 		if header != "" {
 			if _, exists := headers[header]; !exists {
 				return fmt.Errorf("mapped CSV column %q does not exist", header)
@@ -478,8 +629,9 @@ func markInconsistentProductGroups(rows []models.ProductImportRow) {
 func mapCandidate(
 	mapping Mapping,
 	raw map[string]string,
-	schema []repository.SchemaAttribute,
+	category productCategory,
 	rowNumber int,
+	priceExponent int,
 ) (map[string]any, string, string, error) {
 	title := strings.TrimSpace(raw[mapping.TitleColumn])
 	sku := strings.TrimSpace(raw[mapping.SKUColumn])
@@ -487,28 +639,37 @@ func mapCandidate(
 	if title == "" || sku == "" || utf8.RuneCountInString(title) > 250 {
 		return nil, "", sku, fmt.Errorf("row %d requires a title and SKU; title limit is 250 characters", rowNumber)
 	}
-	price, err := strconv.ParseInt(priceText, 10, 64)
-	if err != nil || price < 0 {
-		return nil, "", sku, fmt.Errorf("row %d price must be a non-negative integer in currency minor units", rowNumber)
+	price, err := parsePriceToMinorUnits(priceText, priceExponent)
+	if err != nil {
+		return nil, "", sku, fmt.Errorf("row %d price %q is invalid: %w", rowNumber, priceText, err)
 	}
 	attributes := make(map[string]any, len(mapping.AttributeColumns))
-	schemaByKey := make(map[string]repository.SchemaAttribute, len(schema))
-	for _, definition := range schema {
+	schemaByKey := make(map[string]repository.SchemaAttribute, len(category.Schema))
+	for _, definition := range category.Schema {
 		schemaByKey[definition.Key] = definition
 	}
+	preserveAsExtra := make(map[string]struct{})
 	for key, header := range mapping.AttributeColumns {
+		definition, defined := schemaByKey[key]
+		if !defined {
+			// A mapped field from the default category does not exist on this
+			// row's imported category. Keep the column value as extra data instead
+			// of dropping it.
+			preserveAsExtra[header] = struct{}{}
+			continue
+		}
 		value := strings.TrimSpace(raw[header])
 		if value == "" {
 			continue
 		}
-		converted, err := parseAttribute(value, schemaByKey[key])
+		converted, err := parseAttribute(value, definition)
 		if err != nil {
 			return nil, "", sku, fmt.Errorf("row %d attribute %q: %w", rowNumber, key, err)
 		}
 		attributes[key] = converted
 	}
 	attributeJSON, _ := json.Marshal(attributes)
-	if err := catalogueservice.ValidateAttributes(attributeJSON, schema); err != nil {
+	if err := catalogueservice.ValidateAttributes(attributeJSON, category.Schema); err != nil {
 		return nil, "", sku, fmt.Errorf("row %d: %w", rowNumber, err)
 	}
 	options := make(map[string]string, len(mapping.OptionColumns))
@@ -521,6 +682,22 @@ func mapCandidate(
 	if mapping.GroupColumn == "" || group == "" {
 		group = fmt.Sprintf("row-%d", rowNumber)
 	}
+	if mapping.CategoryColumn != "" {
+		// Keep identical group names in different categories from merging.
+		group = category.ID.String() + ":" + group
+	}
+	// Keep every column the merchant did not map. These values are still part
+	// of the imported product even when the schema does not know them yet.
+	mapped := mappedColumnSet(mapping)
+	extra := make(map[string]string, len(raw))
+	for header, value := range raw {
+		if _, used := mapped[header]; used {
+			if _, keep := preserveAsExtra[header]; !keep {
+				continue
+			}
+		}
+		extra[header] = value
+	}
 	candidate := map[string]any{
 		"title":              title,
 		"description":        strings.TrimSpace(raw[mapping.DescriptionColumn]),
@@ -528,9 +705,36 @@ func mapCandidate(
 		"normal_price_minor": price,
 		"attributes":         attributes,
 		"options":            options,
+		"extra_data":         extra,
 		"barcode":            strings.TrimSpace(raw[mapping.BarcodeColumn]),
+		"category_id":        category.ID.String(),
+		"schema_version_id":  category.SchemaVersionID.String(),
 	}
 	return candidate, group, sku, nil
+}
+
+func mappedColumnSet(mapping Mapping) map[string]struct{} {
+	used := make(map[string]struct{})
+	for _, header := range []string{
+		mapping.TitleColumn, mapping.DescriptionColumn, mapping.SKUColumn,
+		mapping.PriceColumn, mapping.BarcodeColumn, mapping.GroupColumn,
+		mapping.CategoryColumn,
+	} {
+		if strings.TrimSpace(header) != "" {
+			used[header] = struct{}{}
+		}
+	}
+	for _, header := range mapping.AttributeColumns {
+		if strings.TrimSpace(header) != "" {
+			used[header] = struct{}{}
+		}
+	}
+	for _, header := range mapping.OptionColumns {
+		if strings.TrimSpace(header) != "" {
+			used[header] = struct{}{}
+		}
+	}
+	return used
 }
 
 func parseAttribute(value string, definition repository.SchemaAttribute) (any, error) {
@@ -560,6 +764,51 @@ func parseAttribute(value string, definition repository.SchemaAttribute) (any, e
 	}
 }
 
+// groupProductCategory keeps one product group on one category and schema.
+// Older staged rows have no category fields, so the mapping's selected category
+// remains the fallback.
+func groupProductCategory(rows []models.ProductImportRow, fallbackCategoryID, fallbackSchemaVersionID uuid.UUID) (uuid.UUID, uuid.UUID, error) {
+	categoryID := fallbackCategoryID
+	schemaVersionID := fallbackSchemaVersionID
+	for index, row := range rows {
+		var candidate struct {
+			CategoryID      string `json:"category_id"`
+			SchemaVersionID string `json:"schema_version_id"`
+		}
+		if err := json.Unmarshal(row.CandidateData, &candidate); err != nil {
+			return uuid.Nil, uuid.Nil, fmt.Errorf("decode staged row %d category: %w", row.RowNumber, err)
+		}
+		rowCategoryID := fallbackCategoryID
+		if strings.TrimSpace(candidate.CategoryID) != "" {
+			parsed, err := uuid.Parse(candidate.CategoryID)
+			if err != nil {
+				return uuid.Nil, uuid.Nil, fmt.Errorf("row %d has an invalid category", row.RowNumber)
+			}
+			rowCategoryID = parsed
+		}
+		rowSchemaVersionID := fallbackSchemaVersionID
+		if strings.TrimSpace(candidate.SchemaVersionID) != "" {
+			parsed, err := uuid.Parse(candidate.SchemaVersionID)
+			if err != nil {
+				return uuid.Nil, uuid.Nil, fmt.Errorf("row %d has an invalid schema version", row.RowNumber)
+			}
+			rowSchemaVersionID = parsed
+		}
+		if index == 0 {
+			categoryID = rowCategoryID
+			schemaVersionID = rowSchemaVersionID
+			continue
+		}
+		if rowCategoryID != categoryID {
+			return uuid.Nil, uuid.Nil, fmt.Errorf("group contains products from more than one category")
+		}
+		if rowSchemaVersionID != schemaVersionID {
+			return uuid.Nil, uuid.Nil, fmt.Errorf("group contains products from more than one schema version")
+		}
+	}
+	return categoryID, schemaVersionID, nil
+}
+
 func buildProductFromRows(
 	businessID, categoryID, schemaVersionID uuid.UUID,
 	rows []models.ProductImportRow,
@@ -571,6 +820,7 @@ func buildProductFromRows(
 	rowIDs := rowIDsFor(rows)
 	var first map[string]any
 	var productAttributes models.JSONB
+	productExtra := map[string]any{}
 	variants := make([]models.ProductVariant, 0, len(rows))
 	for index, row := range rows {
 		var candidate map[string]any
@@ -579,13 +829,23 @@ func buildProductFromRows(
 		if err := decoder.Decode(&candidate); err != nil {
 			return nil, rowIDs, fmt.Errorf("decode staged row %d: %w", row.RowNumber, err)
 		}
+		currentExtra := jsonObject(candidate["extra_data"])
 		if index == 0 {
 			first = candidate
 			productAttributes, _ = json.Marshal(candidate["attributes"])
+			productExtra = currentExtra
 		} else if candidate["title"] != first["title"] ||
 			candidate["description"] != first["description"] ||
 			!jsonValuesEqual(candidate["attributes"], first["attributes"]) {
 			return nil, rowIDs, fmt.Errorf("group %q contains inconsistent product title, description, or attributes", row.GroupingKey)
+		} else {
+			// Only fields that are identical on every row are product-level
+			// extras; variant-specific fields stay on each variant.
+			for key, value := range productExtra {
+				if !jsonValuesEqual(currentExtra[key], value) {
+					delete(productExtra, key)
+				}
+			}
 		}
 		priceNumber, ok := candidate["normal_price_minor"].(json.Number)
 		price, parseErr := priceNumber.Int64()
@@ -594,6 +854,7 @@ func buildProductFromRows(
 		}
 		sku, _ := candidate["sku"].(string)
 		options, _ := json.Marshal(candidate["options"])
+		extra, _ := json.Marshal(currentExtra)
 		variants = append(variants, models.ProductVariant{
 			SKU:              sku,
 			Barcode:          stringValue(candidate["barcode"]),
@@ -601,11 +862,13 @@ func buildProductFromRows(
 			Status:           models.ProductStatusDraft,
 			Options:          options,
 			Attributes:       models.JSONB(`{}`),
+			ExtraData:        extra,
 		})
 	}
 	if err := catalogueservice.ValidateAttributes(productAttributes, schema); err != nil {
 		return nil, rowIDs, err
 	}
+	productExtraJSON, _ := json.Marshal(productExtra)
 	return &models.Product{
 		BusinessID:      businessID,
 		CategoryID:      categoryID,
@@ -614,8 +877,17 @@ func buildProductFromRows(
 		Description:     stringValue(first["description"]),
 		Status:          models.ProductStatusDraft,
 		Attributes:      productAttributes,
+		ExtraData:       productExtraJSON,
 		Variants:        variants,
 	}, rowIDs, nil
+}
+
+func jsonObject(value any) map[string]any {
+	object, _ := value.(map[string]any)
+	if object == nil {
+		return map[string]any{}
+	}
+	return object
 }
 
 func jsonValuesEqual(left, right any) bool {

@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"gorm.io/gorm"
@@ -83,6 +85,100 @@ func (repository *Repository) CreateCategory(
 		}
 		return nil
 	})
+}
+
+// EnsureCategoryByName reuses a visible category with the same name, or creates
+// a business-owned category with an empty attribute schema. Imports use this so
+// a supplier CSV can carry its own category names without a manual setup step.
+func (repository *Repository) EnsureCategoryByName(
+	ctx context.Context,
+	businessID uuid.UUID,
+	name string,
+) (uuid.UUID, error) {
+	name = strings.TrimSpace(name)
+	if name == "" || utf8.RuneCountInString(name) > 200 {
+		return uuid.Nil, apperrors.Invalid(fmt.Errorf("category names must contain 1 to 200 characters"))
+	}
+	find := func(shared bool) (*models.Category, error) {
+		var category models.Category
+		query := repository.db.WithContext(ctx).
+			Where("lower(name) = lower(?) AND status = ?", name, "active")
+		if shared {
+			query = query.Where("business_id IS NULL")
+		} else {
+			query = query.Where("business_id = ?", businessID)
+		}
+		if err := query.First(&category).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil, nil
+			}
+			return nil, fmt.Errorf("find category by name: %w", err)
+		}
+		return &category, nil
+	}
+	for _, shared := range []bool{false, true} {
+		if existing, err := find(shared); err != nil {
+			return uuid.Nil, err
+		} else if existing != nil {
+			return existing.ID, nil
+		}
+	}
+
+	baseKey := categoryKeyFromName(name)
+	for attempt := 0; attempt < 3; attempt++ {
+		key := baseKey
+		if attempt > 0 {
+			key = fmt.Sprintf("%s-%s", strings.TrimRight(baseKey, "-"), uuid.NewString()[:8])
+			if len(key) > 100 {
+				key = key[:100]
+			}
+		}
+		category := &models.Category{
+			BusinessID: &businessID,
+			Key:        key,
+			Name:       name,
+			Status:     "active",
+		}
+		if err := repository.CreateCategory(ctx, category, nil); err == nil {
+			return category.ID, nil
+		}
+		// The key may have been taken between the lookup and the insert. Reuse a
+		// category with this name if another request created one, otherwise retry
+		// with a suffixed key.
+		for _, shared := range []bool{false, true} {
+			if existing, findErr := find(shared); findErr == nil && existing != nil {
+				return existing.ID, nil
+			}
+		}
+	}
+	return uuid.Nil, fmt.Errorf("could not create category %q", name)
+}
+
+func categoryKeyFromName(name string) string {
+	var builder strings.Builder
+	lastDash := false
+	for _, character := range strings.ToLower(name) {
+		if (character >= 'a' && character <= 'z') || (character >= '0' && character <= '9') {
+			builder.WriteRune(character)
+			lastDash = false
+			continue
+		}
+		if !lastDash {
+			builder.WriteByte('-')
+			lastDash = true
+		}
+	}
+	key := strings.Trim(builder.String(), "-")
+	if key == "" {
+		key = "imported-category"
+	}
+	if key[0] < 'a' || key[0] > 'z' {
+		key = "cat-" + key
+	}
+	if len(key) > 90 {
+		key = strings.TrimRight(key[:90], "-")
+	}
+	return key
 }
 
 // ListCategories returns global categories and categories owned by the
@@ -398,11 +494,22 @@ func (repository *Repository) ListProducts(
 	ctx context.Context,
 	businessID uuid.UUID,
 	limit, offset int,
+	search, categoryID string,
 ) ([]models.Product, error) {
 	var products []models.Product
-	err := repository.db.WithContext(ctx).
+	query := repository.db.WithContext(ctx).
 		Preload("Variants").
-		Where("business_id = ?", businessID).
+		Where("business_id = ?", businessID)
+	if categoryID != "" {
+		query = query.Where("category_id = ?", categoryID)
+	}
+	if term := strings.TrimSpace(search); term != "" {
+		pattern := "%" + term + "%"
+		query = query.Where(`title ILIKE ? OR EXISTS (
+			SELECT 1 FROM product_variants WHERE product_variants.product_id = products.id AND (product_variants.sku ILIKE ? OR product_variants.barcode ILIKE ?)
+		)`, pattern, pattern, pattern)
+	}
+	err := query.
 		Order("created_at DESC").
 		Limit(limit).
 		Offset(offset).
@@ -411,6 +518,27 @@ func (repository *Repository) ListProducts(
 		return nil, fmt.Errorf("list products: %w", err)
 	}
 	return products, nil
+}
+
+func (repository *Repository) ProductCounts(ctx context.Context, businessID uuid.UUID, search, categoryID string) (int64, int64, error) {
+	var counts struct {
+		Total  int64
+		Active int64
+	}
+	query := repository.db.WithContext(ctx).Model(&models.Product{}).Where("business_id = ?", businessID)
+	if categoryID != "" {
+		query = query.Where("category_id = ?", categoryID)
+	}
+	if term := strings.TrimSpace(search); term != "" {
+		pattern := "%" + term + "%"
+		query = query.Where(`title ILIKE ? OR EXISTS (
+			SELECT 1 FROM product_variants WHERE product_variants.product_id = products.id AND (product_variants.sku ILIKE ? OR product_variants.barcode ILIKE ?)
+		)`, pattern, pattern, pattern)
+	}
+	if err := query.Select("COUNT(*) AS total, COALESCE(SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END), 0) AS active").Scan(&counts).Error; err != nil {
+		return 0, 0, fmt.Errorf("count products: %w", err)
+	}
+	return counts.Total, counts.Active, nil
 }
 
 // ProductByID finds one product only when it belongs to the active business.

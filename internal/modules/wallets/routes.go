@@ -12,7 +12,8 @@ func RegisterProtectedRoutes(router fiber.Router, h *Handler) {
 	g.Post("/fund/verify", h.VerifyFunding)
 }
 
-// RegisterPublicRoutes mounts the Paystack webhook outside authentication.
+// RegisterPublicRoutes mounts provider webhooks outside authentication.
 func RegisterPublicRoutes(router fiber.Router, h *Handler) {
 	router.Post("/webhooks/paystack", h.HandleWebhook)
+	router.Post("/webhooks/dpo", h.HandleDPOWebhook)
 }

@@ -94,10 +94,14 @@ type Business struct {
 type BusinessRole string
 
 const (
-	BusinessRoleOwner   BusinessRole = "owner"
-	BusinessRoleAdmin   BusinessRole = "admin"
-	BusinessRoleManager BusinessRole = "manager"
-	BusinessRoleStaff   BusinessRole = "staff"
+	BusinessRoleOwner     BusinessRole = "owner"
+	BusinessRoleAdmin     BusinessRole = "admin"
+	BusinessRoleManager   BusinessRole = "manager"
+	BusinessRoleSales     BusinessRole = "sales"
+	BusinessRoleSupport   BusinessRole = "support"
+	BusinessRoleCatalogue BusinessRole = "catalogue"
+	BusinessRoleFinance   BusinessRole = "finance"
+	BusinessRoleStaff     BusinessRole = "staff"
 )
 
 type MembershipStatus string
@@ -110,16 +114,19 @@ const (
 )
 
 type BusinessMember struct {
-	ID         uuid.UUID        `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
-	UserID     uuid.UUID        `gorm:"type:uuid;not null;uniqueIndex:business_members_user_business_unique,priority:1;index" json:"user_id"`
-	BusinessID uuid.UUID        `gorm:"type:uuid;not null;uniqueIndex:business_members_user_business_unique,priority:2;index" json:"business_id"`
-	Role       BusinessRole     `gorm:"type:varchar(20);not null" json:"role"`
-	Status     MembershipStatus `gorm:"type:varchar(20);not null;default:invited" json:"status"`
-	JoinedAt   *time.Time       `gorm:"type:timestamptz" json:"joined_at,omitempty"`
-	User       User             `gorm:"foreignKey:UserID;constraint:OnUpdate:CASCADE,OnDelete:CASCADE" json:"-"`
-	Business   Business         `gorm:"foreignKey:BusinessID;constraint:OnUpdate:CASCADE,OnDelete:CASCADE" json:"-"`
-	CreatedAt  time.Time        `gorm:"not null;default:now()" json:"created_at"`
-	UpdatedAt  time.Time        `gorm:"not null;default:now()" json:"updated_at"`
+	ID          uuid.UUID        `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
+	UserID      uuid.UUID        `gorm:"type:uuid;not null;uniqueIndex:business_members_user_business_unique,priority:1;index" json:"user_id"`
+	BusinessID  uuid.UUID        `gorm:"type:uuid;not null;uniqueIndex:business_members_user_business_unique,priority:2;index" json:"business_id"`
+	Role        BusinessRole     `gorm:"type:varchar(20);not null" json:"role"`
+	Status      MembershipStatus `gorm:"type:varchar(20);not null;default:invited" json:"status"`
+	Permissions JSONB            `gorm:"type:jsonb;not null;default:'[]'" json:"permissions"`
+	JobTitle    string           `gorm:"type:varchar(120);not null;default:''" json:"job_title"`
+	Department  string           `gorm:"type:varchar(120);not null;default:''" json:"department"`
+	JoinedAt    *time.Time       `gorm:"type:timestamptz" json:"joined_at,omitempty"`
+	User        User             `gorm:"foreignKey:UserID;constraint:OnUpdate:CASCADE,OnDelete:CASCADE" json:"-"`
+	Business    Business         `gorm:"foreignKey:BusinessID;constraint:OnUpdate:CASCADE,OnDelete:CASCADE" json:"-"`
+	CreatedAt   time.Time        `gorm:"not null;default:now()" json:"created_at"`
+	UpdatedAt   time.Time        `gorm:"not null;default:now()" json:"updated_at"`
 }
 
 type ChannelType string
@@ -132,22 +139,22 @@ const (
 type ChannelConnectionStatus string
 
 const (
-	ChannelConnectionStatusPending  ChannelConnectionStatus = "pending"
+	ChannelConnectionStatusPending   ChannelConnectionStatus = "pending"
 	ChannelConnectionStatusConnected ChannelConnectionStatus = "connected"
-	ChannelConnectionStatusDisabled ChannelConnectionStatus = "disabled"
-	ChannelConnectionStatusFailed   ChannelConnectionStatus = "failed"
+	ChannelConnectionStatusDisabled  ChannelConnectionStatus = "disabled"
+	ChannelConnectionStatusFailed    ChannelConnectionStatus = "failed"
 )
 
 type ChannelConnection struct {
-	ID                uuid.UUID                `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
-	BusinessID        uuid.UUID                `gorm:"type:uuid;not null;index" json:"business_id"`
-	ChannelType       ChannelType              `gorm:"type:varchar(32);not null;index" json:"channel_type"`
-	Provider          string                   `gorm:"type:varchar(64);not null;index" json:"provider"`
-	PhoneNumber       string                   `gorm:"type:varchar(32);not null" json:"phone_number"`
-	PhoneNumberID     string                   `gorm:"type:varchar(128);not null;default:''" json:"phone_number_id"`
-	BusinessAccountID string                   `gorm:"type:varchar(128);not null;default:''" json:"business_account_id"`
-	WebhookURL        string                   `gorm:"type:text;not null;default:''" json:"webhook_url"`
-	DisplayName       string                   `gorm:"type:varchar(200);not null;default:''" json:"display_name"`
+	ID                uuid.UUID               `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
+	BusinessID        uuid.UUID               `gorm:"type:uuid;not null;index" json:"business_id"`
+	ChannelType       ChannelType             `gorm:"type:varchar(32);not null;index" json:"channel_type"`
+	Provider          string                  `gorm:"type:varchar(64);not null;index" json:"provider"`
+	PhoneNumber       string                  `gorm:"type:varchar(32);not null" json:"phone_number"`
+	PhoneNumberID     string                  `gorm:"type:varchar(128);not null;default:''" json:"phone_number_id"`
+	BusinessAccountID string                  `gorm:"type:varchar(128);not null;default:''" json:"business_account_id"`
+	WebhookURL        string                  `gorm:"type:text;not null;default:''" json:"webhook_url"`
+	DisplayName       string                  `gorm:"type:varchar(200);not null;default:''" json:"display_name"`
 	Metadata          JSONB                   `gorm:"type:jsonb;not null;default:'{}'" json:"metadata"`
 	Status            ChannelConnectionStatus `gorm:"type:varchar(20);not null;default:'pending';index" json:"status"`
 	CreatedAt         time.Time               `gorm:"not null;default:now()" json:"created_at"`
@@ -164,22 +171,22 @@ const (
 )
 
 type ChannelCredential struct {
-	ID             uuid.UUID               `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
-	ConnectionID   uuid.UUID               `gorm:"type:uuid;not null;index" json:"connection_id"`
-	CredentialType ChannelCredentialType   `gorm:"type:varchar(32);not null;index" json:"credential_type"`
-	ValueEncrypted string                  `gorm:"type:text;not null" json:"-"`
-	Last4          string                  `gorm:"type:varchar(8);not null;default:''" json:"last4,omitempty"`
-	ExpiresAt      *time.Time              `gorm:"type:timestamptz" json:"expires_at,omitempty"`
-	CreatedAt      time.Time               `gorm:"not null;default:now()" json:"created_at"`
-	UpdatedAt      time.Time               `gorm:"not null;default:now()" json:"updated_at"`
+	ID             uuid.UUID             `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
+	ConnectionID   uuid.UUID             `gorm:"type:uuid;not null;index" json:"connection_id"`
+	CredentialType ChannelCredentialType `gorm:"type:varchar(32);not null;index" json:"credential_type"`
+	ValueEncrypted string                `gorm:"type:text;not null" json:"-"`
+	Last4          string                `gorm:"type:varchar(8);not null;default:''" json:"last4,omitempty"`
+	ExpiresAt      *time.Time            `gorm:"type:timestamptz" json:"expires_at,omitempty"`
+	CreatedAt      time.Time             `gorm:"not null;default:now()" json:"created_at"`
+	UpdatedAt      time.Time             `gorm:"not null;default:now()" json:"updated_at"`
 }
 
 type ChannelWebhookEventStatus string
 
 const (
-	ChannelWebhookEventStatusQueued   ChannelWebhookEventStatus = "queued"
+	ChannelWebhookEventStatusQueued    ChannelWebhookEventStatus = "queued"
 	ChannelWebhookEventStatusProcessed ChannelWebhookEventStatus = "processed"
-	ChannelWebhookEventStatusFailed   ChannelWebhookEventStatus = "failed"
+	ChannelWebhookEventStatusFailed    ChannelWebhookEventStatus = "failed"
 )
 
 type ChannelWebhookEvent struct {
@@ -213,20 +220,21 @@ const (
 )
 
 type ChannelMessageDelivery struct {
-	ID                uuid.UUID                      `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
-	ConnectionID      uuid.UUID                      `gorm:"type:uuid;not null;index" json:"connection_id"`
-	BusinessID        uuid.UUID                      `gorm:"type:uuid;not null;index" json:"business_id"`
-	Direction         ChannelMessageDirection        `gorm:"type:varchar(16);not null;index" json:"direction"`
-	Recipient         string                         `gorm:"type:varchar(64);not null" json:"recipient"`
-	Text              string                         `gorm:"type:text;not null;default:''" json:"text,omitempty"`
-	MediaType         string                         `gorm:"type:varchar(32);not null;default:''" json:"media_type,omitempty"`
-	MediaURL          string                         `gorm:"type:text;not null;default:''" json:"media_url,omitempty"`
-	Caption           string                         `gorm:"type:text;not null;default:''" json:"caption,omitempty"`
-	ProviderMessageID string                         `gorm:"type:varchar(128);not null;index" json:"provider_message_id"`
-	Status            ChannelMessageDeliveryStatus   `gorm:"type:varchar(20);not null;default:'queued';index" json:"status"`
-	LastError         string                         `gorm:"type:text;not null;default:''" json:"last_error,omitempty"`
-	CreatedAt         time.Time                      `gorm:"not null;default:now()" json:"created_at"`
-	UpdatedAt         time.Time                      `gorm:"not null;default:now()" json:"updated_at"`
+	ID                uuid.UUID                    `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
+	ConnectionID      uuid.UUID                    `gorm:"type:uuid;not null;index" json:"connection_id"`
+	BusinessID        uuid.UUID                    `gorm:"type:uuid;not null;index" json:"business_id"`
+	Direction         ChannelMessageDirection      `gorm:"type:varchar(16);not null;index" json:"direction"`
+	Recipient         string                       `gorm:"type:varchar(64);not null" json:"recipient"`
+	Text              string                       `gorm:"type:text;not null;default:''" json:"text,omitempty"`
+	MediaType         string                       `gorm:"type:varchar(32);not null;default:''" json:"media_type,omitempty"`
+	MediaURL          string                       `gorm:"type:text;not null;default:''" json:"media_url,omitempty"`
+	Caption           string                       `gorm:"type:text;not null;default:''" json:"caption,omitempty"`
+	ProviderMessageID string                       `gorm:"type:varchar(128);not null;index" json:"provider_message_id"`
+	MessageCategory   string                       `gorm:"type:varchar(24);not null;default:'service'" json:"message_category"`
+	Status            ChannelMessageDeliveryStatus `gorm:"type:varchar(20);not null;default:'queued';index" json:"status"`
+	LastError         string                       `gorm:"type:text;not null;default:''" json:"last_error,omitempty"`
+	CreatedAt         time.Time                    `gorm:"not null;default:now()" json:"created_at"`
+	UpdatedAt         time.Time                    `gorm:"not null;default:now()" json:"updated_at"`
 }
 
 type AuthSession struct {

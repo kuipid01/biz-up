@@ -23,13 +23,16 @@ type PolicyContext struct {
 // Quote is the backend-resolved price and the exact range within which an
 // offer may be validated.
 type Quote struct {
-	Currency           string   `json:"currency"`
-	ReferencePrice     int64    `json:"reference_price_minor"`
-	MinimumAllowed     int64    `json:"minimum_allowed_minor"`
-	MaximumAllowed     int64    `json:"maximum_allowed_minor"`
-	NegotiationEnabled bool     `json:"negotiation_enabled"`
-	PolicyVersion      int      `json:"policy_version"`
-	PolicyReferences   []string `json:"policy_references"`
+	Currency           string `json:"currency"`
+	ReferencePrice     int64  `json:"reference_price_minor"`
+	MinimumAllowed     int64  `json:"minimum_allowed_minor"`
+	MaximumAllowed     int64  `json:"maximum_allowed_minor"`
+	NegotiationEnabled bool   `json:"negotiation_enabled"`
+	// RequiresReview marks an item priced above the business ceiling. The AI
+	// must not quote or persist an offer; the merchant decides the next step.
+	RequiresReview   bool     `json:"requires_review"`
+	PolicyVersion    int      `json:"policy_version"`
+	PolicyReferences []string `json:"policy_references"`
 }
 
 // ResolveEffectivePrice applies reference-price precedence and intersects all
@@ -71,8 +74,20 @@ func ResolveEffectivePrice(input PolicyContext) (Quote, error) {
 			reference = *policy.ListPriceMinor
 		}
 	}
-	if reference < business.MinAmountMinor || reference > business.MaxAmountMinor {
-		return Quote{}, apperrors.Conflict(fmt.Errorf("reference price violates business hard limits"))
+	if reference > business.MaxAmountMinor {
+		// A reference price above the ceiling is not a validation failure: it is
+		// an order the AI is not allowed to close alone. Return a quote that
+		// carries that decision so the caller can hand it to the merchant.
+		return Quote{
+			Currency:           business.Currency,
+			ReferencePrice:     reference,
+			MinimumAllowed:     reference,
+			MaximumAllowed:     reference,
+			NegotiationEnabled: false,
+			RequiresReview:     true,
+			PolicyVersion:      business.Version,
+			PolicyReferences:   references,
+		}, nil
 	}
 
 	minimum := business.MinAmountMinor
@@ -102,6 +117,13 @@ func ResolveEffectivePrice(input PolicyContext) (Quote, error) {
 			negotiationEnabled = false
 		}
 	}
+	// The minimum is a negotiation floor, not a product price filter. If an
+	// item is listed below that floor, it simply has no discount room: the AI
+	// sells at the listed price and does not negotiate below it.
+	if minimum > reference {
+		minimum = reference
+		negotiationEnabled = false
+	}
 	discountMinimum := minimumAfterDiscount(reference, maxDiscount)
 	if discountMinimum > minimum {
 		minimum = discountMinimum
@@ -129,6 +151,9 @@ type policyConstraints struct {
 // ValidateSuggestedOffer checks an AI or merchant-proposed integer amount
 // against the backend-computed quote; the suggestion never changes the quote.
 func ValidateSuggestedOffer(quote Quote, suggested int64) (int64, error) {
+	if quote.RequiresReview {
+		return 0, apperrors.Conflict(fmt.Errorf("this order requires merchant review before an offer can be quoted"))
+	}
 	if suggested < quote.MinimumAllowed || suggested > quote.MaximumAllowed {
 		return 0, apperrors.Invalid(fmt.Errorf("suggested amount is outside the permitted price range"))
 	}

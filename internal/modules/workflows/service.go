@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -21,6 +22,15 @@ type Service struct {
 	safeDeps Deps
 	logger   *slog.Logger
 	metrics  *Metrics
+
+	setupRefreshing sync.Map
+	usageHook       func(ctx context.Context, businessID, executionID uuid.UUID, occurredAt time.Time) error
+}
+
+// SetExecutionUsageHook lets billing charge one successful execution per
+// execution ID without coupling the workflow engine to the billing module.
+func (s *Service) SetExecutionUsageHook(hook func(ctx context.Context, businessID, executionID uuid.UUID, occurredAt time.Time) error) {
+	s.usageHook = hook
 }
 
 func NewService(repo *Repository, deps Deps, logger *slog.Logger) *Service {
@@ -364,6 +374,11 @@ func (s *Service) runExecutionFrom(ctx context.Context, exec *Execution, graph G
 	}
 	s.metrics.RecordExecution(time.Since(start), runErr != nil)
 	_ = s.repo.IncrementWorkflowRun(ctx, exec.WorkflowID, time.Now().UTC())
+	if status == ExecutionCompleted && mode != "test" && s.usageHook != nil {
+		if err := s.usageHook(ctx, exec.BusinessID, exec.ID, time.Now().UTC()); err != nil {
+			s.logger.Warn("workflow usage billing failed", "business_id", exec.BusinessID, "execution_id", exec.ID, "error", err)
+		}
+	}
 
 	s.logger.Info("workflow execution finished",
 		"correlation_id", exec.CorrelationID,
