@@ -7,7 +7,8 @@ import (
 
 func CORS(allowedOrigins []string) fiber.Handler {
 	return cors.New(cors.Config{
-		AllowOrigins: allowedOrigins,
+		AllowOrigins:     allowedOrigins,
+		AllowCredentials: true,
 		AllowMethods: []string{
 			fiber.MethodGet,
 			fiber.MethodHead,
@@ -20,6 +21,7 @@ func CORS(allowedOrigins []string) fiber.Handler {
 		AllowHeaders: []string{
 			fiber.HeaderAccept,
 			fiber.HeaderAuthorization,
+			"Cookie",
 			fiber.HeaderContentType,
 			fiber.HeaderXRequestID,
 		},

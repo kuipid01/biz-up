@@ -62,6 +62,24 @@ func (repository *fakeUsers) Create(_ context.Context, user *models.User) error 
 	return nil
 }
 
+func (repository *fakeUsers) ClaimStub(
+	_ context.Context,
+	id uuid.UUID,
+	passwordHash, firstName, lastName string,
+) (*models.User, error) {
+	user, ok := repository.byID[id]
+	if !ok {
+		return nil, apperrors.NotFound(errors.New("user not found"))
+	}
+	if user.PasswordHash != nil || user.GoogleSubject != nil {
+		return nil, apperrors.Conflict(errors.New("email already registered"))
+	}
+	user.PasswordHash = &passwordHash
+	user.FirstName = firstName
+	user.LastName = lastName
+	return user, nil
+}
+
 func (repository *fakeUsers) FindOrCreateGoogle(
 	_ context.Context,
 	email, subject, firstName, lastName string,
@@ -416,6 +434,34 @@ func TestPasswordResetAndChangeRevokeSessions(t *testing.T) {
 	}
 	if _, _, err := service.Login(ctx, user.Email, "AnotherPassword789"); err != nil {
 		t.Fatal("new password did not work after password change:", err)
+	}
+}
+
+func TestRegisterClaimsInvitedStub(t *testing.T) {
+	ctx := context.Background()
+	users := newFakeUsers()
+	stub := &models.User{
+		ID: uuid.New(), Email: "invited@example.com",
+		FirstName: "Invited", LastName: "Member",
+	}
+	users.byEmail[stub.Email] = stub
+	users.byID[stub.ID] = stub
+	service := newTestService(t, users, newFakeSessions())
+
+	claimed, tokens, err := service.Register(
+		ctx, "Real", "Person", "invited@example.com", "StrongPassword123",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if claimed.ID != stub.ID {
+		t.Fatal("claim created a second identity instead of completing the invited stub")
+	}
+	if claimed.PasswordHash == nil || claimed.EmailVerifiedAt != nil {
+		t.Fatal("claim must set a password and still require the email challenge")
+	}
+	if tokens.AccessToken != "" {
+		t.Fatal("claim issued a session before the email challenge")
 	}
 }
 

@@ -106,15 +106,20 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 		google = authhandler.NewGoogleHandler(authService, cfg, cfg.CORSAllowedOrigins)
 	}
 	authhandler.RegisterRoutes(
-		api.Group("/auth"),
+		api.Group("/auth", middleware.RateLimit(120, time.Minute)),
 		auth,
 		google,
 		middleware.Authenticate(authService),
+		middleware.RateLimit(20, time.Minute),
 	)
 
 	businesses := businessservice.New(businessrepository.New(db))
 	businessHandler := businesshandler.New(businesses)
-	protectedBusinesses := api.Group("/businesses", middleware.Authenticate(authService))
+	protectedBusinesses := api.Group(
+		"/businesses",
+		middleware.Authenticate(authService),
+		middleware.RequireBusinessPermission(businesses, businessPermissionForRoute),
+	)
 	businesshandler.RegisterRoutes(
 		protectedBusinesses,
 		businessHandler,
@@ -247,8 +252,14 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 
 	conversationRepo := conversations.NewRepository(db)
 	conversationService := conversations.NewService(conversationRepo, customerRepo, whatsappService)
+	if len(cfg.CORSAllowedOrigins) > 0 {
+		conversationService.SetPublicWebURL(cfg.CORSAllowedOrigins[0])
+	}
 	conversationHandler := conversations.NewHandler(conversationService)
+	conversationHandler.SetMediaStore(mediaStore)
+	conversationHandler.SetSecureCookies(cfg.Environment == "production")
 	conversations.RegisterRoutes(protectedCatalogue, conversationHandler)
+	conversations.RegisterPublicRoutes(api, conversationHandler)
 
 	wallets.PaystackBaseURL = cfg.PaystackBaseURL
 	wallets.DPOPayURL = cfg.DPOPayURL
@@ -293,10 +304,17 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 		staff.NewRepository(db),
 		billingService,
 		mailSender,
+		businesses,
 		staff.Config{FrontendURL: staffFrontendURL},
 	))
-	staff.RegisterRoutes(protectedCatalogue, staffHandler, middleware.RequireBusinessAdmin(businesses))
-	staff.RegisterInvitationRoutes(api, staffHandler, middleware.Authenticate(authService))
+	staff.RegisterRoutes(protectedCatalogue, staffHandler)
+	staff.RegisterAccountRoutes(
+		api,
+		staffHandler,
+		middleware.Authenticate(authService),
+		middleware.OptionalAuthenticate(authService),
+		authService,
+	)
 	catalogueDrafter.SetUsageMeter(billingService)
 	if whatsappService != nil {
 		whatsappService.SetDeliveryUsageHook(billingService.RecordWhatsAppDelivery)
@@ -391,9 +409,11 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 	return nil
 }
 
-// businessPermissionForRoute maps a workspace URL to the permission that
-// guards it. Owner and admin roles bypass this check in the service.
-func businessPermissionForRoute(_ string, path string) string {
+// businessPermissionForRoute maps a workspace URL and method to the fine
+// grained permission that guards it. Unknown areas stay available to any
+// active member; access is still resolved from live membership, never from the
+// session token.
+func businessPermissionForRoute(method, path string) string {
 	parts := strings.Split(strings.Trim(path, "/"), "/")
 	businessIndex := -1
 	for index, part := range parts {
@@ -405,27 +425,53 @@ func businessPermissionForRoute(_ string, path string) string {
 	if businessIndex < 0 || len(parts) <= businessIndex+2 {
 		return ""
 	}
-	switch parts[businessIndex+2] {
+	read := method == "GET" || method == "HEAD"
+	area := parts[businessIndex+2]
+	switch area {
 	case "staff":
-		return "staff"
+		if read {
+			return "staff:read"
+		}
+		if strings.Contains(path, "/invitations") {
+			return "staff:invite"
+		}
+		return "staff:manage"
 	case "jobs":
-		return "jobs"
-	case "products", "categories", "variants", "imports", "pricing":
-		return "products"
+		return ""
+	case "products", "categories", "variants", "imports", "pricing", "uploads":
+		if read {
+			return "catalogue:read"
+		}
+		return "catalogue:write"
 	case "customers", "customer-addresses":
-		return "customers"
+		if read {
+			return "sales:read"
+		}
+		return "sales:write"
 	case "orders", "shipping":
-		return "orders"
+		if read {
+			return "sales:read"
+		}
+		return "sales:write"
 	case "conversations", "integrations":
-		return "inbox"
+		if read {
+			return "support:read"
+		}
+		return "support:write"
 	case "automations", "workflows":
-		return "automations"
-	case "billing", "wallet", "payments":
-		return "billing"
+		return "channels:manage"
+	case "billing", "payments", "wallet", "subscriptions":
+		if read {
+			return "finance:read"
+		}
+		if area == "subscriptions" || strings.Contains(path, "/subscriptions") {
+			return "billing:manage"
+		}
+		return "finance:write"
 	case "analytics", "reports":
-		return "reports"
+		return "finance:read"
 	case "settings":
-		return "settings"
+		return "business:settings"
 	default:
 		return ""
 	}

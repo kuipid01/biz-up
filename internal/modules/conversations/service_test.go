@@ -15,12 +15,16 @@ import (
 type mockConversationRepo struct {
 	conversations map[uuid.UUID]*Conversation
 	messages      map[uuid.UUID][]*ConversationMessage
+	grants        map[string]*ConversationAccessGrant
+	sessions      map[string]*ConversationSession
 }
 
 func newMockConversationRepo() *mockConversationRepo {
 	return &mockConversationRepo{
 		conversations: make(map[uuid.UUID]*Conversation),
 		messages:      make(map[uuid.UUID][]*ConversationMessage),
+		grants:        make(map[string]*ConversationAccessGrant),
+		sessions:      make(map[string]*ConversationSession),
 	}
 }
 
@@ -94,6 +98,129 @@ func (m *mockConversationRepo) MarkAsRead(ctx context.Context, businessID, convI
 		c.UnreadCount = 0
 	}
 	return nil
+}
+
+func (m *mockConversationRepo) CreateMessageWithAttachments(ctx context.Context, msg *ConversationMessage, attachmentIDs []uuid.UUID) error {
+	return m.CreateMessage(ctx, msg)
+}
+
+func (m *mockConversationRepo) FindMessageByClientID(ctx context.Context, conversationID uuid.UUID, clientID string) (*ConversationMessage, error) {
+	for _, msg := range m.messages[conversationID] {
+		if clientID != "" && msg.ClientID == clientID {
+			return msg, nil
+		}
+	}
+	return nil, nil
+}
+
+func (m *mockConversationRepo) ListMessagesBefore(ctx context.Context, conversationID uuid.UUID, before *time.Time, limit int) ([]ConversationMessage, error) {
+	return m.ListMessages(ctx, conversationID, limit, 0)
+}
+
+func (m *mockConversationRepo) MarkCustomerRead(ctx context.Context, convID uuid.UUID) error {
+	return nil
+}
+
+func (m *mockConversationRepo) CustomerUnreadCount(ctx context.Context, convID uuid.UUID) (int64, error) {
+	return 0, nil
+}
+
+func (m *mockConversationRepo) CustomerOnline(ctx context.Context, convID uuid.UUID) (bool, error) {
+	return len(m.sessions) > 0, nil
+}
+
+func (m *mockConversationRepo) CreateAttachments(ctx context.Context, attachments []ConversationAttachment) error {
+	return nil
+}
+
+func (m *mockConversationRepo) GetAttachment(ctx context.Context, conversationID, attachmentID uuid.UUID) (*ConversationAttachment, error) {
+	return &ConversationAttachment{ID: attachmentID, ConversationID: conversationID, URL: "https://example.com/image.jpg"}, nil
+}
+
+func (m *mockConversationRepo) AttachToMessage(ctx context.Context, conversationID, messageID uuid.UUID, attachmentIDs []uuid.UUID) error {
+	return nil
+}
+
+func (m *mockConversationRepo) CreateAccessGrant(ctx context.Context, grant *ConversationAccessGrant) error {
+	if grant.ID == uuid.Nil {
+		grant.ID = uuid.New()
+	}
+	m.grants[grant.TokenHash] = grant
+	return nil
+}
+
+func (m *mockConversationRepo) GetAccessGrantByHash(ctx context.Context, tokenHash string) (*ConversationAccessGrant, error) {
+	return m.grants[tokenHash], nil
+}
+
+func (m *mockConversationRepo) GetAccessGrant(ctx context.Context, businessID, conversationID, grantID uuid.UUID) (*ConversationAccessGrant, error) {
+	for _, grant := range m.grants {
+		if grant.ID == grantID && grant.BusinessID == businessID && grant.ConversationID == conversationID {
+			return grant, nil
+		}
+	}
+	return nil, nil
+}
+
+func (m *mockConversationRepo) ListAccessGrants(ctx context.Context, businessID, conversationID uuid.UUID) ([]ConversationAccessGrant, error) {
+	return nil, nil
+}
+
+func (m *mockConversationRepo) RevokeAccessGrant(ctx context.Context, businessID, conversationID, grantID uuid.UUID) error {
+	now := time.Now().UTC()
+	for _, grant := range m.grants {
+		if grant.ID == grantID {
+			grant.RevokedAt = &now
+		}
+	}
+	for _, session := range m.sessions {
+		if session.AccessGrantID == grantID {
+			session.RevokedAt = &now
+		}
+	}
+	return nil
+}
+
+func (m *mockConversationRepo) CreateSession(ctx context.Context, session *ConversationSession) error {
+	if session.ID == uuid.Nil {
+		session.ID = uuid.New()
+	}
+	m.sessions[session.TokenHash] = session
+	return nil
+}
+
+func (m *mockConversationRepo) GetSessionByHash(ctx context.Context, tokenHash string) (*ConversationSession, error) {
+	return m.sessions[tokenHash], nil
+}
+
+func (m *mockConversationRepo) TouchSession(ctx context.Context, sessionID uuid.UUID) error {
+	return nil
+}
+
+func (m *mockConversationRepo) RevokeSession(ctx context.Context, sessionID uuid.UUID) error {
+	return nil
+}
+
+func (m *mockConversationRepo) TouchGrant(ctx context.Context, grantID uuid.UUID) error { return nil }
+
+func (m *mockConversationRepo) RecordAuditEvent(ctx context.Context, event *ConversationAuditEvent) error {
+	return nil
+}
+
+func (m *mockConversationRepo) GetBusiness(ctx context.Context, businessID uuid.UUID) (*PublicBusiness, error) {
+	return &PublicBusiness{ID: businessID, Name: "Test store", Currency: "NGN"}, nil
+}
+
+func (m *mockConversationRepo) ListPublicProducts(ctx context.Context, businessID uuid.UUID, limit, offset int, search string) ([]PublicProduct, error) {
+	return nil, nil
+}
+
+func (m *mockConversationRepo) GetPublicProduct(ctx context.Context, businessID, productID uuid.UUID) (*PublicProduct, error) {
+	return nil, nil
+}
+
+func (m *mockConversationRepo) ProductCard(ctx context.Context, businessID, productID uuid.UUID) (map[string]any, error) {
+	return nil, nil
 }
 
 type mockCustomerFinder struct {
@@ -285,3 +412,81 @@ func TestUpdateStatusAndMarkAsRead(t *testing.T) {
 	}
 }
 
+func TestAccessTokenExchangeVerificationAndRevocation(t *testing.T) {
+	repo := newMockConversationRepo()
+	svc := NewService(repo, nil, nil)
+	svc.SetPublicWebURL("https://shop.example")
+	now := time.Date(2026, 11, 17, 12, 0, 0, 0, time.UTC)
+	svc.now = func() time.Time { return now }
+
+	businessID := uuid.New()
+	conv := &Conversation{ID: uuid.New(), BusinessID: businessID, Status: ConversationStatusYou}
+	_ = repo.CreateConversation(context.Background(), conv)
+	grant := &ConversationAccessGrant{
+		ID: uuid.New(), BusinessID: businessID, ConversationID: conv.ID,
+		TokenHash: hashToken("link-token"), ExpiresAt: now.Add(time.Hour),
+		AllowReplies: true, AllowUploads: true,
+	}
+	_ = repo.CreateAccessGrant(context.Background(), grant)
+	if grant.TokenHash == "link-token" || len(grant.TokenHash) != 64 {
+		t.Fatal("access token must only be stored as a hash")
+	}
+
+	rawSession, session, err := svc.ExchangeAccessToken(context.Background(), "link-token", "")
+	if err != nil {
+		t.Fatalf("exchange token: %v", err)
+	}
+	if rawSession == "" || session.TokenHash == rawSession {
+		t.Fatal("browser session token must be random and stored hashed")
+	}
+	if _, _, _, err := svc.AuthenticateSession(context.Background(), rawSession); err != nil {
+		t.Fatalf("authenticate session: %v", err)
+	}
+	if err := svc.RevokeAccessGrant(context.Background(), businessID, conv.ID, grant.ID, uuid.Nil); err != nil {
+		t.Fatalf("revoke grant: %v", err)
+	}
+	if _, _, _, err := svc.AuthenticateSession(context.Background(), rawSession); err == nil {
+		t.Fatal("existing session still works after its access grant was revoked")
+	}
+
+	verificationGrant := &ConversationAccessGrant{
+		ID: uuid.New(), BusinessID: businessID, ConversationID: conv.ID,
+		TokenHash: hashToken("verify-token"), ExpiresAt: now.Add(time.Hour),
+		RequireVerification: true, VerificationHash: hashToken("verify-token:123456"),
+		AllowReplies: true,
+	}
+	_ = repo.CreateAccessGrant(context.Background(), verificationGrant)
+	if _, _, err := svc.ExchangeAccessToken(context.Background(), "verify-token", "000000"); err == nil {
+		t.Fatal("verification link opened with the wrong code")
+	}
+	if _, _, err := svc.ExchangeAccessToken(context.Background(), "verify-token", "123456"); err != nil {
+		t.Fatalf("verification link rejected the correct code: %v", err)
+	}
+
+	expiredGrant := &ConversationAccessGrant{
+		ID: uuid.New(), BusinessID: businessID, ConversationID: conv.ID,
+		TokenHash: hashToken("expired-token"), ExpiresAt: now.Add(-time.Minute),
+	}
+	_ = repo.CreateAccessGrant(context.Background(), expiredGrant)
+	if _, _, err := svc.ExchangeAccessToken(context.Background(), "expired-token", ""); err == nil {
+		t.Fatal("expired access link was accepted")
+	}
+}
+
+func TestHashTokenAndVerificationCode(t *testing.T) {
+	if hashToken("same") != hashToken("same") || hashToken("same") == hashToken("different") {
+		t.Fatal("token hashing is not deterministic")
+	}
+	first, err := randomToken(32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, _ := randomToken(32)
+	if first == second || len(first) < 40 {
+		t.Fatal("random tokens are not sufficiently unique")
+	}
+	code, err := randomVerificationCode()
+	if err != nil || len(code) != 6 {
+		t.Fatalf("verification code = %q, err = %v", code, err)
+	}
+}

@@ -23,8 +23,32 @@ type ConversationRepository interface {
 	ListConversations(ctx context.Context, businessID uuid.UUID, filter ConversationFilter) ([]ConversationListItem, int64, ConversationCounts, error)
 	UpdateConversation(ctx context.Context, conv *Conversation) error
 	CreateMessage(ctx context.Context, msg *ConversationMessage) error
+	CreateMessageWithAttachments(ctx context.Context, msg *ConversationMessage, attachmentIDs []uuid.UUID) error
 	ListMessages(ctx context.Context, conversationID uuid.UUID, limit, offset int) ([]ConversationMessage, error)
 	MarkAsRead(ctx context.Context, businessID, convID uuid.UUID) error
+	FindMessageByClientID(ctx context.Context, conversationID uuid.UUID, clientID string) (*ConversationMessage, error)
+	ListMessagesBefore(ctx context.Context, conversationID uuid.UUID, before *time.Time, limit int) ([]ConversationMessage, error)
+	MarkCustomerRead(ctx context.Context, convID uuid.UUID) error
+	CustomerUnreadCount(ctx context.Context, convID uuid.UUID) (int64, error)
+	CustomerOnline(ctx context.Context, convID uuid.UUID) (bool, error)
+	CreateAttachments(ctx context.Context, attachments []ConversationAttachment) error
+	GetAttachment(ctx context.Context, conversationID, attachmentID uuid.UUID) (*ConversationAttachment, error)
+	AttachToMessage(ctx context.Context, conversationID, messageID uuid.UUID, attachmentIDs []uuid.UUID) error
+	CreateAccessGrant(ctx context.Context, grant *ConversationAccessGrant) error
+	GetAccessGrantByHash(ctx context.Context, tokenHash string) (*ConversationAccessGrant, error)
+	GetAccessGrant(ctx context.Context, businessID, conversationID, grantID uuid.UUID) (*ConversationAccessGrant, error)
+	ListAccessGrants(ctx context.Context, businessID, conversationID uuid.UUID) ([]ConversationAccessGrant, error)
+	RevokeAccessGrant(ctx context.Context, businessID, conversationID, grantID uuid.UUID) error
+	CreateSession(ctx context.Context, session *ConversationSession) error
+	GetSessionByHash(ctx context.Context, tokenHash string) (*ConversationSession, error)
+	TouchSession(ctx context.Context, sessionID uuid.UUID) error
+	RevokeSession(ctx context.Context, sessionID uuid.UUID) error
+	TouchGrant(ctx context.Context, grantID uuid.UUID) error
+	RecordAuditEvent(ctx context.Context, event *ConversationAuditEvent) error
+	GetBusiness(ctx context.Context, businessID uuid.UUID) (*PublicBusiness, error)
+	ListPublicProducts(ctx context.Context, businessID uuid.UUID, limit, offset int, search string) ([]PublicProduct, error)
+	GetPublicProduct(ctx context.Context, businessID, productID uuid.UUID) (*PublicProduct, error)
+	ProductCard(ctx context.Context, businessID, productID uuid.UUID) (map[string]any, error)
 }
 
 type CustomerFinder interface {
@@ -40,6 +64,8 @@ type Service struct {
 	customerFinder CustomerFinder
 	whatsappSender WhatsAppMessageSender
 	now            func() time.Time
+	hub            *Hub
+	publicWebURL   string
 }
 
 func NewService(repo ConversationRepository, customerFinder CustomerFinder, whatsappSender WhatsAppMessageSender) *Service {
@@ -48,7 +74,26 @@ func NewService(repo ConversationRepository, customerFinder CustomerFinder, what
 		customerFinder: customerFinder,
 		whatsappSender: whatsappSender,
 		now:            time.Now,
+		hub:            NewHub(),
 	}
+}
+
+// SetPublicWebURL sets the customer-facing origin used in secure chat links.
+func (s *Service) SetPublicWebURL(value string) {
+	s.publicWebURL = strings.TrimRight(strings.TrimSpace(value), "/")
+}
+
+// SetEventHub replaces the in-process fan-out used for streamed chat updates.
+func (s *Service) SetEventHub(hub *Hub) {
+	if hub != nil {
+		s.hub = hub
+	}
+}
+
+// Subscribe observes persisted conversation changes. Missed in-process events
+// are recovered by the clients' polling fallback.
+func (s *Service) Subscribe(conversationID uuid.UUID) (<-chan Event, func()) {
+	return s.hub.Subscribe(conversationID)
 }
 
 func (s *Service) ListConversations(ctx context.Context, businessID uuid.UUID, filter ConversationFilter) (*ConversationListResponse, error) {
@@ -75,6 +120,27 @@ func (s *Service) ListConversations(ctx context.Context, businessID uuid.UUID, f
 	}, nil
 }
 
+// CreateConversation starts a browser conversation for an existing customer or
+// an anonymous web visitor. It never creates a duplicate customer record.
+func (s *Service) CreateConversation(ctx context.Context, businessID uuid.UUID, customerID *uuid.UUID) (*Conversation, error) {
+	if businessID == uuid.Nil {
+		return nil, apperrors.Invalid(fmt.Errorf("business_id is required"))
+	}
+	now := s.now().UTC()
+	conv := &Conversation{
+		BusinessID:      businessID,
+		CustomerID:      customerID,
+		Channel:         "web",
+		Status:          ConversationStatusYou,
+		LastMessageAt:   now,
+		LastMessageText: "",
+	}
+	if err := s.repo.CreateConversation(ctx, conv); err != nil {
+		return nil, err
+	}
+	return s.repo.GetConversationByID(ctx, businessID, conv.ID)
+}
+
 func (s *Service) GetConversation(ctx context.Context, businessID, convID uuid.UUID) (*Conversation, error) {
 	if businessID == uuid.Nil || convID == uuid.Nil {
 		return nil, apperrors.Invalid(fmt.Errorf("business_id and conversation_id are required"))
@@ -86,6 +152,12 @@ func (s *Service) GetConversation(ctx context.Context, businessID, convID uuid.U
 			return nil, apperrors.NotFound(fmt.Errorf("conversation not found"))
 		}
 		return nil, err
+	}
+	for index := range conv.Messages {
+		conv.Messages[index] = s.presentMessage(ctx, businessID, &conv.Messages[index])
+	}
+	if online, err := s.repo.CustomerOnline(ctx, conv.ID); err == nil {
+		conv.CustomerOnline = online
 	}
 	return conv, nil
 }
@@ -118,61 +190,6 @@ func (s *Service) MarkAsRead(ctx context.Context, businessID, convID uuid.UUID) 
 		return apperrors.Invalid(fmt.Errorf("business_id and conversation_id are required"))
 	}
 	return s.repo.MarkAsRead(ctx, businessID, convID)
-}
-
-func (s *Service) SendMerchantReply(ctx context.Context, businessID, convID uuid.UUID, dto SendMessageDTO) (*ConversationMessage, error) {
-	conv, err := s.GetConversation(ctx, businessID, convID)
-	if err != nil {
-		return nil, err
-	}
-
-	text := strings.TrimSpace(dto.Text)
-	if text == "" && strings.TrimSpace(dto.MediaURL) == "" {
-		return nil, apperrors.Invalid(fmt.Errorf("message text or media_url is required"))
-	}
-
-	msg := &ConversationMessage{
-		ConversationID: conv.ID,
-		BusinessID:     businessID,
-		SenderRole:     SenderRoleYou,
-		Text:           text,
-		MediaType:      strings.TrimSpace(dto.MediaType),
-		MediaURL:       strings.TrimSpace(dto.MediaURL),
-		Status:         "sent",
-	}
-
-	// 1. Dispatch outbound message to customer WhatsApp if configured
-	if conv.Channel == "whatsapp" && s.whatsappSender != nil && conv.ChannelConnectionID != nil {
-		recipient := ""
-		if conv.Customer != nil && conv.Customer.Phone != nil {
-			recipient = *conv.Customer.Phone
-		}
-		if recipient != "" {
-			delivery, sendErr := s.whatsappSender.SendMessage(ctx, whatsapp.SendMessageRequest{
-				ConnectionID: *conv.ChannelConnectionID,
-				Recipient:    recipient,
-				Text:         text,
-				MediaURL:     dto.MediaURL,
-			})
-			if sendErr == nil && delivery != nil {
-				msg.ProviderMessageID = delivery.ProviderMessageID
-				msg.Status = string(delivery.Status)
-			}
-		}
-	}
-
-	// 2. Save conversation message
-	if err := s.repo.CreateMessage(ctx, msg); err != nil {
-		return nil, fmt.Errorf("record conversation message: %w", err)
-	}
-
-	// 3. Update conversation state (takeover by human merchant)
-	conv.Status = ConversationStatusYou
-	conv.LastMessageText = text
-	conv.LastMessageAt = s.now().UTC()
-	_ = s.repo.UpdateConversation(ctx, conv)
-
-	return msg, nil
 }
 
 func (s *Service) HandleInboundWhatsApp(
@@ -241,10 +258,17 @@ func (s *Service) HandleInboundWhatsApp(
 		SenderRole:        SenderRoleCustomer,
 		SenderID:          cleanPhone,
 		Text:              strings.TrimSpace(text),
+		MessageType:       MessageTypeText,
 		MediaType:         strings.TrimSpace(mediaType),
 		MediaURL:          strings.TrimSpace(mediaURL),
 		ProviderMessageID: strings.TrimSpace(providerMessageID),
 		Status:            "delivered",
+	}
+	if strings.TrimSpace(mediaURL) != "" {
+		msg.MessageType = MessageTypeImage
+		if msg.Text == "" {
+			msg.Text = "Photo"
+		}
 	}
 
 	if err := s.repo.CreateMessage(ctx, msg); err != nil {
@@ -253,4 +277,3 @@ func (s *Service) HandleInboundWhatsApp(
 
 	return msg, nil
 }
-

@@ -220,6 +220,12 @@ func (repository *Repository) ResetPassword(
 			if err := updatePassword(tx, userID, passwordHash, now); err != nil {
 				return err
 			}
+			// Proving control of the reset code also proves the email address,
+			// which is how invited placeholder accounts finish setting up.
+			if err := tx.Model(&models.User{}).Where("id = ? AND email_verified_at IS NULL", userID).
+				Updates(map[string]any{"email_verified_at": now, "updated_at": now}).Error; err != nil {
+				return fmt.Errorf("verify email after password reset: %w", err)
+			}
 			return revokeUserSessions(tx, userID, now)
 		},
 	)

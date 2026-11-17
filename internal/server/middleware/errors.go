@@ -51,9 +51,13 @@ func ErrorHandler(logger *slog.Logger) fiber.ErrorHandler {
 			)
 		}
 
+		code := errorCode(status)
+		if publicCode := apperrors.ErrorCode(err); publicCode != "" {
+			code = publicCode
+		}
 		return c.Status(status).JSON(errorResponse{
 			Error: errorDetails{
-				Code:    errorCode(status),
+				Code:    code,
 				Message: message,
 			},
 			RequestID: c.GetRespHeader(fiber.HeaderXRequestID),

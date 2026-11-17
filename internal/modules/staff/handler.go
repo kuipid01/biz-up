@@ -1,6 +1,7 @@
 package staff
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"time"
@@ -8,45 +9,66 @@ import (
 	"github.com/gofiber/fiber/v3"
 	"github.com/google/uuid"
 
+	"github.com/kuipid01/bizup/internal/database/models"
+	authservice "github.com/kuipid01/bizup/internal/modules/auth/service"
 	apperrors "github.com/kuipid01/bizup/internal/platform/errors"
 )
 
-type Handler struct{ service *Service }
+type SessionIssuer interface {
+	Login(context.Context, string, string) (*models.User, authservice.Tokens, error)
+}
+
+type Handler struct {
+	service  *Service
+	sessions SessionIssuer
+}
 
 func NewHandler(service *Service) *Handler { return &Handler{service: service} }
 
-func RegisterRoutes(
-	router fiber.Router,
-	handler *Handler,
-	requireBusinessAdmin fiber.Handler,
-) {
+// RegisterRoutes mounts workspace-scoped team and job endpoints. Permission
+// enforcement happens in the workspace route group; the service also checks
+// the actor's live role for every mutation.
+func RegisterRoutes(router fiber.Router, handler *Handler) {
 	router.Get("/jobs", handler.ListJobs)
 	router.Post("/jobs", handler.CreateJob)
 	router.Patch("/jobs/:jobID", handler.UpdateJob)
 	router.Delete("/jobs/:jobID", handler.CancelJob)
 
 	router.Get("/staff", handler.ListTeam)
-	router.Post("/staff/invitations", requireBusinessAdmin, handler.Invite)
-	router.Post("/staff/invitations/:invitationID/resend", requireBusinessAdmin, handler.ResendInvitation)
-	router.Delete("/staff/invitations/:invitationID", requireBusinessAdmin, handler.RevokeInvitation)
-	router.Patch("/staff/:memberID", requireBusinessAdmin, handler.UpdateMember)
-	router.Delete("/staff/:memberID", requireBusinessAdmin, handler.RemoveMember)
+	router.Post("/staff/invitations", handler.Invite)
+	router.Post("/staff/invitations/:invitationID/resend", handler.ResendInvitation)
+	router.Delete("/staff/invitations/:invitationID", handler.RevokeInvitation)
+	router.Patch("/staff/:memberID", handler.UpdateMember)
+	router.Delete("/staff/:memberID", handler.RemoveMember)
 }
 
-// RegisterInvitationRoutes mounts the authenticated acceptance endpoints. The
-// preview is intentionally public: the unguessable token is the credential and
-// the response never exposes the full member record.
-func RegisterInvitationRoutes(router fiber.Router, handler *Handler, authenticate fiber.Handler) {
-	router.Get("/staff/invitations/preview", handler.PreviewInvitation)
-	router.Post("/staff/invitations/accept", authenticate, handler.AcceptInvitation)
+// RegisterAccountRoutes mounts invitation preview/acceptance and the
+// account-level /me context used by the workspace layout. The preview is
+// public because the unguessable token is the credential; acceptance is
+// optional-auth so a new invitee can claim the stub account in one step.
+func RegisterAccountRoutes(
+	api fiber.Router,
+	handler *Handler,
+	authenticate fiber.Handler,
+	optionalAuthenticate fiber.Handler,
+	sessions SessionIssuer,
+) {
+	handler.sessions = sessions
+
+	api.Get("/invitations/preview", handler.PreviewInvitation)
+	api.Post("/invitations/accept", optionalAuthenticate, handler.AcceptInvitation)
+	// Compatibility aliases from the first staff release.
+	api.Get("/staff/invitations/preview", handler.PreviewInvitation)
+	api.Post("/staff/invitations/accept", optionalAuthenticate, handler.AcceptInvitation)
+
+	account := api.Group("/me", authenticate)
+	account.Get("/context", handler.Context)
+	account.Get("/invitations", handler.ListInvitations)
+	account.Post("/invitations/:invitationID/accept", handler.AcceptInvitationByID)
+	account.Post("/invitations/:invitationID/decline", handler.DeclineInvitation)
 }
 
 func (h *Handler) listTeam(c fiber.Ctx) (*TeamOverview, error) {
-	userID, ok := c.Locals("user_id").(uuid.UUID)
-	if !ok {
-		return nil, apperrors.Unauthenticated(nil)
-	}
-	_ = userID
 	businessID, err := businessIDFrom(c)
 	if err != nil {
 		return nil, err
@@ -73,7 +95,10 @@ type inviteRequest struct {
 }
 
 func (h *Handler) Invite(c fiber.Ctx) error {
-	userID, _ := c.Locals("user_id").(uuid.UUID)
+	userID, ok := c.Locals("user_id").(uuid.UUID)
+	if !ok {
+		return apperrors.Unauthenticated(nil)
+	}
 	businessID, err := businessIDFrom(c)
 	if err != nil {
 		return err
@@ -94,6 +119,10 @@ func (h *Handler) Invite(c fiber.Ctx) error {
 }
 
 func (h *Handler) ResendInvitation(c fiber.Ctx) error {
+	userID, ok := c.Locals("user_id").(uuid.UUID)
+	if !ok {
+		return apperrors.Unauthenticated(nil)
+	}
 	businessID, err := businessIDFrom(c)
 	if err != nil {
 		return err
@@ -102,7 +131,7 @@ func (h *Handler) ResendInvitation(c fiber.Ctx) error {
 	if err != nil {
 		return apperrors.NotFound(err)
 	}
-	invitation, err := h.service.ResendInvitation(c.Context(), businessID, invitationID)
+	invitation, err := h.service.ResendInvitation(c.Context(), userID, businessID, invitationID)
 	if err != nil {
 		return err
 	}
@@ -110,6 +139,10 @@ func (h *Handler) ResendInvitation(c fiber.Ctx) error {
 }
 
 func (h *Handler) RevokeInvitation(c fiber.Ctx) error {
+	userID, ok := c.Locals("user_id").(uuid.UUID)
+	if !ok {
+		return apperrors.Unauthenticated(nil)
+	}
 	businessID, err := businessIDFrom(c)
 	if err != nil {
 		return err
@@ -118,7 +151,7 @@ func (h *Handler) RevokeInvitation(c fiber.Ctx) error {
 	if err != nil {
 		return apperrors.NotFound(err)
 	}
-	if err := h.service.RevokeInvitation(c.Context(), businessID, invitationID); err != nil {
+	if err := h.service.RevokeInvitation(c.Context(), userID, businessID, invitationID); err != nil {
 		return err
 	}
 	return c.SendStatus(fiber.StatusNoContent)
@@ -132,22 +165,114 @@ func (h *Handler) PreviewInvitation(c fiber.Ctx) error {
 	return c.JSON(preview)
 }
 
+type acceptInvitationRequest struct {
+	Token     string `json:"token"`
+	FirstName string `json:"first_name"`
+	LastName  string `json:"last_name"`
+	Password  string `json:"password"`
+}
+
 func (h *Handler) AcceptInvitation(c fiber.Ctx) error {
+	var request acceptInvitationRequest
+	if err := c.Bind().JSON(&request); err != nil {
+		return apperrors.Invalid(fmt.Errorf("invalid JSON request"))
+	}
+	if userID, ok := c.Locals("user_id").(uuid.UUID); ok {
+		business, err := h.service.AcceptInvitation(c.Context(), userID, request.Token)
+		if err != nil {
+			return err
+		}
+		return c.JSON(fiber.Map{"business_id": business.ID, "business_name": business.Name})
+	}
+	if strings.TrimSpace(request.Password) == "" {
+		return apperrors.WithCode(
+			apperrors.UnauthenticatedWithPublicMessage(
+				fmt.Errorf("sign in first"), "Sign in to accept this invitation.",
+			),
+			"sign_in_required", "Sign in to accept this invitation.",
+		)
+	}
+	user, business, err := h.service.ClaimAndAccept(c.Context(), request.Token, ClaimInput{
+		FirstName: request.FirstName, LastName: request.LastName, Password: request.Password,
+	})
+	if err != nil {
+		return err
+	}
+	if h.sessions == nil {
+		return fmt.Errorf("session issuer is not configured")
+	}
+	user, tokens, err := h.sessions.Login(c.Context(), user.Email, request.Password)
+	if err != nil {
+		return err
+	}
+	return c.JSON(fiber.Map{
+		"token_type":         "Bearer",
+		"access_token":       tokens.AccessToken,
+		"refresh_token":      tokens.RefreshToken,
+		"access_expires_in":  tokens.AccessExpiresIn,
+		"refresh_expires_in": tokens.RefreshExpiresIn,
+		"user": fiber.Map{
+			"id": user.ID.String(), "first_name": user.FirstName, "last_name": user.LastName,
+			"email": user.Email, "email_verified_at": user.EmailVerifiedAt,
+		},
+		"business_id":   business.ID,
+		"business_name": business.Name,
+	})
+}
+
+func (h *Handler) Context(c fiber.Ctx) error {
 	userID, ok := c.Locals("user_id").(uuid.UUID)
 	if !ok {
 		return apperrors.Unauthenticated(nil)
 	}
-	var request struct {
-		Token string `json:"token"`
+	context, err := h.service.Context(c.Context(), userID)
+	if err != nil {
+		return err
 	}
-	if err := c.Bind().JSON(&request); err != nil {
-		return apperrors.Invalid(fmt.Errorf("invalid JSON request"))
+	return c.JSON(context)
+}
+
+func (h *Handler) ListInvitations(c fiber.Ctx) error {
+	userID, ok := c.Locals("user_id").(uuid.UUID)
+	if !ok {
+		return apperrors.Unauthenticated(nil)
 	}
-	business, err := h.service.AcceptInvitation(c.Context(), userID, request.Token)
+	invitations, err := h.service.PendingInvitations(c.Context(), userID)
+	if err != nil {
+		return err
+	}
+	return c.JSON(fiber.Map{"invitations": invitations})
+}
+
+func (h *Handler) AcceptInvitationByID(c fiber.Ctx) error {
+	userID, ok := c.Locals("user_id").(uuid.UUID)
+	if !ok {
+		return apperrors.Unauthenticated(nil)
+	}
+	invitationID, err := uuid.Parse(c.Params("invitationID"))
+	if err != nil {
+		return apperrors.NotFound(err)
+	}
+	business, err := h.service.AcceptInvitationByID(c.Context(), userID, invitationID)
 	if err != nil {
 		return err
 	}
 	return c.JSON(fiber.Map{"business_id": business.ID, "business_name": business.Name})
+}
+
+func (h *Handler) DeclineInvitation(c fiber.Ctx) error {
+	userID, ok := c.Locals("user_id").(uuid.UUID)
+	if !ok {
+		return apperrors.Unauthenticated(nil)
+	}
+	invitationID, err := uuid.Parse(c.Params("invitationID"))
+	if err != nil {
+		return apperrors.NotFound(err)
+	}
+	if err := h.service.DeclineInvitation(c.Context(), userID, invitationID); err != nil {
+		return err
+	}
+	return c.SendStatus(fiber.StatusNoContent)
 }
 
 type updateMemberRequest struct {
@@ -159,7 +284,10 @@ type updateMemberRequest struct {
 }
 
 func (h *Handler) UpdateMember(c fiber.Ctx) error {
-	userID, _ := c.Locals("user_id").(uuid.UUID)
+	userID, ok := c.Locals("user_id").(uuid.UUID)
+	if !ok {
+		return apperrors.Unauthenticated(nil)
+	}
 	businessID, err := businessIDFrom(c)
 	if err != nil {
 		return err
@@ -183,7 +311,10 @@ func (h *Handler) UpdateMember(c fiber.Ctx) error {
 }
 
 func (h *Handler) RemoveMember(c fiber.Ctx) error {
-	userID, _ := c.Locals("user_id").(uuid.UUID)
+	userID, ok := c.Locals("user_id").(uuid.UUID)
+	if !ok {
+		return apperrors.Unauthenticated(nil)
+	}
 	businessID, err := businessIDFrom(c)
 	if err != nil {
 		return err
@@ -233,7 +364,10 @@ type createJobRequest struct {
 }
 
 func (h *Handler) CreateJob(c fiber.Ctx) error {
-	userID, _ := c.Locals("user_id").(uuid.UUID)
+	userID, ok := c.Locals("user_id").(uuid.UUID)
+	if !ok {
+		return apperrors.Unauthenticated(nil)
+	}
 	businessID, err := businessIDFrom(c)
 	if err != nil {
 		return err

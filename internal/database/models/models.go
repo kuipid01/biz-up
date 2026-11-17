@@ -25,7 +25,7 @@ type User struct {
 	ID                  uuid.UUID        `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
 	FirstName           string           `gorm:"type:varchar(100);not null" json:"first_name"`
 	LastName            string           `gorm:"type:varchar(100);not null" json:"last_name"`
-	Email               string           `gorm:"type:varchar(320);not null;uniqueIndex:idx_users_email_unique" json:"email"`
+	Email               string           `gorm:"type:varchar(320);not null;index" json:"email"`
 	PasswordHash        *string          `gorm:"type:text" json:"-"`
 	GoogleSubject       *string          `gorm:"type:varchar(255);uniqueIndex:idx_users_google_subject" json:"-"`
 	Phone               string           `gorm:"type:varchar(32);not null;default:''" json:"phone"`
@@ -123,11 +123,51 @@ type BusinessMember struct {
 	JobTitle    string           `gorm:"type:varchar(120);not null;default:''" json:"job_title"`
 	Department  string           `gorm:"type:varchar(120);not null;default:''" json:"department"`
 	JoinedAt    *time.Time       `gorm:"type:timestamptz" json:"joined_at,omitempty"`
+	InvitedBy   *uuid.UUID       `gorm:"type:uuid" json:"invited_by,omitempty"`
+	LastUsedAt  *time.Time       `gorm:"type:timestamptz" json:"last_used_at,omitempty"`
 	User        User             `gorm:"foreignKey:UserID;constraint:OnUpdate:CASCADE,OnDelete:CASCADE" json:"-"`
 	Business    Business         `gorm:"foreignKey:BusinessID;constraint:OnUpdate:CASCADE,OnDelete:CASCADE" json:"-"`
 	CreatedAt   time.Time        `gorm:"not null;default:now()" json:"created_at"`
 	UpdatedAt   time.Time        `gorm:"not null;default:now()" json:"updated_at"`
 }
+
+type InvitationStatus string
+
+const (
+	InvitationStatusPending  InvitationStatus = "pending"
+	InvitationStatusAccepted InvitationStatus = "accepted"
+	InvitationStatusRevoked  InvitationStatus = "revoked"
+	InvitationStatusExpired  InvitationStatus = "expired"
+)
+
+type BusinessInvitation struct {
+	ID          uuid.UUID        `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
+	BusinessID  uuid.UUID        `gorm:"type:uuid;not null;index" json:"business_id"`
+	UserID      uuid.UUID        `gorm:"type:uuid;not null;index" json:"user_id"`
+	TokenHash   string           `gorm:"type:char(64);not null;uniqueIndex" json:"-"`
+	Role        BusinessRole     `gorm:"type:varchar(20);not null" json:"role"`
+	Permissions JSONB            `gorm:"type:jsonb;not null;default:'[]'" json:"permissions"`
+	Status      InvitationStatus `gorm:"type:varchar(20);not null;default:pending" json:"status"`
+	ExpiresAt   time.Time        `gorm:"not null;index" json:"expires_at"`
+	InvitedBy   uuid.UUID        `gorm:"type:uuid;not null" json:"invited_by"`
+	AcceptedAt  *time.Time       `gorm:"type:timestamptz" json:"accepted_at,omitempty"`
+	CreatedAt   time.Time        `gorm:"not null;default:now()" json:"created_at"`
+	UpdatedAt   time.Time        `gorm:"not null;default:now()" json:"updated_at"`
+}
+
+func (BusinessInvitation) TableName() string { return "business_invitations" }
+
+type AuditEvent struct {
+	ID           uuid.UUID  `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
+	BusinessID   uuid.UUID  `gorm:"type:uuid;not null;index" json:"business_id"`
+	ActorUserID  *uuid.UUID `gorm:"type:uuid" json:"actor_user_id,omitempty"`
+	TargetUserID *uuid.UUID `gorm:"type:uuid" json:"target_user_id,omitempty"`
+	Action       string     `gorm:"type:varchar(80);not null" json:"action"`
+	Metadata     JSONB      `gorm:"type:jsonb;not null;default:'{}'" json:"metadata"`
+	CreatedAt    time.Time  `gorm:"not null;default:now()" json:"created_at"`
+}
+
+func (AuditEvent) TableName() string { return "audit_events" }
 
 type ChannelType string
 

@@ -15,9 +15,77 @@ type ConversationFilter struct {
 }
 
 type SendMessageDTO struct {
-	Text      string `json:"text"`
-	MediaType string `json:"media_type,omitempty"`
-	MediaURL  string `json:"media_url,omitempty"`
+	Text          string         `json:"text"`
+	MessageType   string         `json:"message_type,omitempty"`
+	Metadata      map[string]any `json:"metadata,omitempty"`
+	AttachmentIDs []string       `json:"attachment_ids,omitempty"`
+	ProductID     string         `json:"product_id,omitempty"`
+	ClientID      string         `json:"client_id,omitempty"`
+	MediaType     string         `json:"media_type,omitempty"`
+	MediaURL      string         `json:"media_url,omitempty"`
+}
+
+type CreateConversationDTO struct {
+	CustomerID string `json:"customer_id,omitempty"`
+}
+
+type CreateAccessGrantDTO struct {
+	ExpiresInHours      int   `json:"expires_in_hours"`
+	AllowReplies        *bool `json:"allow_replies"`
+	AllowUploads        *bool `json:"allow_uploads"`
+	RequireVerification bool  `json:"require_verification"`
+}
+
+type AccessGrantView struct {
+	ID                  uuid.UUID  `json:"id"`
+	ConversationID      uuid.UUID  `json:"conversation_id"`
+	URL                 string     `json:"url,omitempty"`
+	ExpiresAt           time.Time  `json:"expires_at"`
+	RevokedAt           *time.Time `json:"revoked_at,omitempty"`
+	AllowReplies        bool       `json:"allow_replies"`
+	AllowUploads        bool       `json:"allow_uploads"`
+	RequireVerification bool       `json:"require_verification"`
+	Revoked             bool       `json:"revoked"`
+	VerificationCode    string     `json:"verification_code,omitempty"`
+	LastUsedAt          *time.Time `json:"last_used_at,omitempty"`
+	CreatedAt           time.Time  `json:"created_at"`
+}
+
+type SessionExchangeDTO struct {
+	Token            string `json:"token"`
+	VerificationCode string `json:"verification_code,omitempty"`
+}
+
+type PublicMessage struct {
+	ID          uuid.UUID                `json:"id"`
+	SenderRole  SenderRole               `json:"sender_role"`
+	MessageType MessageType              `json:"message_type"`
+	Text        string                   `json:"text"`
+	Metadata    map[string]any           `json:"metadata"`
+	Attachments []ConversationAttachment `json:"attachments,omitempty"`
+	Status      string                   `json:"status"`
+	ClientID    string                   `json:"client_id,omitempty"`
+	CreatedAt   time.Time                `json:"created_at"`
+}
+
+type PublicSessionResponse struct {
+	SessionID          uuid.UUID       `json:"session_id"`
+	ExpiresAt          time.Time       `json:"expires_at"`
+	Business           PublicBusiness  `json:"business"`
+	ConversationID     uuid.UUID       `json:"conversation_id"`
+	CustomerName       string          `json:"customer_name"`
+	AllowReplies       bool            `json:"allow_replies"`
+	AllowUploads       bool            `json:"allow_uploads"`
+	Messages           []PublicMessage `json:"messages"`
+	UnreadCount        int             `json:"unread_count"`
+	CustomerLastReadAt *time.Time      `json:"customer_last_read_at,omitempty"`
+	MerchantLastReadAt *time.Time      `json:"merchant_last_read_at,omitempty"`
+	HasMore            bool            `json:"has_more"`
+}
+
+type PublicMessagesResponse struct {
+	Items   []PublicMessage `json:"items"`
+	HasMore bool            `json:"has_more"`
 }
 
 type UpdateConversationStatusDTO struct {
@@ -44,8 +112,21 @@ type ConversationListItem struct {
 	LastMessageText     string              `json:"last_message_text"`
 	LastMessageAt       time.Time           `json:"last_message_at"`
 	UnreadCount         int                 `json:"unread_count"`
+	CustomerOnline      bool                `json:"customer_online"`
+	CustomerLastReadAt  *time.Time          `json:"customer_last_read_at,omitempty"`
+	MerchantLastReadAt  *time.Time          `json:"merchant_last_read_at,omitempty"`
 	CreatedAt           time.Time           `json:"created_at"`
 	UpdatedAt           time.Time           `json:"updated_at"`
+}
+
+type PublicStoreResponse struct {
+	Business PublicBusiness  `json:"business"`
+	Products []PublicProduct `json:"products"`
+}
+
+type PublicProductResponse struct {
+	Business PublicBusiness `json:"business"`
+	Product  PublicProduct  `json:"product"`
 }
 
 type ConversationListResponse struct {
@@ -55,4 +136,3 @@ type ConversationListResponse struct {
 	Limit  int                    `json:"limit"`
 	Offset int                    `json:"offset"`
 }
-

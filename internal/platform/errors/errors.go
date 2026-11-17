@@ -20,6 +20,7 @@ type Error struct {
 	Kind          Kind
 	Cause         error
 	PublicMessage string
+	PublicCode    string
 }
 
 func (e *Error) Error() string {
@@ -67,6 +68,29 @@ func NotFound(cause error) error {
 
 func Unavailable(cause error) error {
 	return New(KindUnavailable, cause)
+}
+
+// WithCode adds a stable machine-readable code and optional public message to
+// an existing application error while preserving its kind and cause.
+func WithCode(err error, code, message string) error {
+	var appErr *Error
+	if !stderrors.As(err, &appErr) {
+		return &Error{Kind: KindInvalid, Cause: err, PublicCode: code, PublicMessage: message}
+	}
+	clone := *appErr
+	clone.PublicCode = code
+	if message != "" {
+		clone.PublicMessage = message
+	}
+	return &clone
+}
+
+func ErrorCode(err error) string {
+	var appErr *Error
+	if !stderrors.As(err, &appErr) {
+		return ""
+	}
+	return appErr.PublicCode
 }
 
 func HTTPStatus(err error) (int, bool) {

@@ -12,47 +12,26 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"golang.org/x/crypto/bcrypt"
 
 	"github.com/kuipid01/bizup/internal/database/models"
+	"github.com/kuipid01/bizup/internal/platform/access"
 	"github.com/kuipid01/bizup/internal/platform/email"
 	apperrors "github.com/kuipid01/bizup/internal/platform/errors"
+	"github.com/kuipid01/bizup/internal/platform/validator"
 )
 
-const (
-	invitationTTL = 7 * 24 * time.Hour
-
-	PermissionDashboard   = "dashboard"
-	PermissionOrders      = "orders"
-	PermissionCustomers   = "customers"
-	PermissionProducts    = "products"
-	PermissionInbox       = "inbox"
-	PermissionAutomations = "automations"
-	PermissionBilling     = "billing"
-	PermissionStaff       = "staff"
-	PermissionJobs        = "jobs"
-	PermissionReports     = "reports"
-	PermissionSettings    = "settings"
-)
-
-var allPermissions = []string{
-	PermissionDashboard, PermissionOrders, PermissionCustomers, PermissionProducts,
-	PermissionInbox, PermissionAutomations, PermissionBilling, PermissionStaff,
-	PermissionJobs, PermissionReports, PermissionSettings,
-}
-
-var rolePermissions = map[string][]string{
-	string(models.BusinessRoleOwner):     allPermissions,
-	string(models.BusinessRoleAdmin):     allPermissions,
-	string(models.BusinessRoleManager):   {PermissionDashboard, PermissionOrders, PermissionCustomers, PermissionProducts, PermissionInbox, PermissionAutomations, PermissionJobs, PermissionReports},
-	string(models.BusinessRoleSales):     {PermissionDashboard, PermissionOrders, PermissionCustomers, PermissionJobs},
-	string(models.BusinessRoleSupport):   {PermissionDashboard, PermissionInbox, PermissionCustomers, PermissionOrders, PermissionJobs},
-	string(models.BusinessRoleCatalogue): {PermissionDashboard, PermissionProducts, PermissionJobs},
-	string(models.BusinessRoleFinance):   {PermissionDashboard, PermissionBilling, PermissionReports, PermissionJobs},
-	string(models.BusinessRoleStaff):     {PermissionDashboard, PermissionOrders, PermissionCustomers, PermissionInbox, PermissionJobs},
-}
+const invitationTTL = 7 * 24 * time.Hour
 
 type SeatPolicy interface {
 	StaffAllowance(context.Context, uuid.UUID) (limit int, planName string, subscribed bool, err error)
+}
+
+// AccessResolver is the business service's workspace resolution. Invitations
+// and member changes validate the actor's live role/permissions through it
+// instead of trusting a stale session or client-supplied role.
+type AccessResolver interface {
+	ResolveWorkspace(context.Context, uuid.UUID, uuid.UUID) (*access.WorkspaceAccess, error)
 }
 
 type Config struct {
@@ -63,12 +42,13 @@ type Service struct {
 	repo        *Repository
 	seats       SeatPolicy
 	mailer      email.Sender
+	access      AccessResolver
 	frontendURL string
 }
 
-func New(repo *Repository, seats SeatPolicy, mailer email.Sender, cfg Config) *Service {
+func New(repo *Repository, seats SeatPolicy, mailer email.Sender, resolver AccessResolver, cfg Config) *Service {
 	return &Service{
-		repo: repo, seats: seats, mailer: mailer,
+		repo: repo, seats: seats, mailer: mailer, access: resolver,
 		frontendURL: strings.TrimRight(strings.TrimSpace(cfg.FrontendURL), "/"),
 	}
 }
@@ -81,9 +61,9 @@ type SeatUsage struct {
 }
 
 type TeamOverview struct {
-	Members     []MemberView `json:"members"`
-	Invitations []Invitation `json:"invitations"`
-	Seats       SeatUsage    `json:"seats"`
+	Members     []MemberView     `json:"members"`
+	Invitations []InvitationView `json:"invitations"`
+	Seats       SeatUsage        `json:"seats"`
 }
 
 type CreateInvitationInput struct {
@@ -102,6 +82,12 @@ type UpdateMemberInput struct {
 	JobTitle    *string
 	Department  *string
 	Status      *string
+}
+
+type ClaimInput struct {
+	FirstName string
+	LastName  string
+	Password  string
 }
 
 type JobFilter struct {
@@ -132,40 +118,39 @@ type UpdateJobInput struct {
 	DueAt       *time.Time
 }
 
-func normalizeRole(value string) string {
-	role := strings.ToLower(strings.TrimSpace(value))
-	if _, ok := rolePermissions[role]; !ok {
-		return string(models.BusinessRoleStaff)
+func normalizeRole(value string) (models.BusinessRole, error) {
+	role := models.BusinessRole(strings.ToLower(strings.TrimSpace(value)))
+	if role == "" {
+		role = models.BusinessRoleStaff
 	}
-	return role
+	if !access.ValidRole(role) {
+		return "", apperrors.Invalid(fmt.Errorf("unknown role %q", value))
+	}
+	if role == models.BusinessRoleOwner {
+		return "", apperrors.Invalid(fmt.Errorf("the owner role cannot be assigned"))
+	}
+	return role, nil
 }
 
-func normalizePermissions(role string, values []string) (models.JSONB, error) {
-	if len(values) == 0 {
-		values = rolePermissions[role]
+func (s *Service) workspace(ctx context.Context, userID, businessID uuid.UUID, permission access.Permission) (*access.WorkspaceAccess, error) {
+	if s.access == nil {
+		return nil, fmt.Errorf("workspace access resolver is not configured")
 	}
-	allowed := make(map[string]bool, len(allPermissions))
-	for _, permission := range allPermissions {
-		allowed[permission] = true
-	}
-	seen := make(map[string]bool, len(values))
-	clean := make([]string, 0, len(values))
-	for _, permission := range values {
-		permission = strings.ToLower(strings.TrimSpace(permission))
-		if permission == "" || seen[permission] {
-			continue
-		}
-		if !allowed[permission] {
-			return nil, apperrors.Invalid(fmt.Errorf("unknown permission %q", permission))
-		}
-		seen[permission] = true
-		clean = append(clean, permission)
-	}
-	encoded, err := json.Marshal(clean)
+	workspace, err := s.access.ResolveWorkspace(ctx, userID, businessID)
 	if err != nil {
 		return nil, err
 	}
-	return models.JSONB(encoded), nil
+	if workspace == nil || workspace.Status != models.MembershipStatusActive || workspace.JoinedAt == nil {
+		return nil, apperrors.WithCode(apperrors.NotFound(nil), "workspace_not_found", "Workspace not found")
+	}
+	if permission != "" && !workspace.Has(permission) {
+		return nil, apperrors.WithCode(
+			apperrors.Forbidden(fmt.Errorf("your role does not include %s", permission)),
+			"permission_denied",
+			"Your role does not include access to this action.",
+		)
+	}
+	return workspace, nil
 }
 
 func (s *Service) SeatUsage(ctx context.Context, businessID uuid.UUID) (SeatUsage, error) {
@@ -211,21 +196,42 @@ func (s *Service) ListTeam(ctx context.Context, businessID uuid.UUID, search str
 	return &TeamOverview{Members: members, Invitations: invitations, Seats: seats}, nil
 }
 
-func (s *Service) Invite(ctx context.Context, actorID, businessID uuid.UUID, in CreateInvitationInput) (*Invitation, error) {
+func (s *Service) Invite(ctx context.Context, actorID, businessID uuid.UUID, in CreateInvitationInput) (*InvitationView, error) {
+	actor, err := s.workspace(ctx, actorID, businessID, access.StaffInvite)
+	if err != nil {
+		return nil, err
+	}
 	emailAddress := strings.ToLower(strings.TrimSpace(in.Email))
-	if emailAddress == "" || !strings.Contains(emailAddress, "@") {
+	if _, err := validator.NormalizeEmail(emailAddress); err != nil {
 		return nil, apperrors.Invalid(fmt.Errorf("a valid email address is required"))
 	}
 	firstName := strings.TrimSpace(in.FirstName)
 	lastName := strings.TrimSpace(in.LastName)
-	if firstName == "" || lastName == "" {
-		return nil, apperrors.Invalid(fmt.Errorf("first and last name are required"))
-	}
-	role := normalizeRole(in.Role)
-	permissions, err := normalizePermissions(role, in.Permissions)
+	role, err := normalizeRole(in.Role)
 	if err != nil {
 		return nil, err
 	}
+	if !access.CanAssignRole(actor.Role, role) {
+		return nil, apperrors.WithCode(
+			apperrors.Forbidden(fmt.Errorf("you cannot invite a %s", role)),
+			"role_not_assignable",
+			"You cannot assign that role.",
+		)
+	}
+	permissions, err := access.NormalizeExtras(in.Permissions)
+	if err != nil {
+		return nil, apperrors.Invalid(err)
+	}
+	for _, permission := range permissions {
+		if !actor.Has(access.Permission(permission)) {
+			return nil, apperrors.WithCode(
+				apperrors.Forbidden(fmt.Errorf("you cannot grant %s", permission)),
+				"permission_not_assignable",
+				"You cannot grant a permission you do not have.",
+			)
+		}
+	}
+
 	seats, err := s.SeatUsage(ctx, businessID)
 	if err != nil {
 		return nil, err
@@ -241,46 +247,68 @@ func (s *Service) Invite(ctx context.Context, actorID, businessID uuid.UUID, in 
 	if err != nil {
 		return nil, err
 	}
-	if user != nil {
-		existing, err := s.repo.ExistingMembership(ctx, businessID, user.ID)
+	createdStub := false
+	if user == nil {
+		if firstName == "" || lastName == "" {
+			return nil, apperrors.Invalid(fmt.Errorf("first and last name are required for a new account"))
+		}
+		user, err = s.repo.CreateStub(ctx, firstName, lastName, emailAddress)
 		if err != nil {
 			return nil, err
 		}
-		if existing != nil && existing.Status != models.MembershipStatusRemoved {
-			return nil, apperrors.Conflict(fmt.Errorf("this person is already a member or has a pending invitation"))
+		createdStub = true
+	}
+	if user == nil {
+		return nil, fmt.Errorf("could not prepare invited account")
+	}
+	existing, err := s.repo.ExistingMembership(ctx, businessID, user.ID)
+	if err != nil {
+		return nil, err
+	}
+	if existing != nil && existing.Status != models.MembershipStatusRemoved {
+		return nil, apperrors.Conflict(fmt.Errorf("this person is already a member or has a pending invitation"))
+	}
+	if err := s.repo.InvitedMembership(ctx, businessID, user.ID, actorID, string(role), permissions, strings.TrimSpace(in.JobTitle), strings.TrimSpace(in.Department)); err != nil {
+		if createdStub {
+			_ = s.repo.DB().WithContext(ctx).Delete(user).Error
 		}
-		if existing == nil {
-			if err := s.repo.CreateInvitedMembership(ctx, businessID, user.ID, role, permissions, strings.TrimSpace(in.JobTitle), strings.TrimSpace(in.Department)); err != nil {
-				return nil, err
-			}
-		} else if err := s.repo.ReactivateInvitedMembership(ctx, businessID, user.ID, role, permissions, strings.TrimSpace(in.JobTitle), strings.TrimSpace(in.Department)); err != nil {
-			return nil, err
-		}
+		return nil, err
 	}
 
 	token, hash, err := newInvitationToken()
 	if err != nil {
 		return nil, err
 	}
-	invitation := &Invitation{
-		ID: uuid.New(), BusinessID: businessID, Email: emailAddress,
-		FirstName: firstName, LastName: lastName, Role: role,
-		Permissions: permissions, JobTitle: strings.TrimSpace(in.JobTitle),
-		Department: strings.TrimSpace(in.Department), TokenHash: hash,
-		Status: InvitationPending, InvitedBy: actorID,
+	invitation := &models.BusinessInvitation{
+		ID: uuid.New(), BusinessID: businessID, UserID: user.ID,
+		TokenHash: hash, Role: role, Permissions: mustJSON(permissions),
+		Status: models.InvitationStatusPending, InvitedBy: actorID,
 		ExpiresAt: time.Now().UTC().Add(invitationTTL),
 	}
 	if err := s.repo.CreateInvitation(ctx, invitation); err != nil {
+		_ = s.repo.RemoveInvitedMembership(ctx, businessID, user.ID)
 		return nil, err
 	}
-	if err := s.sendInvitation(ctx, invitation, token); err != nil {
+	if err := s.sendInvitation(ctx, invitation.ID, businessID, user, role, token); err != nil {
 		_ = s.repo.UpdateInvitation(ctx, invitation.ID, map[string]any{"status": InvitationRevoked})
+		_ = s.repo.RemoveInvitedMembership(ctx, businessID, user.ID)
 		return nil, err
 	}
-	return invitation, nil
+	_ = s.repo.RecordAudit(ctx, businessID, &actorID, &user.ID, "invitation.created", map[string]any{
+		"invitation_id": invitation.ID, "role": role, "email": emailAddress,
+	})
+	view, err := s.repo.InvitationByID(ctx, businessID, invitation.ID)
+	if err != nil {
+		return nil, err
+	}
+	return view, nil
 }
 
-func (s *Service) ResendInvitation(ctx context.Context, businessID, invitationID uuid.UUID) (*Invitation, error) {
+func (s *Service) ResendInvitation(ctx context.Context, actorID, businessID, invitationID uuid.UUID) (*InvitationView, error) {
+	actor, err := s.workspace(ctx, actorID, businessID, access.StaffInvite)
+	if err != nil {
+		return nil, err
+	}
 	invitation, err := s.repo.InvitationByID(ctx, businessID, invitationID)
 	if err != nil {
 		return nil, err
@@ -288,23 +316,35 @@ func (s *Service) ResendInvitation(ctx context.Context, businessID, invitationID
 	if invitation.Status != InvitationPending {
 		return nil, apperrors.Conflict(fmt.Errorf("this invitation is no longer pending"))
 	}
+	if !access.CanAssignRole(actor.Role, models.BusinessRole(invitation.Role)) {
+		return nil, apperrors.Forbidden(fmt.Errorf("you cannot resend this invitation"))
+	}
 	token, hash, err := newInvitationToken()
 	if err != nil {
 		return nil, err
 	}
 	expires := time.Now().UTC().Add(invitationTTL)
-	if err := s.repo.UpdateInvitation(ctx, invitation.ID, map[string]any{"token_hash": hash, "expires_at": expires}); err != nil {
+	if err := s.repo.UpdateInvitation(ctx, invitationID, map[string]any{"token_hash": hash, "expires_at": expires}); err != nil {
 		return nil, err
 	}
-	invitation.TokenHash = hash
-	invitation.ExpiresAt = expires
-	if err := s.sendInvitation(ctx, invitation, token); err != nil {
+	user, err := s.repo.UserByID(ctx, invitation.UserID)
+	if err != nil {
 		return nil, err
 	}
-	return invitation, nil
+	if err := s.sendInvitation(ctx, invitationID, businessID, user, models.BusinessRole(invitation.Role), token); err != nil {
+		return nil, err
+	}
+	_ = s.repo.RecordAudit(ctx, businessID, &actorID, &invitation.UserID, "invitation.resent", map[string]any{
+		"invitation_id": invitationID, "expires_at": expires,
+	})
+	return s.repo.InvitationByID(ctx, businessID, invitationID)
 }
 
-func (s *Service) RevokeInvitation(ctx context.Context, businessID, invitationID uuid.UUID) error {
+func (s *Service) RevokeInvitation(ctx context.Context, actorID, businessID, invitationID uuid.UUID) error {
+	actor, err := s.workspace(ctx, actorID, businessID, access.StaffInvite)
+	if err != nil {
+		return err
+	}
 	invitation, err := s.repo.InvitationByID(ctx, businessID, invitationID)
 	if err != nil {
 		return err
@@ -312,24 +352,18 @@ func (s *Service) RevokeInvitation(ctx context.Context, businessID, invitationID
 	if invitation.Status != InvitationPending {
 		return apperrors.Conflict(fmt.Errorf("this invitation is no longer pending"))
 	}
-	if err := s.repo.UpdateInvitation(ctx, invitation.ID, map[string]any{"status": InvitationRevoked}); err != nil {
+	if !access.CanAssignRole(actor.Role, models.BusinessRole(invitation.Role)) && invitation.InvitedBy != actorID {
+		return apperrors.Forbidden(fmt.Errorf("you cannot revoke this invitation"))
+	}
+	if err := s.repo.UpdateInvitation(ctx, invitationID, map[string]any{"status": InvitationRevoked}); err != nil {
 		return err
 	}
-	if user, _ := s.repo.UserByEmail(ctx, invitation.Email); user != nil {
-		if member, _ := s.repo.ExistingMembership(ctx, businessID, user.ID); member != nil && member.Status == models.MembershipStatusInvited {
-			return s.repo.RemoveMember(ctx, businessID, member.ID)
-		}
+	if err := s.repo.RemoveInvitedMembership(ctx, businessID, invitation.UserID); err != nil {
+		return err
 	}
-	return nil
-}
-
-type InvitationPreview struct {
-	BusinessName string    `json:"business_name"`
-	Email        string    `json:"email"`
-	Role         string    `json:"role"`
-	JobTitle     string    `json:"job_title"`
-	Department   string    `json:"department"`
-	ExpiresAt    time.Time `json:"expires_at"`
+	return s.repo.RecordAudit(ctx, businessID, &actorID, &invitation.UserID, "invitation.revoked", map[string]any{
+		"invitation_id": invitationID,
+	})
 }
 
 func (s *Service) PreviewInvitation(ctx context.Context, token string) (*InvitationPreview, error) {
@@ -341,9 +375,16 @@ func (s *Service) PreviewInvitation(ctx context.Context, token string) (*Invitat
 	if err != nil {
 		return nil, err
 	}
+	user, err := s.repo.UserByID(ctx, invitation.UserID)
+	if err != nil {
+		return nil, err
+	}
 	return &InvitationPreview{
-		BusinessName: businessName, Email: invitation.Email, Role: invitation.Role,
-		JobTitle: invitation.JobTitle, Department: invitation.Department, ExpiresAt: invitation.ExpiresAt,
+		BusinessID: invitation.BusinessID, BusinessName: businessName,
+		Email: invitation.Email, FirstName: invitation.FirstName, LastName: invitation.LastName,
+		Role: invitation.Role, JobTitle: invitation.JobTitle, Department: invitation.Department,
+		RequiresPassword: user.PasswordHash == nil && user.GoogleSubject == nil,
+		ExpiresAt: invitation.ExpiresAt,
 	}, nil
 }
 
@@ -357,35 +398,302 @@ func (s *Service) AcceptInvitation(ctx context.Context, userID uuid.UUID, token 
 		return nil, err
 	}
 	if !strings.EqualFold(strings.TrimSpace(user.Email), invitation.Email) {
-		return nil, apperrors.Forbidden(fmt.Errorf("this invitation belongs to a different email address"))
+		return nil, apperrors.WithCode(
+			apperrors.Forbidden(fmt.Errorf("this invitation belongs to a different email address")),
+			"invitation_email_mismatch",
+			"This invitation was sent to a different email address.",
+		)
 	}
-	seats, err := s.SeatUsage(ctx, invitation.BusinessID)
+	if err := s.checkSeat(ctx, invitation.BusinessID); err != nil {
+		return nil, err
+	}
+	if err := s.repo.AcceptInvitation(ctx, invitation.ID); err != nil {
+		return nil, err
+	}
+	return s.business(ctx, invitation.BusinessID)
+}
+
+// ClaimAndAccept lets a brand-new invited person set a password and accept in
+// one step. Existing accounts must sign in first; Google-linked stubs use
+// Google sign-in so their identity is verified by the provider.
+func (s *Service) ClaimAndAccept(ctx context.Context, token string, in ClaimInput) (*models.User, *models.Business, error) {
+	invitation, err := s.pendingInvitation(ctx, token)
+	if err != nil {
+		return nil, nil, err
+	}
+	user, err := s.repo.UserByID(ctx, invitation.UserID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if user.PasswordHash != nil {
+		return nil, nil, apperrors.WithCode(
+			apperrors.UnauthenticatedWithPublicMessage(
+				fmt.Errorf("this account already has a password"), "Sign in to accept this invitation.",
+			),
+			"sign_in_required", "Sign in to accept this invitation.",
+		)
+	}
+	if user.GoogleSubject != nil {
+		return nil, nil, apperrors.WithCode(
+			apperrors.UnauthenticatedWithPublicMessage(
+				fmt.Errorf("this account uses Google sign-in"), "Sign in with Google to accept this invitation.",
+			),
+			"google_sign_in_required", "Sign in with Google to accept this invitation.",
+		)
+	}
+	if err := validator.ValidatePassword(in.Password); err != nil {
+		return nil, nil, apperrors.Invalid(err)
+	}
+	firstName := strings.TrimSpace(in.FirstName)
+	lastName := strings.TrimSpace(in.LastName)
+	if firstName == "" || len(firstName) > 100 || lastName == "" || len(lastName) > 100 {
+		return nil, nil, apperrors.Invalid(fmt.Errorf("first and last name are required"))
+	}
+	passwordHash, err := bcrypt.GenerateFromPassword([]byte(in.Password), 12)
+	if err != nil {
+		return nil, nil, fmt.Errorf("hash password: %w", err)
+	}
+	if err := s.repo.ClaimStub(ctx, user.ID, string(passwordHash), firstName, lastName); err != nil {
+		return nil, nil, err
+	}
+	if err := s.checkSeat(ctx, invitation.BusinessID); err != nil {
+		return nil, nil, err
+	}
+	if err := s.repo.AcceptInvitation(ctx, invitation.ID); err != nil {
+		return nil, nil, err
+	}
+	user, err = s.repo.UserByID(ctx, user.ID)
+	if err != nil {
+		return nil, nil, err
+	}
+	business, err := s.business(ctx, invitation.BusinessID)
+	if err != nil {
+		return nil, nil, err
+	}
+	return user, business, nil
+}
+
+// AcceptInvitationByID is the signed-in pending-invitation flow. The list page
+// only knows invitation IDs, so ownership is rechecked here before accepting.
+func (s *Service) AcceptInvitationByID(ctx context.Context, userID, invitationID uuid.UUID) (*models.Business, error) {
+	pending, err := s.repo.PendingInvitationsForUser(ctx, userID)
 	if err != nil {
 		return nil, err
 	}
-	if !seats.Subscribed {
-		return nil, apperrors.Conflict(fmt.Errorf("this workspace needs an active subscription before staff can join"))
+	found := false
+	var businessID uuid.UUID
+	for _, invitation := range pending {
+		if invitation.ID == invitationID {
+			found = true
+			businessID = invitation.BusinessID
+			break
+		}
 	}
-	if seats.Limit > 0 && seats.Used > int64(seats.Limit) {
-		return nil, apperrors.Conflict(fmt.Errorf("this account has no free staff seat; ask the owner to upgrade the plan"))
+	if !found {
+		return nil, apperrors.NotFound(fmt.Errorf("invitation not found"))
 	}
-	member := &models.BusinessMember{
-		UserID: userID, BusinessID: invitation.BusinessID,
-		Role: models.BusinessRole(invitation.Role), Status: models.MembershipStatusActive,
-		Permissions: invitation.Permissions, JobTitle: invitation.JobTitle,
-		Department: invitation.Department,
-	}
-	if err := s.repo.AcceptInvitation(ctx, invitation, member); err != nil {
+	if err := s.checkSeat(ctx, businessID); err != nil {
 		return nil, err
 	}
+	if err := s.repo.AcceptInvitation(ctx, invitationID); err != nil {
+		return nil, err
+	}
+	return s.business(ctx, businessID)
+}
+
+func (s *Service) DeclineInvitation(ctx context.Context, userID, invitationID uuid.UUID) error {
+	return s.repo.DeclineInvitation(ctx, invitationID, userID)
+}
+
+func (s *Service) PendingInvitations(ctx context.Context, userID uuid.UUID) ([]PendingInvitation, error) {
+	return s.repo.PendingInvitationsForUser(ctx, userID)
+}
+
+func (s *Service) Context(ctx context.Context, userID uuid.UUID) (*MeContext, error) {
+	user, err := s.repo.UserByID(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.repo.ContextMemberships(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	memberships := make([]ContextMembership, 0, len(rows))
+	for _, row := range rows {
+		extras := []string{}
+		if len(row.Permissions) > 0 {
+			_ = json.Unmarshal(row.Permissions, &extras)
+		}
+		effective := access.Effective(models.BusinessRole(row.Role), extras)
+		permissions := make([]string, len(effective))
+		for index, permission := range effective {
+			permissions[index] = string(permission)
+		}
+		memberships = append(memberships, ContextMembership{
+			BusinessID: row.BusinessID, BusinessName: row.BusinessName,
+			BusinessType: row.BusinessType, Currency: row.Currency,
+			Role: row.Role, Status: row.Status, Permissions: permissions, JoinedAt: row.JoinedAt,
+		})
+	}
+	pending, err := s.repo.PendingInvitationsForUser(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	return &MeContext{
+		User: MeContextUser{
+			ID: user.ID, FirstName: user.FirstName, LastName: user.LastName,
+			Email: user.Email, EmailVerifiedAt: user.EmailVerifiedAt, Phone: user.Phone,
+		},
+		Memberships: memberships, PendingInvitations: int64(len(pending)),
+	}, nil
+}
+
+func (s *Service) UpdateMember(ctx context.Context, actorID, businessID, memberID uuid.UUID, in UpdateMemberInput) (*MemberView, error) {
+	actor, err := s.workspace(ctx, actorID, businessID, access.StaffManage)
+	if err != nil {
+		return nil, err
+	}
+	member, err := s.repo.MemberByID(ctx, businessID, memberID)
+	if err != nil {
+		return nil, err
+	}
+	targetRole := models.BusinessRole(member.Role)
+	if member.UserID == actorID {
+		if in.Role != nil || in.Permissions != nil || in.Status != nil {
+			return nil, apperrors.Invalid(fmt.Errorf("you cannot change your own role, permissions or status"))
+		}
+	} else {
+		if targetRole == models.BusinessRoleOwner || access.Rank(actor.Role) <= access.Rank(targetRole) {
+			return nil, apperrors.WithCode(
+				apperrors.Forbidden(fmt.Errorf("you cannot manage a %s", targetRole)),
+				"role_not_manageable",
+				"You cannot manage a member at or above your role.",
+			)
+		}
+	}
+	updates := map[string]any{}
+	audit := map[string]any{}
+	if in.Role != nil {
+		role, err := normalizeRole(*in.Role)
+		if err != nil {
+			return nil, err
+		}
+		if !access.CanAssignRole(actor.Role, role) {
+			return nil, apperrors.WithCode(
+				apperrors.Forbidden(fmt.Errorf("you cannot assign the %s role", role)),
+				"role_not_assignable", "You cannot assign that role.",
+			)
+		}
+		updates["role"] = role
+		audit["role"] = role
+	}
+	if in.Permissions != nil {
+		permissions, err := access.NormalizeExtras(*in.Permissions)
+		if err != nil {
+			return nil, apperrors.Invalid(err)
+		}
+		for _, permission := range permissions {
+			if !actor.Has(access.Permission(permission)) {
+				return nil, apperrors.WithCode(
+					apperrors.Forbidden(fmt.Errorf("you cannot grant %s", permission)),
+					"permission_not_assignable", "You cannot grant a permission you do not have.",
+				)
+			}
+		}
+		updates["permissions"] = mustJSON(permissions)
+		audit["permissions"] = permissions
+	}
+	if in.JobTitle != nil {
+		updates["job_title"] = strings.TrimSpace(*in.JobTitle)
+	}
+	if in.Department != nil {
+		updates["department"] = strings.TrimSpace(*in.Department)
+	}
+	if in.Status != nil {
+		status := models.MembershipStatus(strings.ToLower(strings.TrimSpace(*in.Status)))
+		switch status {
+		case models.MembershipStatusActive, models.MembershipStatusSuspended, models.MembershipStatusRemoved:
+		default:
+			return nil, apperrors.Invalid(fmt.Errorf("status must be active, suspended or removed"))
+		}
+		if targetRole == models.BusinessRoleOwner && status != models.MembershipStatusActive {
+			return nil, apperrors.Conflict(fmt.Errorf("the workspace owner cannot be suspended or removed"))
+		}
+		if status != models.MembershipStatusActive {
+			owners, err := s.repo.CountOwners(ctx, businessID)
+			if err != nil {
+				return nil, err
+			}
+			if owners <= 1 {
+				return nil, apperrors.Conflict(fmt.Errorf("a workspace must always have at least one owner"))
+			}
+		}
+		updates["status"] = status
+		audit["status"] = status
+	}
+	if len(updates) == 0 {
+		return nil, apperrors.Invalid(fmt.Errorf("at least one staff field must be provided"))
+	}
+	if err := s.repo.UpdateMember(ctx, businessID, memberID, updates); err != nil {
+		return nil, err
+	}
+	_ = s.repo.RecordAudit(ctx, businessID, &actorID, &member.UserID, "staff.member_updated", audit)
+	return s.repo.MemberByID(ctx, businessID, memberID)
+}
+
+func (s *Service) RemoveMember(ctx context.Context, actorID, businessID, memberID uuid.UUID) error {
+	actor, err := s.workspace(ctx, actorID, businessID, access.StaffManage)
+	if err != nil {
+		return err
+	}
+	member, err := s.repo.MemberByID(ctx, businessID, memberID)
+	if err != nil {
+		return err
+	}
+	if member.UserID == actorID {
+		return apperrors.Conflict(fmt.Errorf("you cannot remove your own access"))
+	}
+	targetRole := models.BusinessRole(member.Role)
+	if targetRole == models.BusinessRoleOwner {
+		return apperrors.Conflict(fmt.Errorf("the workspace owner cannot be removed"))
+	}
+	if access.Rank(actor.Role) <= access.Rank(targetRole) {
+		return apperrors.WithCode(
+			apperrors.Forbidden(fmt.Errorf("you cannot remove a %s", targetRole)),
+			"role_not_manageable", "You cannot remove a member at or above your role.",
+		)
+	}
+	if err := s.repo.RemoveMember(ctx, businessID, memberID); err != nil {
+		return err
+	}
+	return s.repo.RecordAudit(ctx, businessID, &actorID, &member.UserID, "staff.member_removed", map[string]any{
+		"role": targetRole,
+	})
+}
+
+func (s *Service) checkSeat(ctx context.Context, businessID uuid.UUID) error {
+	seats, err := s.SeatUsage(ctx, businessID)
+	if err != nil {
+		return err
+	}
+	if !seats.Subscribed {
+		return apperrors.Conflict(fmt.Errorf("this workspace needs an active subscription before staff can join"))
+	}
+	if seats.Limit > 0 && seats.Used > int64(seats.Limit) {
+		return apperrors.Conflict(fmt.Errorf("this account has no free staff seat; ask the owner to upgrade the plan"))
+	}
+	return nil
+}
+
+func (s *Service) business(ctx context.Context, businessID uuid.UUID) (*models.Business, error) {
 	var business models.Business
-	if err := s.repo.DB().WithContext(ctx).First(&business, "id = ?", invitation.BusinessID).Error; err != nil {
+	if err := s.repo.DB().WithContext(ctx).First(&business, "id = ?", businessID).Error; err != nil {
 		return nil, err
 	}
 	return &business, nil
 }
 
-func (s *Service) pendingInvitation(ctx context.Context, token string) (*Invitation, error) {
+func (s *Service) pendingInvitation(ctx context.Context, token string) (*InvitationView, error) {
 	token = strings.TrimSpace(token)
 	if token == "" {
 		return nil, apperrors.Invalid(fmt.Errorf("invitation token is required"))
@@ -398,73 +706,6 @@ func (s *Service) pendingInvitation(ctx context.Context, token string) (*Invitat
 		return nil, apperrors.Conflict(fmt.Errorf("this invitation has expired or is no longer valid"))
 	}
 	return invitation, nil
-}
-
-func (s *Service) UpdateMember(ctx context.Context, actorID, businessID, memberID uuid.UUID, in UpdateMemberInput) (*MemberView, error) {
-	member, err := s.repo.MemberByID(ctx, businessID, memberID)
-	if err != nil {
-		return nil, err
-	}
-	if member.Role == string(models.BusinessRoleOwner) && member.UserID != actorID {
-		if in.Role != nil || (in.Status != nil && *in.Status != string(models.MembershipStatusActive)) {
-			return nil, apperrors.Forbidden(fmt.Errorf("the workspace owner cannot be changed by another member"))
-		}
-	}
-	if member.UserID == actorID && in.Status != nil && *in.Status != string(models.MembershipStatusActive) {
-		return nil, apperrors.Conflict(fmt.Errorf("you cannot remove or suspend your own access"))
-	}
-	updates := map[string]any{}
-	if in.Role != nil {
-		updates["role"] = normalizeRole(*in.Role)
-	}
-	if in.Permissions != nil {
-		role := member.Role
-		if in.Role != nil {
-			role = normalizeRole(*in.Role)
-		}
-		permissions, err := normalizePermissions(role, *in.Permissions)
-		if err != nil {
-			return nil, err
-		}
-		updates["permissions"] = permissions
-	}
-	if in.JobTitle != nil {
-		updates["job_title"] = strings.TrimSpace(*in.JobTitle)
-	}
-	if in.Department != nil {
-		updates["department"] = strings.TrimSpace(*in.Department)
-	}
-	if in.Status != nil {
-		status := strings.ToLower(strings.TrimSpace(*in.Status))
-		if status != string(models.MembershipStatusActive) && status != string(models.MembershipStatusSuspended) && status != string(models.MembershipStatusRemoved) {
-			return nil, apperrors.Invalid(fmt.Errorf("status must be active, suspended or removed"))
-		}
-		if member.Role == string(models.BusinessRoleOwner) && status != string(models.MembershipStatusActive) {
-			return nil, apperrors.Conflict(fmt.Errorf("the workspace owner cannot be suspended or removed"))
-		}
-		updates["status"] = status
-	}
-	if len(updates) == 0 {
-		return nil, apperrors.Invalid(fmt.Errorf("at least one staff field must be provided"))
-	}
-	if err := s.repo.UpdateMember(ctx, businessID, memberID, updates); err != nil {
-		return nil, err
-	}
-	return s.repo.MemberByID(ctx, businessID, memberID)
-}
-
-func (s *Service) RemoveMember(ctx context.Context, actorID, businessID, memberID uuid.UUID) error {
-	member, err := s.repo.MemberByID(ctx, businessID, memberID)
-	if err != nil {
-		return err
-	}
-	if member.UserID == actorID {
-		return apperrors.Conflict(fmt.Errorf("you cannot remove your own access"))
-	}
-	if member.Role == string(models.BusinessRoleOwner) {
-		return apperrors.Conflict(fmt.Errorf("the workspace owner cannot be removed"))
-	}
-	return s.repo.RemoveMember(ctx, businessID, memberID)
 }
 
 func (s *Service) ListJobs(ctx context.Context, businessID uuid.UUID, filter JobFilter) ([]JobView, int64, error) {
@@ -528,8 +769,7 @@ func (s *Service) UpdateJob(ctx context.Context, businessID, jobID uuid.UUID, in
 		updates["description"] = strings.TrimSpace(*in.Description)
 	}
 	if in.Priority != nil {
-		priority := strings.ToLower(strings.TrimSpace(*in.Priority))
-		updates["priority"] = priority
+		updates["priority"] = strings.ToLower(strings.TrimSpace(*in.Priority))
 	}
 	if in.AssigneeID != nil {
 		ok, err := s.repo.MemberExists(ctx, businessID, *in.AssigneeID)
@@ -553,8 +793,7 @@ func (s *Service) UpdateJob(ctx context.Context, businessID, jobID uuid.UUID, in
 		}
 		updates["status"] = status
 		if status == "completed" {
-			now := time.Now().UTC()
-			updates["completed_at"] = now
+			updates["completed_at"] = time.Now().UTC()
 		}
 	}
 	if len(updates) == 0 {
@@ -567,22 +806,21 @@ func (s *Service) CancelJob(ctx context.Context, businessID, jobID uuid.UUID) (*
 	return s.repo.UpdateJob(ctx, businessID, jobID, map[string]any{"status": "cancelled"})
 }
 
-func (s *Service) sendInvitation(ctx context.Context, invitation *Invitation, token string) error {
+func (s *Service) sendInvitation(ctx context.Context, invitationID, businessID uuid.UUID, user *models.User, role models.BusinessRole, token string) error {
 	if s.mailer == nil {
 		return nil
 	}
-	businessName, err := s.repo.BusinessName(ctx, invitation.BusinessID)
+	businessName, err := s.repo.BusinessName(ctx, businessID)
 	if err != nil {
 		return err
 	}
-	link := s.frontendURL + "/staff/accept?token=" + token
+	link := s.frontendURL + "/invite/" + token
 	text := fmt.Sprintf(
-		"%s invited you to join %s on BizUp as %s.\n\nOpen this link to accept:\n%s\n\nThis invitation expires on %s.",
-		strings.TrimSpace(invitation.FirstName+" "+invitation.LastName), businessName,
-		invitation.Role, link, invitation.ExpiresAt.Format("2 January 2006"),
+		"%s invited you to join %s on BizUp as %s.\n\nOpen this link to accept:\n%s\n\nThis invitation expires in 7 days.",
+		strings.TrimSpace(user.FirstName+" "+user.LastName), businessName, role, link,
 	)
 	if err := s.mailer.Send(ctx, email.Message{
-		To: invitation.Email, Subject: "You are invited to " + businessName + " on BizUp", Text: text,
+		To: user.Email, Subject: "You are invited to " + businessName + " on BizUp", Text: text,
 	}); err != nil {
 		return fmt.Errorf("send staff invitation: %w", err)
 	}
@@ -601,4 +839,12 @@ func newInvitationToken() (string, string, error) {
 func hashToken(token string) string {
 	sum := sha256.Sum256([]byte(token))
 	return hex.EncodeToString(sum[:])
+}
+
+func mustJSON(values []string) models.JSONB {
+	encoded, err := json.Marshal(values)
+	if err != nil {
+		return models.JSONB("[]")
+	}
+	return models.JSONB(encoded)
 }

@@ -7,9 +7,13 @@ import (
 	"log/slog"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/google/uuid"
+
+	"github.com/kuipid01/bizup/internal/database/models"
+	"github.com/kuipid01/bizup/internal/platform/access"
 )
 
 type testAuthenticator struct {
@@ -37,6 +41,27 @@ func (authorizer *testBusinessAuthorizer) CanAccess(
 	authorizer.businessID = businessID
 	authorizer.called = true
 	return authorizer.allowed, authorizer.err
+}
+
+func (authorizer *testBusinessAuthorizer) ResolveWorkspace(
+	_ context.Context,
+	userID, businessID uuid.UUID,
+) (*access.WorkspaceAccess, error) {
+	authorizer.userID = userID
+	authorizer.businessID = businessID
+	authorizer.called = true
+	if authorizer.err != nil {
+		return nil, authorizer.err
+	}
+	if !authorizer.allowed {
+		return nil, nil
+	}
+	joined := time.Now()
+	return &access.WorkspaceAccess{
+		UserID: userID, BusinessID: businessID, Role: models.BusinessRoleOwner,
+		Status: models.MembershipStatusActive, BusinessStatus: models.BusinessStatusActive,
+		JoinedAt: &joined, Permissions: []string{string(access.StaffRead)},
+	}, nil
 }
 
 func TestAuthenticateRequiresValidBearerToken(t *testing.T) {
@@ -109,6 +134,82 @@ func TestRequireBusinessMembershipDeniesOtherTenants(t *testing.T) {
 	if !authorizer.called || authorizer.userID != userID || authorizer.businessID != businessID {
 		t.Fatal("business authorizer was not called with the authenticated user and requested business")
 	}
+}
+
+func TestRequireBusinessMembershipDistinguishesInactiveAccess(t *testing.T) {
+	userID := uuid.New()
+	businessID := uuid.New()
+	joined := time.Now().Add(-time.Hour)
+	resolver := fixedWorkspaceResolver{workspace: &access.WorkspaceAccess{
+		UserID: userID, BusinessID: businessID, Role: models.BusinessRoleSales,
+		Status: models.MembershipStatusSuspended, BusinessStatus: models.BusinessStatusActive,
+		JoinedAt: &joined,
+	}}
+	app := newTestApp()
+	app.Get("/businesses/:businessID",
+		func(c fiber.Ctx) error {
+			c.Locals("user_id", userID)
+			return c.Next()
+		},
+		RequireBusinessMembership(resolver),
+	)
+
+	req, err := http.NewRequest(http.MethodGet, "/businesses/"+businessID.String(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := app.Test(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != fiber.StatusForbidden {
+		t.Fatalf("inactive membership status = %d, want 403", resp.StatusCode)
+	}
+}
+
+func TestRequireBusinessPermissionRejectsMissingPermission(t *testing.T) {
+	userID := uuid.New()
+	businessID := uuid.New()
+	joined := time.Now().Add(-time.Hour)
+	resolver := fixedWorkspaceResolver{workspace: &access.WorkspaceAccess{
+		UserID: userID, BusinessID: businessID, Role: models.BusinessRoleStaff,
+		Status: models.MembershipStatusActive, BusinessStatus: models.BusinessStatusActive,
+		JoinedAt: &joined, Permissions: []string{string(access.CatalogueRead)},
+	}}
+	app := newTestApp()
+	app.Get("/businesses/:businessID/staff",
+		func(c fiber.Ctx) error {
+			c.Locals("user_id", userID)
+			return c.Next()
+		},
+		RequireBusinessMembership(resolver),
+		RequireBusinessPermission(nil, func(string, string) string { return string(access.StaffRead) }),
+	)
+
+	req, err := http.NewRequest(http.MethodGet, "/businesses/"+businessID.String()+"/staff", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := app.Test(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != fiber.StatusForbidden {
+		t.Fatalf("missing permission status = %d, want 403", resp.StatusCode)
+	}
+}
+
+type fixedWorkspaceResolver struct {
+	workspace *access.WorkspaceAccess
+	err       error
+}
+
+func (resolver fixedWorkspaceResolver) ResolveWorkspace(
+	context.Context, uuid.UUID, uuid.UUID,
+) (*access.WorkspaceAccess, error) {
+	return resolver.workspace, resolver.err
 }
 
 func TestAuthenticatePropagatesInternalFailure(t *testing.T) {

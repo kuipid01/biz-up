@@ -2,7 +2,6 @@ package repository
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -47,33 +46,32 @@ func (repository *Repository) ActiveMembership(
 	return count != 0, nil
 }
 
-// MemberAccess returns the active member's role and explicit permissions so
-// route middleware can enforce the access configured for that person.
-func (repository *Repository) MemberAccess(
+// WorkspaceMembership returns the business and this user's membership even when
+// the membership is inactive. The service decides whether that is a 404 or a
+// 403 so an invited/removed member gets a useful state.
+func (repository *Repository) WorkspaceMembership(
 	ctx context.Context,
 	userID, businessID uuid.UUID,
-) (models.BusinessRole, []string, error) {
-	var member models.BusinessMember
-	err := repository.db.WithContext(ctx).
-		Joins("JOIN businesses ON businesses.id = business_members.business_id AND businesses.deleted_at IS NULL").
-		Where(
-			"business_members.user_id = ? AND business_members.business_id = ? "+
-				"AND business_members.status = ? AND business_members.joined_at IS NOT NULL "+
-				"AND businesses.status = ?",
-			userID, businessID, models.MembershipStatusActive, models.BusinessStatusActive,
-		).
-		First(&member).Error
+) (*models.Business, *models.BusinessMember, error) {
+	var business models.Business
+	err := repository.db.WithContext(ctx).Where("id = ?", businessID).First(&business).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil, nil
+	}
 	if err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return "", nil, apperrors.NotFound(fmt.Errorf("business not found"))
-		}
-		return "", nil, fmt.Errorf("load business member access: %w", err)
+		return nil, nil, fmt.Errorf("load workspace: %w", err)
 	}
-	var permissions []string
-	if len(member.Permissions) > 0 {
-		_ = json.Unmarshal(member.Permissions, &permissions)
+	var member models.BusinessMember
+	err = repository.db.WithContext(ctx).
+		Where("business_id = ? AND user_id = ?", businessID, userID).
+		First(&member).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return &business, nil, nil
 	}
-	return member.Role, permissions, nil
+	if err != nil {
+		return nil, nil, fmt.Errorf("load membership: %w", err)
+	}
+	return &business, &member, nil
 }
 
 func (repository *Repository) CanManage(

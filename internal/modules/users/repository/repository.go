@@ -69,6 +69,31 @@ func (repository *Repository) Create(ctx context.Context, user *models.User) err
 	return nil
 }
 
+// ClaimStub completes an invited placeholder account. The WHERE guard makes
+// two people racing to claim the same address resolve to one winner.
+func (repository *Repository) ClaimStub(
+	ctx context.Context,
+	id uuid.UUID,
+	passwordHash, firstName, lastName string,
+) (*models.User, error) {
+	now := time.Now().UTC()
+	result := repository.db.WithContext(ctx).Model(&models.User{}).
+		Where("id = ? AND password_hash IS NULL AND google_subject IS NULL AND deleted_at IS NULL", id).
+		Updates(map[string]any{
+			"password_hash": passwordHash,
+			"first_name":    strings.TrimSpace(firstName),
+			"last_name":     strings.TrimSpace(lastName),
+			"updated_at":    now,
+		})
+	if result.Error != nil {
+		return nil, fmt.Errorf("claim invited account: %w", result.Error)
+	}
+	if result.RowsAffected == 0 {
+		return nil, apperrors.Conflict(fmt.Errorf("email already registered"))
+	}
+	return repository.ByID(ctx, id)
+}
+
 func (repository *Repository) UpdateProfile(
 	ctx context.Context,
 	id uuid.UUID,

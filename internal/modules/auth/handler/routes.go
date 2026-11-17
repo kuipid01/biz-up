@@ -7,15 +7,16 @@ func RegisterRoutes(
 	handler *Handler,
 	google *GoogleHandler,
 	authenticate fiber.Handler,
+	sensitive fiber.Handler,
 ) {
-	router.Post("/register", handler.Register)
-	router.Post("/login", handler.Login)
+	router.Post("/register", sensitive, handler.Register)
+	router.Post("/login", sensitive, handler.Login)
 	router.Post("/refresh", handler.Refresh)
 	router.Post("/logout", handler.Logout)
-	router.Post("/verify-email", handler.VerifyEmail)
-	router.Post("/verify-email/resend", handler.RequestEmailVerification)
-	router.Post("/forgot-password", handler.RequestPasswordReset)
-	router.Post("/reset-password", handler.ResetPassword)
+	router.Post("/verify-email", sensitive, handler.VerifyEmail)
+	router.Post("/verify-email/resend", sensitive, handler.RequestEmailVerification)
+	router.Post("/forgot-password", sensitive, handler.RequestPasswordReset)
+	router.Post("/reset-password", sensitive, handler.ResetPassword)
 	router.Post("/change-password", authenticate, handler.ChangePassword)
 
 	if google == nil {

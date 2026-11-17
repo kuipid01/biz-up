@@ -3,15 +3,20 @@ package conversations
 import (
 	"fmt"
 	"strconv"
+	"time"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/middleware/sse"
 	"github.com/google/uuid"
 
 	apperrors "github.com/kuipid01/bizup/internal/platform/errors"
+	"github.com/kuipid01/bizup/internal/platform/media"
 )
 
 type Handler struct {
-	service *Service
+	service       *Service
+	media         media.Store
+	secureCookies bool
 }
 
 func NewHandler(service *Service) *Handler {
@@ -57,6 +62,32 @@ func (h *Handler) List(c fiber.Ctx) error {
 	return c.JSON(resp)
 }
 
+func (h *Handler) Create(c fiber.Ctx) error {
+	businessID, err := parseBusinessID(c)
+	if err != nil {
+		return err
+	}
+	var dto CreateConversationDTO
+	if len(c.Body()) > 0 {
+		if err := c.Bind().JSON(&dto); err != nil {
+			return apperrors.Invalid(fmt.Errorf("invalid conversation"))
+		}
+	}
+	var customerID *uuid.UUID
+	if dto.CustomerID != "" {
+		parsed, parseErr := uuid.Parse(dto.CustomerID)
+		if parseErr != nil {
+			return apperrors.Invalid(fmt.Errorf("invalid customer_id"))
+		}
+		customerID = &parsed
+	}
+	conv, err := h.service.CreateConversation(c.Context(), businessID, customerID)
+	if err != nil {
+		return err
+	}
+	return c.Status(fiber.StatusCreated).JSON(conv)
+}
+
 // Get returns a single conversation thread with all its messages and customer info.
 func (h *Handler) Get(c fiber.Ctx) error {
 	businessID, err := parseBusinessID(c)
@@ -100,6 +131,79 @@ func (h *Handler) Reply(c fiber.Ctx) error {
 	return c.Status(fiber.StatusCreated).JSON(msg)
 }
 
+// Messages returns a bounded page of the conversation, newest page first and
+// still ordered oldest-to-newest for rendering.
+func (h *Handler) Messages(c fiber.Ctx) error {
+	businessID, err := parseBusinessID(c)
+	if err != nil {
+		return err
+	}
+	convID, err := uuid.Parse(c.Params("conversationId"))
+	if err != nil {
+		return apperrors.NotFound(fmt.Errorf("invalid conversation_id"))
+	}
+	if _, err := h.service.GetConversation(c.Context(), businessID, convID); err != nil {
+		return err
+	}
+	limit := parseLimit(c.Query("limit"))
+	if limit > 100 {
+		limit = 100
+	}
+	messages, err := h.service.repo.ListMessagesBefore(c.Context(), convID, parseBefore(c.Query("before")), limit)
+	if err != nil {
+		return err
+	}
+	items := make([]ConversationMessage, 0, len(messages))
+	for index := range messages {
+		items = append(items, h.service.presentMessage(c.Context(), businessID, &messages[index]))
+	}
+	return c.JSON(fiber.Map{"items": items, "has_more": len(messages) == limit})
+}
+
+func (h *Handler) Events(c fiber.Ctx) error {
+	businessID, err := parseBusinessID(c)
+	if err != nil {
+		return err
+	}
+	convID, err := uuid.Parse(c.Params("conversationId"))
+	if err != nil {
+		return apperrors.NotFound(fmt.Errorf("invalid conversation_id"))
+	}
+	if _, err := h.service.GetConversation(c.Context(), businessID, convID); err != nil {
+		return err
+	}
+	events, unsubscribe := h.service.Subscribe(convID)
+	return sse.New(sse.Config{Retry: 2 * time.Second, Handler: func(_ fiber.Ctx, stream *sse.Stream) error {
+		defer unsubscribe()
+		for {
+			select {
+			case event := <-events:
+				if err := stream.Event(sse.Event{Name: event.Type, Data: event}); err != nil {
+					return nil
+				}
+			case <-stream.Done():
+				return nil
+			}
+		}
+	}})(c)
+}
+
+func (h *Handler) Typing(c fiber.Ctx) error {
+	businessID, err := parseBusinessID(c)
+	if err != nil {
+		return err
+	}
+	convID, err := uuid.Parse(c.Params("conversationId"))
+	if err != nil {
+		return apperrors.NotFound(fmt.Errorf("invalid conversation_id"))
+	}
+	if _, err := h.service.GetConversation(c.Context(), businessID, convID); err != nil {
+		return err
+	}
+	h.service.PublishTyping(convID, "you")
+	return c.SendStatus(fiber.StatusNoContent)
+}
+
 // UpdateStatus changes the conversation status (e.g. human takeover, closed, assistant).
 func (h *Handler) UpdateStatus(c fiber.Ctx) error {
 	businessID, err := parseBusinessID(c)
@@ -141,4 +245,3 @@ func (h *Handler) MarkAsRead(c fiber.Ctx) error {
 	}
 	return c.SendStatus(fiber.StatusNoContent)
 }
-

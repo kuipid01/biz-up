@@ -2,18 +2,20 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 
 	"github.com/google/uuid"
 
 	"github.com/kuipid01/bizup/internal/database/models"
+	"github.com/kuipid01/bizup/internal/platform/access"
 	apperrors "github.com/kuipid01/bizup/internal/platform/errors"
 )
 
 type Repository interface {
 	ActiveMembership(context.Context, uuid.UUID, uuid.UUID) (bool, error)
-	MemberAccess(context.Context, uuid.UUID, uuid.UUID) (models.BusinessRole, []string, error)
+	WorkspaceMembership(context.Context, uuid.UUID, uuid.UUID) (*models.Business, *models.BusinessMember, error)
 	CanManage(context.Context, uuid.UUID, uuid.UUID) (bool, error)
 	ByIDForUser(context.Context, uuid.UUID, uuid.UUID) (*models.Business, error)
 	ListForUser(context.Context, uuid.UUID) ([]models.Business, error)
@@ -80,29 +82,49 @@ func (service *Service) CanAccess(
 	return allowed, nil
 }
 
-// CanUse reports whether an active member may use a workspace area. Owners and
-// admins always have access; everyone else is limited to their permissions.
+// ResolveWorkspace is the source of truth for business access. It deliberately
+// returns inactive memberships so middleware can tell "not a member" from
+// "membership is suspended or not activated yet".
+func (service *Service) ResolveWorkspace(
+	ctx context.Context,
+	userID, businessID uuid.UUID,
+) (*access.WorkspaceAccess, error) {
+	business, member, err := service.repository.WorkspaceMembership(ctx, userID, businessID)
+	if err != nil {
+		return nil, fmt.Errorf("resolve workspace access: %w", err)
+	}
+	if business == nil || member == nil {
+		return nil, nil
+	}
+	var extras []string
+	if len(member.Permissions) > 0 {
+		_ = json.Unmarshal(member.Permissions, &extras)
+	}
+	effective := access.Effective(member.Role, extras)
+	permissions := make([]string, len(effective))
+	for index, permission := range effective {
+		permissions[index] = string(permission)
+	}
+	return &access.WorkspaceAccess{
+		MembershipID: member.ID, UserID: member.UserID, BusinessID: member.BusinessID,
+		Role: member.Role, Status: member.Status, BusinessStatus: business.Status,
+		Permissions: permissions, JoinedAt: member.JoinedAt,
+	}, nil
+}
+
 func (service *Service) CanUse(
 	ctx context.Context,
 	userID, businessID uuid.UUID,
 	permission string,
 ) (bool, error) {
-	role, permissions, err := service.repository.MemberAccess(ctx, userID, businessID)
+	workspace, err := service.ResolveWorkspace(ctx, userID, businessID)
 	if err != nil {
-		return false, fmt.Errorf("authorize business permission: %w", err)
+		return false, err
 	}
-	if role == models.BusinessRoleOwner || role == models.BusinessRoleAdmin {
-		return true, nil
+	if workspace == nil || permission == "" {
+		return workspace != nil, nil
 	}
-	if permission == "" {
-		return true, nil
-	}
-	for _, granted := range permissions {
-		if granted == permission {
-			return true, nil
-		}
-	}
-	return false, nil
+	return workspace.Has(access.Permission(permission)), nil
 }
 
 func (service *Service) CanManage(
@@ -147,12 +169,12 @@ func (service *Service) UpdateForUser(
 	userID, businessID uuid.UUID,
 	input UpdateInput,
 ) (*models.Business, error) {
-	allowed, err := service.repository.CanManage(ctx, userID, businessID)
+	allowed, err := service.CanUse(ctx, userID, businessID, string(access.BusinessSettings))
 	if err != nil {
 		return nil, fmt.Errorf("authorize business update: %w", err)
 	}
 	if !allowed {
-		return nil, apperrors.Forbidden(fmt.Errorf("business owner or admin role required"))
+		return nil, apperrors.Forbidden(fmt.Errorf("business settings permission required"))
 	}
 	updates := make(map[string]any)
 	if input.Name != nil {

@@ -34,6 +34,7 @@ type UserRepository interface {
 	ByEmail(context.Context, string) (*models.User, error)
 	EmailExists(context.Context, string) (bool, error)
 	Create(context.Context, *models.User) error
+	ClaimStub(context.Context, uuid.UUID, string, string, string) (*models.User, error)
 	FindOrCreateGoogle(context.Context, string, string, string, string) (*models.User, error)
 }
 
@@ -105,17 +106,30 @@ func (service *Service) Register(
 		return nil, Tokens{}, apperrors.Invalid(err)
 	}
 
-	exists, err := service.users.EmailExists(ctx, email)
-	if err != nil {
-		return nil, Tokens{}, fmt.Errorf("check registration email: %w", err)
-	}
-	if exists {
-		return nil, Tokens{}, apperrors.Conflict(fmt.Errorf("email already registered"))
-	}
-
 	passwordHash, err := bcrypt.GenerateFromPassword([]byte(password), bcryptCost)
 	if err != nil {
 		return nil, Tokens{}, fmt.Errorf("hash password: %w", err)
+	}
+
+	existing, err := service.users.ByEmail(ctx, email)
+	if err != nil && !isNotFound(err) {
+		return nil, Tokens{}, fmt.Errorf("check registration email: %w", err)
+	}
+	if existing != nil {
+		// An invited placeholder has no password and no Google link. Setting a
+		// password here is the claim flow for someone who starts from the
+		// normal sign-up page instead of the invitation link.
+		if existing.PasswordHash != nil || existing.GoogleSubject != nil {
+			return nil, Tokens{}, apperrors.Conflict(fmt.Errorf("email already registered"))
+		}
+		claimed, err := service.users.ClaimStub(ctx, existing.ID, string(passwordHash), firstName, lastName)
+		if err != nil {
+			return nil, Tokens{}, err
+		}
+		if err := service.sendEmailChallenge(ctx, claimed, "verify_email"); err != nil {
+			return nil, Tokens{}, err
+		}
+		return claimed, Tokens{}, nil
 	}
 
 	user := &models.User{
@@ -137,56 +151,29 @@ func (service *Service) Login(
 	ctx context.Context,
 	email, password string,
 ) (*models.User, Tokens, error) {
-	// 1. Log Input
-	fmt.Printf("[Login] Input -> email: %q, password length: %d\n", email, len(password))
-
-	// Step 1: Normalize and Validate
 	normalizedEmail, err := validator.NormalizeEmail(email)
 	if err != nil || len(password) == 0 || len(password) > 72 {
-		fmt.Printf("[Login] Step 1 Failed -> validation error: %v (or invalid password length)\n", err)
 		return nil, Tokens{}, invalidCredentials()
 	}
-	fmt.Printf("[Login] Step 1 Success -> normalized email: %q\n", normalizedEmail)
-
-	// Step 2: Find User by Email
 	user, err := service.users.ByEmail(ctx, normalizedEmail)
 	if err != nil {
 		var appErr *apperrors.Error
 		if stderrors.As(err, &appErr) && appErr.Kind == apperrors.KindNotFound {
-			fmt.Println("[Login] Step 2 -> user not found, returning invalid credentials")
 			return nil, Tokens{}, invalidCredentials()
 		}
-		fmt.Printf("[Login] Step 2 Failed -> error finding account: %v\n", err)
 		return nil, Tokens{}, fmt.Errorf("find login account: %w", err)
 	}
-	fmt.Println("[Login] Step 2 Success -> user found in database")
-
-	// Step 3: Verify Password Hash
 	if user.PasswordHash == nil ||
 		bcrypt.CompareHashAndPassword([]byte(*user.PasswordHash), []byte(password)) != nil {
-		fmt.Println("[Login] Step 3 Failed -> password verification failed")
 		return nil, Tokens{}, invalidCredentials()
 	}
-	fmt.Println("[Login] Step 3 Success -> password verified")
-
-	// Step 4: Check Email Verification
 	if user.EmailVerifiedAt == nil {
-		fmt.Println("[Login] Step 4 Failed -> email verification required")
 		return nil, Tokens{}, apperrors.Forbidden(fmt.Errorf("email verification is required"))
 	}
-	fmt.Println("[Login] Step 4 Success -> email is verified")
-
-	// Step 5: Create Session / Tokens
 	tokenSet, err := service.createSession(ctx, user)
 	if err != nil {
-		fmt.Printf("[Login] Step 5 Failed -> session creation error: %v\n", err)
 		return nil, Tokens{}, err
 	}
-	fmt.Println("[Login] Step 5 Success -> session created")
-
-	// 2. Log Response
-	fmt.Printf("[Login] Response Success -> user logged in successfully (User ID: %v)\n", user.ID) // Adjust field if your user ID field differs (e.g., user.ID)
-
 	return user, tokenSet, nil
 }
 
@@ -208,7 +195,6 @@ func (service *Service) VerifyEmail(
 	ctx context.Context,
 	emailAddress, code string,
 ) (*models.User, error) {
-	fmt.Println("we got into the function ")
 	user, err := service.findUserByEmail(ctx, emailAddress)
 	if err != nil {
 		if isNotFound(err) {
@@ -218,17 +204,14 @@ func (service *Service) VerifyEmail(
 	}
 	if user.EmailVerifiedAt == nil {
 		if !validEmailCode(code) {
-			fmt.Println("HEY MAYBE HERE")
 			return nil, apperrors.Invalid(fmt.Errorf("verification code is invalid or expired"))
 		}
 		if err := service.emailAccounts.VerifyEmail(
 			ctx, user.ID, service.hashChallenge(user.ID, "verify_email", code), service.now(),
 		); err != nil {
-			fmt.Println("HEY MAYBE HERE 3")
 			return nil, invalidEmailChallenge(err)
 		}
 	} else {
-		fmt.Println("HEY MAYBE HERE 4")
 		return nil, apperrors.Invalid(fmt.Errorf("verification code is invalid or expired"))
 	}
 	user, err = service.users.ByID(ctx, user.ID)
@@ -246,9 +229,8 @@ func (service *Service) RequestPasswordReset(ctx context.Context, emailAddress s
 		}
 		return err
 	}
-	if user.EmailVerifiedAt == nil {
-		return nil
-	}
+	// Invited placeholder accounts start a password here, so the code is sent
+	// even before their email is verified.
 	return service.sendEmailChallenge(ctx, user, "reset_password")
 }
 
@@ -268,9 +250,6 @@ func (service *Service) ResetPassword(
 			return apperrors.Invalid(fmt.Errorf("reset code is invalid or expired"))
 		}
 		return err
-	}
-	if user.EmailVerifiedAt == nil {
-		return apperrors.Invalid(fmt.Errorf("reset code is invalid or expired"))
 	}
 	codeHash := service.hashChallenge(user.ID, "reset_password", code)
 	if err := service.emailAccounts.ValidateEmailChallenge(

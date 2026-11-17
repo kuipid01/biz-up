@@ -2,6 +2,7 @@ package staff
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"github.com/kuipid01/bizup/internal/database/models"
 	apperrors "github.com/kuipid01/bizup/internal/platform/errors"
@@ -27,7 +29,16 @@ type MemberView struct {
 	JobTitle    string       `json:"job_title"`
 	Department  string       `json:"department"`
 	JoinedAt    *time.Time   `json:"joined_at,omitempty"`
+	LastUsedAt  *time.Time   `json:"last_used_at,omitempty"`
 	CreatedAt   time.Time    `json:"created_at"`
+}
+
+func (member MemberView) PermissionList() []string {
+	values := []string{}
+	if len(member.Permissions) > 0 {
+		_ = json.Unmarshal(member.Permissions, &values)
+	}
+	return values
 }
 
 type JobView struct {
@@ -35,6 +46,17 @@ type JobView struct {
 	AssigneeFirstName string `json:"assignee_first_name"`
 	AssigneeLastName  string `json:"assignee_last_name"`
 	AssigneeEmail     string `json:"assignee_email"`
+}
+
+type membershipRow struct {
+	BusinessID   uuid.UUID    `gorm:"column:business_id"`
+	BusinessName string       `gorm:"column:business_name"`
+	BusinessType string       `gorm:"column:business_type"`
+	Currency     string       `gorm:"column:currency"`
+	Role         string       `gorm:"column:role"`
+	Status       string       `gorm:"column:status"`
+	Permissions  models.JSONB `gorm:"column:permissions"`
+	JoinedAt     *time.Time   `gorm:"column:joined_at"`
 }
 
 type Repository struct{ db *gorm.DB }
@@ -92,9 +114,9 @@ func (r *Repository) CountPendingInvitations(ctx context.Context, workspaceIDs [
 		return 0, nil
 	}
 	var count int64
-	err := r.db.WithContext(ctx).Model(&Invitation{}).
+	err := r.db.WithContext(ctx).Model(&models.BusinessInvitation{}).
 		Where("business_id IN ? AND status = ? AND expires_at > ?", workspaceIDs, InvitationPending, time.Now().UTC()).
-		Distinct("LOWER(email)").Count(&count).Error
+		Distinct("user_id").Count(&count).Error
 	if err != nil {
 		return 0, fmt.Errorf("count pending staff invitations: %w", err)
 	}
@@ -109,7 +131,7 @@ func (r *Repository) ListMembers(ctx context.Context, businessID uuid.UUID, sear
 			business_members.role, business_members.status,
 			business_members.permissions, business_members.job_title,
 			business_members.department, business_members.joined_at,
-			business_members.created_at`).
+			business_members.last_used_at, business_members.created_at`).
 		Joins("JOIN users ON users.id = business_members.user_id AND users.deleted_at IS NULL").
 		Where("business_members.business_id = ? AND business_members.status <> ?", businessID, models.MembershipStatusRemoved)
 	if term := strings.TrimSpace(search); term != "" {
@@ -131,7 +153,7 @@ func (r *Repository) MemberByID(ctx context.Context, businessID, memberID uuid.U
 			business_members.role, business_members.status,
 			business_members.permissions, business_members.job_title,
 			business_members.department, business_members.joined_at,
-			business_members.created_at`).
+			business_members.last_used_at, business_members.created_at`).
 		Joins("JOIN users ON users.id = business_members.user_id").
 		Where("business_members.id = ? AND business_members.business_id = ?", memberID, businessID).
 		First(&row).Error
@@ -156,6 +178,7 @@ func (r *Repository) CountOwners(ctx context.Context, businessID uuid.UUID) (int
 }
 
 func (r *Repository) UpdateMember(ctx context.Context, businessID, memberID uuid.UUID, updates map[string]any) error {
+	updates["updated_at"] = time.Now().UTC()
 	result := r.db.WithContext(ctx).Model(&models.BusinessMember{}).
 		Where("id = ? AND business_id = ?", memberID, businessID).Updates(updates)
 	if result.Error != nil {
@@ -194,6 +217,55 @@ func (r *Repository) UserByEmail(ctx context.Context, email string) (*models.Use
 	return &user, nil
 }
 
+// CreateStub creates the account placeholder behind an invitation. It has no
+// password and no verification; the person claims it by accepting with a
+// password or by signing in with Google.
+func (r *Repository) CreateStub(ctx context.Context, firstName, lastName, email string) (*models.User, error) {
+	user := &models.User{
+		FirstName: strings.TrimSpace(firstName),
+		LastName:  strings.TrimSpace(lastName),
+		Email:     strings.ToLower(strings.TrimSpace(email)),
+	}
+	if user.FirstName == "" {
+		user.FirstName = "Invited"
+	}
+	if user.LastName == "" {
+		user.LastName = "Member"
+	}
+	if err := r.db.WithContext(ctx).Create(user).Error; err != nil {
+		if errors.Is(err, gorm.ErrDuplicatedKey) {
+			return r.UserByEmail(ctx, email)
+		}
+		return nil, fmt.Errorf("create invited account: %w", err)
+	}
+	return user, nil
+}
+
+// ClaimStub sets the first password on an invited placeholder account and
+// proves the email at the same time (the invitation link was delivered to it).
+func (r *Repository) ClaimStub(ctx context.Context, userID uuid.UUID, passwordHash, firstName, lastName string) error {
+	now := time.Now().UTC()
+	result := r.db.WithContext(ctx).Model(&models.User{}).
+		Where("id = ? AND password_hash IS NULL AND google_subject IS NULL", userID).
+		Updates(map[string]any{
+			"password_hash":     passwordHash,
+			"first_name":        firstName,
+			"last_name":         lastName,
+			"email_verified_at": now,
+			"updated_at":        now,
+		})
+	if result.Error != nil {
+		return fmt.Errorf("claim invited account: %w", result.Error)
+	}
+	if result.RowsAffected == 0 {
+		return apperrors.WithCode(
+			apperrors.Conflict(fmt.Errorf("this account has already been claimed")),
+			"account_claimed", "This account has already been set up. Sign in to continue.",
+		)
+	}
+	return nil
+}
+
 func (r *Repository) ExistingMembership(ctx context.Context, businessID, userID uuid.UUID) (*models.BusinessMember, error) {
 	var member models.BusinessMember
 	err := r.db.WithContext(ctx).Where("business_id = ? AND user_id = ?", businessID, userID).First(&member).Error
@@ -206,117 +278,251 @@ func (r *Repository) ExistingMembership(ctx context.Context, businessID, userID 
 	return &member, nil
 }
 
-func (r *Repository) CreateInvitedMembership(ctx context.Context, businessID, userID uuid.UUID, role string, permissions models.JSONB, jobTitle, department string) error {
+func (r *Repository) InvitedMembership(ctx context.Context, businessID, userID, actorID uuid.UUID, role string, permissions []string, jobTitle, department string) error {
+	encoded, err := json.Marshal(permissions)
+	if err != nil {
+		return err
+	}
+	now := time.Now().UTC()
 	member := models.BusinessMember{
 		UserID: userID, BusinessID: businessID,
 		Role: models.BusinessRole(role), Status: models.MembershipStatusInvited,
-		Permissions: permissions, JobTitle: jobTitle, Department: department,
+		Permissions: models.JSONB(encoded), JobTitle: jobTitle, Department: department,
+		InvitedBy: &actorID,
 	}
-	if err := r.db.WithContext(ctx).Create(&member).Error; err != nil {
-		return fmt.Errorf("create invited membership: %w", err)
-	}
-	return nil
-}
-
-func (r *Repository) ReactivateInvitedMembership(ctx context.Context, businessID, userID uuid.UUID, role string, permissions models.JSONB, jobTitle, department string) error {
-	now := time.Now().UTC()
-	result := r.db.WithContext(ctx).Model(&models.BusinessMember{}).
-		Where("business_id = ? AND user_id = ? AND status IN ?", businessID, userID,
-			[]models.MembershipStatus{models.MembershipStatusInvited, models.MembershipStatusRemoved}).
-		Updates(map[string]any{
-			"role": role, "status": models.MembershipStatusInvited, "joined_at": nil,
-			"permissions": permissions, "job_title": jobTitle, "department": department,
-			"updated_at": now,
-		})
-	if result.Error != nil {
-		return fmt.Errorf("prepare invited membership: %w", result.Error)
+	err = r.db.WithContext(ctx).Clauses(clause.OnConflict{
+		Columns: []clause.Column{{Name: "business_id"}, {Name: "user_id"}},
+		DoUpdates: clause.Assignments(map[string]any{
+			"role":         role,
+			"status":       models.MembershipStatusInvited,
+			"permissions":  models.JSONB(encoded),
+			"job_title":    jobTitle,
+			"department":   department,
+			"invited_by":   actorID,
+			"joined_at":    nil,
+			"updated_at":   now,
+		}),
+	}).Create(&member).Error
+	if err != nil {
+		return fmt.Errorf("prepare invited membership: %w", err)
 	}
 	return nil
 }
 
-func (r *Repository) CreateInvitation(ctx context.Context, invitation *Invitation) error {
+func (r *Repository) CreateInvitation(ctx context.Context, invitation *models.BusinessInvitation) error {
 	if err := r.db.WithContext(ctx).Create(invitation).Error; err != nil {
 		if errors.Is(err, gorm.ErrDuplicatedKey) {
-			return apperrors.Conflict(fmt.Errorf("this email already has a pending invitation"))
+			return apperrors.Conflict(fmt.Errorf("this person already has a pending invitation"))
 		}
 		return fmt.Errorf("create staff invitation: %w", err)
 	}
 	return nil
 }
 
-func (r *Repository) ListInvitations(ctx context.Context, businessID uuid.UUID) ([]Invitation, error) {
-	var rows []Invitation
-	err := r.db.WithContext(ctx).
-		Where("business_id = ? AND status = ? AND expires_at > ?", businessID, InvitationPending, time.Now().UTC()).
-		Order("created_at DESC").Find(&rows).Error
+func (r *Repository) invitationQuery(ctx context.Context) *gorm.DB {
+	return r.db.WithContext(ctx).Table("business_invitations bi").
+		Select(`bi.*, users.email, users.first_name, users.last_name,
+			COALESCE(business_members.job_title, '') AS job_title,
+			COALESCE(business_members.department, '') AS department`).
+		Joins("JOIN users ON users.id = bi.user_id AND users.deleted_at IS NULL").
+		Joins("LEFT JOIN business_members ON business_members.business_id = bi.business_id AND business_members.user_id = bi.user_id")
+}
+
+func (r *Repository) ListInvitations(ctx context.Context, businessID uuid.UUID) ([]InvitationView, error) {
+	var rows []invitationRow
+	err := r.invitationQuery(ctx).
+		Where("bi.business_id = ? AND bi.status = ? AND bi.expires_at > ?", businessID, InvitationPending, time.Now().UTC()).
+		Order("bi.created_at DESC").Scan(&rows).Error
 	if err != nil {
 		return nil, fmt.Errorf("list staff invitations: %w", err)
 	}
-	return rows, nil
+	views := make([]InvitationView, 0, len(rows))
+	for _, row := range rows {
+		views = append(views, row.view())
+	}
+	return views, nil
 }
 
-func (r *Repository) InvitationByID(ctx context.Context, businessID, invitationID uuid.UUID) (*Invitation, error) {
-	var row Invitation
-	err := r.db.WithContext(ctx).Where("id = ? AND business_id = ?", invitationID, businessID).First(&row).Error
+func (r *Repository) InvitationByID(ctx context.Context, businessID, invitationID uuid.UUID) (*InvitationView, error) {
+	var row invitationRow
+	err := r.invitationQuery(ctx).Where("bi.business_id = ? AND bi.id = ?", businessID, invitationID).First(&row).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, apperrors.NotFound(fmt.Errorf("invitation not found"))
 	}
 	if err != nil {
 		return nil, fmt.Errorf("load invitation: %w", err)
 	}
-	return &row, nil
+	view := row.view()
+	return &view, nil
 }
 
-func (r *Repository) InvitationByTokenHash(ctx context.Context, tokenHash string) (*Invitation, error) {
-	var row Invitation
-	err := r.db.WithContext(ctx).Where("token_hash = ?", tokenHash).First(&row).Error
+func (r *Repository) InvitationByTokenHash(ctx context.Context, tokenHash string) (*InvitationView, error) {
+	var row invitationRow
+	err := r.invitationQuery(ctx).
+		Where("bi.token_hash = ?", tokenHash).First(&row).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, apperrors.NotFound(fmt.Errorf("invitation not found"))
 	}
 	if err != nil {
 		return nil, fmt.Errorf("load invitation: %w", err)
 	}
-	return &row, nil
+	view := row.view()
+	return &view, nil
 }
 
 func (r *Repository) UpdateInvitation(ctx context.Context, id uuid.UUID, updates map[string]any) error {
-	if err := r.db.WithContext(ctx).Model(&Invitation{}).Where("id = ?", id).Updates(updates).Error; err != nil {
+	updates["updated_at"] = time.Now().UTC()
+	if err := r.db.WithContext(ctx).Model(&models.BusinessInvitation{}).Where("id = ?", id).Updates(updates).Error; err != nil {
 		return fmt.Errorf("update invitation: %w", err)
 	}
 	return nil
 }
 
-func (r *Repository) AcceptInvitation(ctx context.Context, invitation *Invitation, member *models.BusinessMember) error {
+// AcceptInvitation atomically activates the membership and consumes the
+// invitation. The row is locked so a copied link cannot be accepted twice.
+func (r *Repository) AcceptInvitation(ctx context.Context, invitationID uuid.UUID) error {
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		now := time.Now().UTC()
-		result := tx.Model(&models.BusinessMember{}).
-			Where("business_id = ? AND user_id = ?", invitation.BusinessID, member.UserID).
+		var invitation models.BusinessInvitation
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("id = ?", invitationID).First(&invitation).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return apperrors.NotFound(fmt.Errorf("invitation not found"))
+			}
+			return fmt.Errorf("lock invitation: %w", err)
+		}
+		if invitation.Status != models.InvitationStatusPending || !invitation.ExpiresAt.After(now) {
+			return apperrors.Conflict(fmt.Errorf("this invitation has expired or is no longer valid"))
+		}
+		result := tx.Model(&models.BusinessInvitation{}).
+			Where("id = ? AND status = ?", invitation.ID, models.InvitationStatusPending).
 			Updates(map[string]any{
-				"role": invitation.Role, "status": models.MembershipStatusActive,
-				"permissions": invitation.Permissions, "job_title": invitation.JobTitle,
-				"department": invitation.Department, "joined_at": now, "updated_at": now,
+				"status": models.InvitationStatusAccepted, "accepted_at": now, "updated_at": now,
 			})
 		if result.Error != nil {
-			return fmt.Errorf("activate membership: %w", result.Error)
+			return fmt.Errorf("mark invitation accepted: %w", result.Error)
 		}
-		if result.RowsAffected == 0 {
-			member.Role = models.BusinessRole(invitation.Role)
-			member.Status = models.MembershipStatusActive
-			member.Permissions = invitation.Permissions
-			member.JobTitle = invitation.JobTitle
-			member.Department = invitation.Department
-			member.JoinedAt = &now
-			if err := tx.Create(member).Error; err != nil {
-				return fmt.Errorf("create membership: %w", err)
-			}
+		if result.RowsAffected != 1 {
+			return apperrors.Conflict(fmt.Errorf("this invitation is no longer valid"))
 		}
-		if err := tx.Model(&Invitation{}).Where("id = ?", invitation.ID).Updates(map[string]any{
-			"status": InvitationAccepted, "accepted_at": now, "updated_at": now,
-		}).Error; err != nil {
-			return fmt.Errorf("mark invitation accepted: %w", err)
+
+		member := models.BusinessMember{
+			UserID: invitation.UserID, BusinessID: invitation.BusinessID,
+			Role: invitation.Role, Status: models.MembershipStatusActive,
+			Permissions: invitation.Permissions, JoinedAt: &now,
+			InvitedBy: &invitation.InvitedBy, LastUsedAt: &now,
 		}
-		return nil
+		err := tx.Clauses(clause.OnConflict{
+			Columns: []clause.Column{{Name: "business_id"}, {Name: "user_id"}},
+			DoUpdates: clause.Assignments(map[string]any{
+				"role":         invitation.Role,
+				"status":       models.MembershipStatusActive,
+				"permissions":  invitation.Permissions,
+				"joined_at":    now,
+				"invited_by":   invitation.InvitedBy,
+				"last_used_at": now,
+				"updated_at":   now,
+			}),
+		}).Create(&member).Error
+		if err != nil {
+			return fmt.Errorf("activate membership: %w", err)
+		}
+		return recordAudit(tx, invitation.BusinessID, &invitation.UserID, &invitation.UserID, "invitation.accepted", map[string]any{
+			"invitation_id": invitation.ID,
+			"role":          invitation.Role,
+		})
 	})
+}
+
+func (r *Repository) DeclineInvitation(ctx context.Context, invitationID, userID uuid.UUID) error {
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		now := time.Now().UTC()
+		var invitation models.BusinessInvitation
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("id = ? AND user_id = ?", invitationID, userID).First(&invitation).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return apperrors.NotFound(fmt.Errorf("invitation not found"))
+			}
+			return fmt.Errorf("load invitation: %w", err)
+		}
+		if invitation.Status != models.InvitationStatusPending {
+			return apperrors.Conflict(fmt.Errorf("this invitation is no longer pending"))
+		}
+		if err := tx.Model(&models.BusinessInvitation{}).Where("id = ?", invitation.ID).
+			Updates(map[string]any{"status": models.InvitationStatusRevoked, "updated_at": now}).Error; err != nil {
+			return fmt.Errorf("decline invitation: %w", err)
+		}
+		if err := tx.Model(&models.BusinessMember{}).
+			Where("business_id = ? AND user_id = ? AND status = ?", invitation.BusinessID, userID, models.MembershipStatusInvited).
+			Updates(map[string]any{"status": models.MembershipStatusRemoved, "updated_at": now}).Error; err != nil {
+			return fmt.Errorf("remove invitation membership: %w", err)
+		}
+		return recordAudit(tx, invitation.BusinessID, &userID, &userID, "invitation.declined", map[string]any{
+			"invitation_id": invitation.ID,
+		})
+	})
+}
+
+func (r *Repository) RemoveInvitedMembership(ctx context.Context, businessID, userID uuid.UUID) error {
+	return r.db.WithContext(ctx).Model(&models.BusinessMember{}).
+		Where("business_id = ? AND user_id = ? AND status = ?", businessID, userID, models.MembershipStatusInvited).
+		Updates(map[string]any{
+			"status": models.MembershipStatusRemoved, "updated_at": time.Now().UTC(),
+		}).Error
+}
+
+func (r *Repository) PendingInvitationsForUser(ctx context.Context, userID uuid.UUID) ([]PendingInvitation, error) {
+	rows := make([]PendingInvitation, 0)
+	err := r.db.WithContext(ctx).Table("business_invitations bi").
+		Select(`bi.id, bi.business_id, businesses.name AS business_name,
+			users.email, bi.role, COALESCE(business_members.job_title, '') AS job_title,
+			COALESCE(business_members.department, '') AS department,
+			bi.expires_at, bi.created_at`).
+		Joins("JOIN businesses ON businesses.id = bi.business_id AND businesses.deleted_at IS NULL").
+		Joins("JOIN users ON users.id = bi.user_id").
+		Joins("LEFT JOIN business_members ON business_members.business_id = bi.business_id AND business_members.user_id = bi.user_id").
+		Where("bi.user_id = ? AND bi.status = ? AND bi.expires_at > ?", userID, InvitationPending, time.Now().UTC()).
+		Order("bi.created_at DESC").Scan(&rows).Error
+	if err != nil {
+		return nil, fmt.Errorf("list pending invitations: %w", err)
+	}
+	return rows, nil
+}
+
+func (r *Repository) ContextMemberships(ctx context.Context, userID uuid.UUID) ([]membershipRow, error) {
+	var rows []membershipRow
+	err := r.db.WithContext(ctx).Table("business_members").
+		Select(`business_members.business_id, businesses.name AS business_name,
+			businesses.business_type, businesses.currency,
+			business_members.role, business_members.status,
+			business_members.permissions, business_members.joined_at`).
+		Joins("JOIN businesses ON businesses.id = business_members.business_id AND businesses.deleted_at IS NULL").
+		Where("business_members.user_id = ? AND business_members.status = ? AND business_members.joined_at IS NOT NULL AND businesses.status = ?",
+			userID, models.MembershipStatusActive, models.BusinessStatusActive).
+		Order("businesses.created_at ASC, businesses.id ASC").Scan(&rows).Error
+	if err != nil {
+		return nil, fmt.Errorf("list memberships: %w", err)
+	}
+	return rows, nil
+}
+
+func (r *Repository) RecordAudit(ctx context.Context, businessID uuid.UUID, actorID, targetID *uuid.UUID, action string, metadata map[string]any) error {
+	return recordAudit(r.db.WithContext(ctx), businessID, actorID, targetID, action, metadata)
+}
+
+func recordAudit(tx *gorm.DB, businessID uuid.UUID, actorID, targetID *uuid.UUID, action string, metadata map[string]any) error {
+	encoded, err := json.Marshal(metadata)
+	if err != nil {
+		return fmt.Errorf("encode audit event: %w", err)
+	}
+	event := models.AuditEvent{
+		BusinessID: businessID, ActorUserID: actorID, TargetUserID: targetID,
+		Action: action, Metadata: models.JSONB(encoded),
+	}
+	if err := tx.Create(&event).Error; err != nil {
+		return fmt.Errorf("record audit event: %w", err)
+	}
+	return nil
 }
 
 func (r *Repository) BusinessName(ctx context.Context, businessID uuid.UUID) (string, error) {
@@ -351,7 +557,7 @@ func (r *Repository) ListJobs(ctx context.Context, businessID uuid.UUID, filter 
 	if err := query.Count(&total).Error; err != nil {
 		return nil, 0, fmt.Errorf("count jobs: %w", err)
 	}
-	var rows []JobView
+	rows := make([]JobView, 0)
 	err := query.Select(`jobs.*, COALESCE(users.first_name, '') AS assignee_first_name,
 		COALESCE(users.last_name, '') AS assignee_last_name, COALESCE(users.email, '') AS assignee_email`).
 		Joins("LEFT JOIN users ON users.id = jobs.assignee_id").

@@ -23,7 +23,7 @@ func RateLimit(max int, window time.Duration) fiber.Handler {
 			return "ip:" + c.IP()
 		},
 		LimitReached: func(c fiber.Ctx) error {
-			return fiber.NewError(http.StatusTooManyRequests, "Too many billing requests. Please wait a moment and try again.")
+			return fiber.NewError(http.StatusTooManyRequests, "Too many requests. Please wait a moment and try again.")
 		},
 	})
 }
