@@ -70,6 +70,9 @@ func (s *Service) createMessage(
 		}
 		msg.MediaType = "image"
 		msg.MediaURL = first.URL
+	} else if mediaURL := strings.TrimSpace(dto.MediaURL); mediaURL != "" {
+		msg.MediaType = "image"
+		msg.MediaURL = mediaURL
 	}
 
 	if len(attachmentIDs) > 0 {
@@ -137,6 +140,9 @@ func (s *Service) prepareMessage(ctx context.Context, conv *Conversation, dto Se
 	case MessageTypeImage:
 		if len(attachmentIDs) != 1 && strings.TrimSpace(dto.MediaURL) == "" {
 			return "", nil, "", nil, apperrors.Invalid(fmt.Errorf("one image is required"))
+		}
+		if mediaURL := strings.TrimSpace(dto.MediaURL); mediaURL != "" && !safeURL(mediaURL) {
+			return "", nil, "", nil, apperrors.Invalid(fmt.Errorf("the image URL is invalid"))
 		}
 		if text == "" {
 			text = "Photo"

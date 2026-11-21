@@ -78,3 +78,35 @@ func TestMergeProviderSetupCacheReplacesWhenRefreshSucceeds(t *testing.T) {
 		t.Fatalf("unexpected warning: %q", merged.Warning)
 	}
 }
+
+func TestProviderSetupCacheNeedsRefresh(t *testing.T) {
+	now := time.Date(2026, time.November, 19, 12, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name   string
+		cache  cachedProviderSetup
+		wanted bool
+	}{
+		{
+			name:   "fresh lists are reused",
+			cache:  cachedProviderSetup{SavedAt: now.Add(-4 * 24 * time.Hour)},
+			wanted: false,
+		},
+		{
+			name:   "lists older than five days are re-read",
+			cache:  cachedProviderSetup{SavedAt: now.Add(-5*24*time.Hour - time.Minute)},
+			wanted: true,
+		},
+		{
+			name:   "a cached warning retries even when fresh",
+			cache:  cachedProviderSetup{SavedAt: now.Add(-time.Minute), Warning: "parcels timed out"},
+			wanted: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.cache.needsRefresh(now); got != tc.wanted {
+				t.Fatalf("needsRefresh=%v, want %v", got, tc.wanted)
+			}
+		})
+	}
+}

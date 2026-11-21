@@ -213,19 +213,6 @@ func (r *Repository) UpdateRider(ctx context.Context, businessID, riderID uuid.U
 	return r.GetRider(ctx, businessID, riderID)
 }
 
-func (r *Repository) DeleteRider(ctx context.Context, businessID, riderID uuid.UUID) error {
-	res := r.db.WithContext(ctx).
-		Where("id = ? AND business_id = ?", riderID, businessID).
-		Delete(&Rider{})
-	if res.Error != nil {
-		return fmt.Errorf("delete rider: %w", res.Error)
-	}
-	if res.RowsAffected == 0 {
-		return apperrors.NotFound(fmt.Errorf("rider not found"))
-	}
-	return nil
-}
-
 func (r *Repository) CountActiveRiders(ctx context.Context, businessID uuid.UUID) (int64, error) {
 	var n int64
 	err := r.db.WithContext(ctx).Model(&Rider{}).
@@ -316,7 +303,9 @@ func (r *Repository) MergeProviderConfigValue(ctx context.Context, businessID uu
 	}
 	if err := r.db.WithContext(ctx).Model(&Provider{}).
 		Where("business_id = ? AND slug = ?", businessID, slug).
-		Update("config", gorm.Expr("COALESCE(config, '{}'::jsonb) || jsonb_build_object(?, ?::jsonb)", key, string(encoded))).Error; err != nil {
+		// jsonb_build_object takes "any" arguments, so without the text cast
+		// PostgreSQL cannot infer the key parameter's type (SQLSTATE 42P18).
+		Update("config", gorm.Expr("COALESCE(config, '{}'::jsonb) || jsonb_build_object(?::text, ?::jsonb)", key, string(encoded))).Error; err != nil {
 		return fmt.Errorf("update provider config: %w", err)
 	}
 	return nil

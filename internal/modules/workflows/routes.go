@@ -50,8 +50,9 @@ func RegisterRoutes(router fiber.Router, h *Handler) {
 
 	g.Get("/riders", h.ListRiders)
 	g.Post("/riders", h.CreateRider)
+	// Riders are listed, created and edited here. Deletion lives in the
+	// deliveries module so active deliveries are released before removal.
 	g.Patch("/riders/:riderID", h.UpdateRider)
-	g.Delete("/riders/:riderID", h.DeleteRider)
 
 	g.Get("/providers", h.ListProviders)
 	g.Get("/providers/catalogue", h.ProviderCatalogue)

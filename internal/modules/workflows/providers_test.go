@@ -463,7 +463,7 @@ func TestTerminalAfricaSetupKeepsAddressesWhenParcelsFail(t *testing.T) {
 	if len(setup.Parcels) != 0 {
 		t.Fatalf("unexpected parcels: %+v", setup.Parcels)
 	}
-	if !strings.Contains(setup.Warning, "saved parcels") {
+	if !strings.Contains(setup.Warning, "saved parcel presets") {
 		t.Fatalf("missing parcels warning: %q", setup.Warning)
 	}
 }
@@ -553,30 +553,33 @@ func TestChannelNotifierRoutesAndRejectsUnknown(t *testing.T) {
 	}
 }
 
-func TestShippingLockReasonsCoverActivationCurrencyAndAdapter(t *testing.T) {
+func TestSupportReasonsCoverCurrencyAndAdapterOnly(t *testing.T) {
 	entries := map[string]ProviderCatalogueEntry{}
 	for _, entry := range ProviderCatalogue() {
 		entries[entry.Slug] = entry
 	}
 	shipbubble := entries[ProviderShipbubble]
 
-	if reasons := shippingLockReasons(shipbubble, true, "NGN"); len(reasons) != 0 {
-		t.Fatalf("activated provider in the wallet currency should be eligible, got %v", reasons)
+	if reasons := supportReasons(shipbubble, "NGN"); len(reasons) != 0 {
+		t.Fatalf("a supported carrier in the business currency must have no support gaps, got %v", reasons)
 	}
-	if reasons := shippingLockReasons(shipbubble, false, "NGN"); len(reasons) != 1 || reasons[0] != "Not activated yet" {
-		t.Fatalf("inactive provider should ask to activate, got %v", reasons)
-	}
-	if reasons := shippingLockReasons(shipbubble, true, "ZAR"); len(reasons) != 1 || !strings.Contains(reasons[0], "Quotes in NGN") {
+	if reasons := supportReasons(shipbubble, "ZAR"); len(reasons) != 1 || !strings.Contains(reasons[0], "Quotes in NGN") {
 		t.Fatalf("currency mismatch should be explained, got %v", reasons)
 	}
 	bobgo := entries["bobgo"]
-	reasons := shippingLockReasons(bobgo, true, "NGN")
+	reasons := supportReasons(bobgo, "NGN")
 	if len(reasons) != 2 {
-		t.Fatalf("listed ZAR provider on an NGN wallet should be locked twice, got %v", reasons)
+		t.Fatalf("listed ZAR provider on an NGN business should be locked twice, got %v", reasons)
 	}
 	joined := strings.Join(reasons, " | ")
 	if !strings.Contains(joined, "Adapter not available yet") || !strings.Contains(joined, "Quotes in ZAR") {
-		t.Fatalf("unexpected lock reasons: %v", reasons)
+		t.Fatalf("unexpected support reasons: %v", reasons)
+	}
+
+	// Configuration is a merchant action, never a support gap: an unconfigured
+	// Shipbubble still supports Nigeria in NGN.
+	if reasons := supportReasons(shipbubble, "NGN"); len(reasons) != 0 {
+		t.Fatalf("support must not depend on activation, got %v", reasons)
 	}
 }
 

@@ -50,18 +50,18 @@ func (m *Metrics) RecordNodeFailure(nodeType string) {
 }
 
 type MetricsSnapshot struct {
-	EventsReceived            int64            `json:"events_received_total"`
-	EventsProcessed           int64            `json:"events_processed_total"`
-	EventsFailed              int64            `json:"events_failed_total"`
-	EventsDuplicate           int64            `json:"events_duplicate_total"`
-	ExecutionsTotal           int64            `json:"workflow_executions_total"`
-	ExecutionsFailed          int64            `json:"workflow_executions_failed_total"`
-	NodeFailures              int64            `json:"node_failures_total"`
-	NodeRetries               int64            `json:"node_retries_total"`
-	ValidationFailures        int64            `json:"workflow_validation_failures_total"`
-	ProviderFailures          int64            `json:"provider_failures_total"`
-	ExecutionDurationSeconds  float64          `json:"workflow_execution_duration_seconds_avg"`
-	NodeFailuresByType        map[string]int64 `json:"node_failures_by_type"`
+	EventsReceived           int64            `json:"events_received_total"`
+	EventsProcessed          int64            `json:"events_processed_total"`
+	EventsFailed             int64            `json:"events_failed_total"`
+	EventsDuplicate          int64            `json:"events_duplicate_total"`
+	ExecutionsTotal          int64            `json:"workflow_executions_total"`
+	ExecutionsFailed         int64            `json:"workflow_executions_failed_total"`
+	NodeFailures             int64            `json:"node_failures_total"`
+	NodeRetries              int64            `json:"node_retries_total"`
+	ValidationFailures       int64            `json:"workflow_validation_failures_total"`
+	ProviderFailures         int64            `json:"provider_failures_total"`
+	ExecutionDurationSeconds float64          `json:"workflow_execution_duration_seconds_avg"`
+	NodeFailuresByType       map[string]int64 `json:"node_failures_by_type"`
 }
 
 func (m *Metrics) Snapshot() MetricsSnapshot {

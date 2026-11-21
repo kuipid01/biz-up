@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -175,7 +176,11 @@ type ProviderSetup struct {
 	Addresses  []ProviderAddress  `json:"addresses"`
 	Categories []ProviderCategory `json:"categories"`
 	Parcels    []ProviderParcel   `json:"parcels,omitempty"`
-	Warning    string             `json:"warning,omitempty"`
+	// ParcelMode says this carrier ships with saved parcel presets rather than
+	// package categories, so the setup sheet keeps showing parcels even when the
+	// parcels call failed and returned none.
+	ParcelMode bool   `json:"parcel_mode,omitempty"`
+	Warning    string `json:"warning,omitempty"`
 }
 
 func joinAddressParts(parts ...string) string {
@@ -991,7 +996,7 @@ func (a *terminalAfricaAdapter) Discover(ctx context.Context) (ProviderSetup, er
 	// Fetch both lists together. Terminal Africa can take a long time on the
 	// parcels list; a slow parcels call must not hide the pickup addresses the
 	// merchant can already use.
-	discoveryCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	discoveryCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	var wg sync.WaitGroup
 	var addressesErr, parcelsErr error
@@ -1010,11 +1015,16 @@ func (a *terminalAfricaAdapter) Discover(ctx context.Context) (ProviderSetup, er
 	}
 
 	setup := ProviderSetup{
-		Addresses: make([]ProviderAddress, 0, len(addresses.Addresses)),
-		Parcels:   make([]ProviderParcel, 0, len(parcels.Parcels)),
+		Addresses:  make([]ProviderAddress, 0, len(addresses.Addresses)),
+		Parcels:    make([]ProviderParcel, 0, len(parcels.Parcels)),
+		ParcelMode: true,
 	}
 	if parcelsErr != nil {
-		setup.Warning = fmt.Sprintf("Terminal Africa did not return saved parcels (%v). Retry setup to load parcel presets.", parcelsErr)
+		if errors.Is(parcelsErr, context.DeadlineExceeded) {
+			setup.Warning = "Terminal Africa did not return its saved parcel presets in time. Refresh the parcel list to try again."
+		} else {
+			setup.Warning = fmt.Sprintf("Terminal Africa did not return its saved parcel presets (%v). Refresh the parcel list to try again.", parcelsErr)
+		}
 	}
 	for _, row := range addresses.Addresses {
 		if strings.TrimSpace(row.AddressID) == "" {

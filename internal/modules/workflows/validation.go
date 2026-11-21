@@ -29,9 +29,9 @@ type ValidationResult struct {
 
 // DependencyContext tells validation what the business has actually configured.
 type DependencyContext struct {
-	HasActiveRider   bool
-	ConnectedProvider bool
-	ConnectedChannels map[string]bool
+	HasActiveRider       bool
+	ConnectedProvider    bool
+	ConnectedChannels    map[string]bool
 	HasMerchantRecipient bool
 }
 

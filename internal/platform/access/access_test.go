@@ -31,6 +31,32 @@ func TestLegacyCoarsePermissionsMapToFineGrained(t *testing.T) {
 	}
 }
 
+func TestEffectiveAppliesRevocations(t *testing.T) {
+	permissions := Effective(models.BusinessRoleFinance, []string{"!sales:read"})
+	if contains(permissions, SalesRead) {
+		t.Fatal("a revoked role default must not be granted")
+	}
+	if !contains(permissions, FinanceRead) {
+		t.Fatal("role defaults that were not revoked must stay granted")
+	}
+}
+
+func TestNormalizeExtrasValidatesRevocations(t *testing.T) {
+	normalized, err := NormalizeExtras([]string{"!sales:read", "catalogue:read"})
+	if err != nil {
+		t.Fatalf("revocations must be accepted: %v", err)
+	}
+	if len(normalized) != 2 {
+		t.Fatalf("expected a grant and a revocation, got %v", normalized)
+	}
+	if _, err := NormalizeExtras([]string{"!not-a-permission"}); err == nil {
+		t.Fatal("an unknown revoked permission must be rejected")
+	}
+	if _, err := NormalizeExtras([]string{"sales:read", "!sales:read"}); err == nil {
+		t.Fatal("granting and revoking the same permission must be rejected")
+	}
+}
+
 func TestOnlyOwnerCanAssignAdmin(t *testing.T) {
 	if CanAssignRole(models.BusinessRoleAdmin, models.BusinessRoleAdmin) {
 		t.Fatal("an admin must not create another admin")

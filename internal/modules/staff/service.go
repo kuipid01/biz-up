@@ -223,6 +223,9 @@ func (s *Service) Invite(ctx context.Context, actorID, businessID uuid.UUID, in 
 		return nil, apperrors.Invalid(err)
 	}
 	for _, permission := range permissions {
+		if access.IsRevocation(permission) {
+			continue
+		}
 		if !actor.Has(access.Permission(permission)) {
 			return nil, apperrors.WithCode(
 				apperrors.Forbidden(fmt.Errorf("you cannot grant %s", permission)),
@@ -384,7 +387,7 @@ func (s *Service) PreviewInvitation(ctx context.Context, token string) (*Invitat
 		Email: invitation.Email, FirstName: invitation.FirstName, LastName: invitation.LastName,
 		Role: invitation.Role, JobTitle: invitation.JobTitle, Department: invitation.Department,
 		RequiresPassword: user.PasswordHash == nil && user.GoogleSubject == nil,
-		ExpiresAt: invitation.ExpiresAt,
+		ExpiresAt:        invitation.ExpiresAt,
 	}, nil
 }
 
@@ -593,10 +596,14 @@ func (s *Service) UpdateMember(ctx context.Context, actorID, businessID, memberI
 			return nil, apperrors.Invalid(err)
 		}
 		for _, permission := range permissions {
+			if access.IsRevocation(permission) {
+				continue
+			}
 			if !actor.Has(access.Permission(permission)) {
 				return nil, apperrors.WithCode(
 					apperrors.Forbidden(fmt.Errorf("you cannot grant %s", permission)),
-					"permission_not_assignable", "You cannot grant a permission you do not have.",
+					"permission_not_assignable",
+					"You cannot grant a permission you do not have.",
 				)
 			}
 		}

@@ -3,6 +3,8 @@ package service
 import (
 	"context"
 	"errors"
+	"io"
+	"log/slog"
 	"regexp"
 	"testing"
 	"time"
@@ -297,6 +299,8 @@ func newTestService(t *testing.T, users *fakeUsers, sessions *fakeSessions) *Ser
 		tokens,
 		&fakeEmailSender{},
 		"test-secret-must-be-at-least-32-bytes",
+		slog.New(slog.NewTextHandler(io.Discard, nil)),
+		"test",
 	)
 }
 

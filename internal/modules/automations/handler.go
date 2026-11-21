@@ -198,11 +198,15 @@ func (h *Handler) ConnectPayConnect(c fiber.Ctx) error {
 	if err != nil {
 		return err
 	}
+	userID, ok := c.Locals("user_id").(uuid.UUID)
+	if !ok || userID == uuid.Nil {
+		return apperrors.Unauthenticated(nil)
+	}
 	var input ConnectPayConnectInput
 	if err := c.Bind().JSON(&input); err != nil {
 		return fiber.NewError(http.StatusBadRequest, "invalid request body")
 	}
-	cfg, err := h.service.ConnectPayConnect(c.Context(), businessID, input)
+	cfg, err := h.service.ConnectPayConnect(c.Context(), userID, businessID, input)
 	if err != nil {
 		return mapError(err)
 	}

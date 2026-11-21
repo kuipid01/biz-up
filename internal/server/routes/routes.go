@@ -28,6 +28,7 @@ import (
 	catalogueservice "github.com/kuipid01/bizup/internal/modules/catalogue/service"
 	"github.com/kuipid01/bizup/internal/modules/conversations"
 	"github.com/kuipid01/bizup/internal/modules/customers"
+	"github.com/kuipid01/bizup/internal/modules/deliveries"
 	"github.com/kuipid01/bizup/internal/modules/integrations/whatsapp"
 	"github.com/kuipid01/bizup/internal/modules/orders"
 	pricinghandler "github.com/kuipid01/bizup/internal/modules/pricing/handler"
@@ -97,6 +98,7 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 	authRepository := authrepository.New(db)
 	authService := authservice.New(
 		users, authRepository, authRepository, tokens, mailSender, cfg.JWTSecret,
+		logger, cfg.Environment,
 	)
 	auth := authhandler.New(authService)
 
@@ -135,6 +137,27 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 		logger.Warn("media uploads disabled", "provider", mediaProvider, "reason", "provider credentials are not configured")
 	} else {
 		logger.Info("media uploads configured", "provider", mediaProvider)
+	}
+	deliveryMediaStore := mediaStore
+	if deliveryMediaStore == nil {
+		deliveryMediaDir := filepath.Join(os.TempDir(), "bizup-delivery-media")
+		deliveryMediaOrigin := strings.TrimRight(cfg.PublicAPIBaseURL, "/")
+		if deliveryMediaOrigin == "" {
+			deliveryMediaOrigin = fmt.Sprintf("http://localhost:%d", cfg.Port)
+		}
+		localMedia, err := media.NewLocal(deliveryMediaDir, deliveryMediaOrigin+"/media/delivery")
+		if err != nil {
+			return fmt.Errorf("configure local delivery media: %w", err)
+		}
+		app.Get("/media/delivery/:name", func(c fiber.Ctx) error {
+			name := c.Params("name")
+			if name == "" || name != filepath.Base(name) || strings.HasPrefix(name, ".") {
+				return fiber.NewError(http.StatusNotFound, "image not found")
+			}
+			return c.SendFile(filepath.Join(deliveryMediaDir, name))
+		})
+		deliveryMediaStore = localMedia
+		logger.Warn("delivery media is using local disk", "directory", deliveryMediaDir, "reason", "provider credentials are not configured")
 	}
 	var draftProvider ai.Provider = ai.Unavailable{}
 	useOpenAI := cfg.AIProvider == "openai" || (cfg.AIProvider == "" && cfg.OpenAIAPIKey != "")
@@ -200,6 +223,14 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 	orderService := orders.NewService(orderRepo)
 	orderHandler := orders.NewHandler(orderService)
 	orders.RegisterRoutes(protectedCatalogue, orderHandler)
+	deliveryService := deliveries.NewService(deliveries.NewRepository(db))
+	deliveryHandler := deliveries.NewHandler(deliveryService)
+	deliveryHandler.SetSecureCookies(cfg.Environment == "production")
+	deliveryHandler.SetMediaStore(deliveryMediaStore)
+	deliveries.RegisterRoutes(protectedCatalogue, deliveryHandler)
+	deliveries.RegisterPublicRoutes(api, deliveryHandler)
+	orderService.SetDeliveryCanceller(deliveryService)
+	orderService.SetDeliveryFeeUpdater(deliveryService)
 
 	whatsappRepo := whatsapp.NewRepository(db)
 	whatsappService := whatsapp.NewService(whatsappRepo)
@@ -358,6 +389,7 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 	}
 	workflowDeps := workflows.NewDBDeps(db, workflowNotifier, walletService)
 	workflowDeps.SetBilling(billingService)
+	workflowDeps.SetDeliveryAssigner(deliveryService)
 	workflowService := workflows.NewService(
 		workflowRepo,
 		workflowDeps,
@@ -448,7 +480,7 @@ func businessPermissionForRoute(method, path string) string {
 			return "sales:read"
 		}
 		return "sales:write"
-	case "orders", "shipping":
+	case "orders", "shipping", "deliveries":
 		if read {
 			return "sales:read"
 		}

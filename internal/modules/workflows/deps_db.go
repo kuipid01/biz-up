@@ -29,10 +29,19 @@ type Notifier interface {
 
 // DBDeps is the production implementation of Deps.
 type DBDeps struct {
-	db       *gorm.DB
-	notifier Notifier
-	wallets  *wallets.Service
-	billing  *billing.Service
+	db               *gorm.DB
+	notifier         Notifier
+	wallets          *wallets.Service
+	billing          *billing.Service
+	deliveryAssigner DeliveryAssigner
+}
+
+// DeliveryAssigner is implemented by the deliveries service. The workflow
+// engine persists the delivery through this small interface so it does not
+// depend on the deliveries package's internal repository.
+type DeliveryAssigner interface {
+	AssignForOrder(ctx context.Context, businessID, orderID, riderID uuid.UUID, feeMinor int64, note string) (map[string]any, error)
+	CancelForOrder(ctx context.Context, businessID, orderID uuid.UUID) error
 }
 
 func NewDBDeps(db *gorm.DB, notifier Notifier, walletServices ...*wallets.Service) *DBDeps {
@@ -44,6 +53,15 @@ func NewDBDeps(db *gorm.DB, notifier Notifier, walletServices ...*wallets.Servic
 }
 
 func (d *DBDeps) SetBilling(service *billing.Service) { d.billing = service }
+
+func (d *DBDeps) SetDeliveryAssigner(assigner DeliveryAssigner) { d.deliveryAssigner = assigner }
+
+func (d *DBDeps) AssignDelivery(ctx context.Context, businessID, orderID, riderID uuid.UUID, feeMinor int64) (map[string]any, error) {
+	if d.deliveryAssigner == nil {
+		return nil, fmt.Errorf("delivery persistence is not configured")
+	}
+	return d.deliveryAssigner.AssignForOrder(ctx, businessID, orderID, riderID, feeMinor, "Assigned by workflow automation.")
+}
 
 func (d *DBDeps) FindRider(ctx context.Context, businessID uuid.UUID, zone string) (*Rider, error) {
 	var riders []Rider
@@ -273,6 +291,14 @@ func (d *DBDeps) UpdateOrderStatus(ctx context.Context, businessID uuid.UUID, or
 	id, err := uuid.Parse(orderID)
 	if err != nil {
 		return fmt.Errorf("invalid order id: %w", err)
+	}
+	if status == "cancelled" {
+		if d.deliveryAssigner == nil {
+			return fmt.Errorf("delivery cancellation is not configured")
+		}
+		if err := d.deliveryAssigner.CancelForOrder(ctx, businessID, id); err != nil {
+			return fmt.Errorf("cancel delivery for order: %w", err)
+		}
 	}
 	res := d.db.WithContext(ctx).Table("orders").
 		Where("id = ? AND business_id = ?", id, businessID).

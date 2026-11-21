@@ -47,7 +47,7 @@ func storeRefID(value string) (string, bool) {
 func (a StoreAddress) addressInput() AddressInput {
 	return AddressInput{
 		Name:      a.Name,
-		Phone:     a.Phone,
+		Phone:     normalizePhone(a.Country, a.Phone),
 		Email:     a.Email,
 		Address:   a.Line1,
 		City:      a.City,
@@ -158,7 +158,7 @@ func (s *Service) CreateShippingAddress(ctx context.Context, businessID uuid.UUI
 	address := StoreAddress{
 		ID:        uuid.NewString(),
 		Name:      strings.TrimSpace(input.Name),
-		Phone:     strings.TrimSpace(input.Phone),
+		Phone:     normalizePhone(country, input.Phone),
 		Email:     strings.TrimSpace(input.Email),
 		Line1:     strings.TrimSpace(input.Address),
 		City:      strings.TrimSpace(input.City),
@@ -176,12 +176,79 @@ func (s *Service) CreateShippingAddress(ctx context.Context, businessID uuid.UUI
 	return address, nil
 }
 
+// phoneDigits keeps only the digits of a typed phone number.
+func phoneDigits(phone string) string {
+	return strings.Map(func(r rune) rune {
+		if r >= '0' && r <= '9' {
+			return r
+		}
+		return -1
+	}, phone)
+}
+
+// dialCode is the country calling code used to make a local number
+// international. "" means the country is unknown, so the number is left alone.
+func dialCode(country string) string {
+	switch strings.ToUpper(strings.TrimSpace(country)) {
+	case "NG", "NGA", "NIGERIA":
+		return "234"
+	case "GH", "GHA", "GHANA":
+		return "233"
+	case "KE", "KEN", "KENYA":
+		return "254"
+	case "ZA", "ZAF", "SOUTH AFRICA":
+		return "27"
+	case "CI", "CIV", "CÔTE D'IVOIRE", "COTE D'IVOIRE", "IVORY COAST":
+		return "225"
+	case "EG", "EGY", "EGYPT":
+		return "20"
+	case "UG", "UGA", "UGANDA":
+		return "256"
+	}
+	return ""
+}
+
+// normalizePhone turns a number as typed into international (E.164) form.
+// Carriers such as Terminal Africa reject anything else, and merchants type a
+// local number ("0915 701 6669") far more often than the international one.
+// A number that already looks international is kept as it is.
+func normalizePhone(country, phone string) string {
+	trimmed := strings.TrimSpace(phone)
+	if trimmed == "" {
+		return ""
+	}
+	digits := phoneDigits(trimmed)
+	code := dialCode(country)
+	switch {
+	case strings.HasPrefix(trimmed, "+"):
+		if len(digits) >= 7 {
+			return "+" + digits
+		}
+		return trimmed
+	case strings.HasPrefix(digits, "00") && len(digits) > 8:
+		return "+" + digits[2:]
+	case code != "" && strings.HasPrefix(digits, code) && len(digits) > len(code)+6:
+		// "2349157016669" without the plus.
+		return "+" + digits
+	case code != "" && len(digits) >= 7:
+		// A national number: drop the trunk zero, then add the country code.
+		national := strings.TrimPrefix(digits, "0")
+		if national == "" {
+			return trimmed
+		}
+		return "+" + code + national
+	}
+	return trimmed
+}
+
 func validateAddressInput(input AddressInput) error {
 	switch {
 	case strings.TrimSpace(input.Name) == "":
 		return apperrors.Invalid(fmt.Errorf("add the contact name for this address"))
 	case strings.TrimSpace(input.Phone) == "":
 		return apperrors.Invalid(fmt.Errorf("add a phone number for this address"))
+	case len(phoneDigits(input.Phone)) < 7:
+		return apperrors.Invalid(fmt.Errorf("add a complete phone number for this address, for example +2348012345678"))
 	case strings.TrimSpace(input.Address) == "":
 		return apperrors.Invalid(fmt.Errorf("add the street address"))
 	case strings.TrimSpace(input.City) == "":
@@ -208,7 +275,7 @@ func (s *Service) UpdateShippingAddress(ctx context.Context, businessID uuid.UUI
 	updated := StoreAddress{
 		ID:        addressID,
 		Name:      strings.TrimSpace(input.Name),
-		Phone:     strings.TrimSpace(input.Phone),
+		Phone:     normalizePhone(country, input.Phone),
 		Email:     strings.TrimSpace(input.Email),
 		Line1:     strings.TrimSpace(input.Address),
 		City:      strings.TrimSpace(input.City),

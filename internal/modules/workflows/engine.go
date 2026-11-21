@@ -14,6 +14,7 @@ import (
 // a simulator that performs no external side effects.
 type Deps interface {
 	FindRider(ctx context.Context, businessID uuid.UUID, zone string) (*Rider, error)
+	AssignDelivery(ctx context.Context, businessID, orderID, riderID uuid.UUID, feeMinor int64) (map[string]any, error)
 	RequestQuote(ctx context.Context, businessID uuid.UUID, zone string, orderTotalMinor int64) ([]Quote, error)
 	BookDelivery(ctx context.Context, businessID uuid.UUID, quoteID string) (map[string]any, error)
 	Notify(ctx context.Context, businessID uuid.UUID, channel, recipient, message string, meta NotificationMeta) (string, error)
@@ -234,7 +235,7 @@ func executeNode(ctx context.Context, node GraphNode, execCtx map[string]any, de
 		out["note"] = "Wait is recorded; scheduling is handled by the queue."
 		return out, "", nil
 
-	case node.Type == "delivery_assign_rider", node.Type == "delivery_find_rider":
+	case node.Type == "delivery_find_rider":
 		zone := orderField(execCtx, "zone")
 		rider, err := deps.FindRider(ctx, businessID, zone)
 		if err != nil {
@@ -247,6 +248,48 @@ func executeNode(ctx context.Context, node GraphNode, execCtx map[string]any, de
 		out["rider_name"] = rider.Name
 		out["phone"] = rider.Phone
 		out["fee_minor"] = rider.FeeMinor
+		return out, "", nil
+
+	case node.Type == "delivery_assign_rider":
+		zone := orderField(execCtx, "zone")
+		rider, err := deps.FindRider(ctx, businessID, zone)
+		if err != nil {
+			return out, "", &ExecutionError{Code: "NO_AVAILABLE_RIDER", Message: err.Error()}
+		}
+		orderID, err := uuid.Parse(orderField(execCtx, "id"))
+		if err != nil {
+			return out, "", &ExecutionError{Code: "ORDER_REQUIRED", Message: "Assigning a rider requires a saved order."}
+		}
+		assigned, err := deps.AssignDelivery(ctx, businessID, orderID, rider.ID, rider.FeeMinor)
+		if err != nil {
+			return out, "", &ExecutionError{Code: "DELIVERY_ASSIGN_FAILED", Message: err.Error()}
+		}
+		riderID := rider.ID.String()
+		riderName := rider.Name
+		riderPhone := rider.Phone
+		feeMinor := rider.FeeMinor
+		if value := stringValue(assigned["rider_id"]); value != "" {
+			riderID = value
+		}
+		if value := stringValue(assigned["rider_name"]); value != "" {
+			riderName = value
+		}
+		if value := stringValue(assigned["rider_phone"]); value != "" {
+			riderPhone = value
+		}
+		if value, ok := assigned["fee_minor"].(int64); ok {
+			feeMinor = value
+		}
+		execCtx["assigned_rider"] = riderName
+		execCtx["assigned_rider_id"] = riderID
+		execCtx["assigned_rider_phone"] = riderPhone
+		execCtx["delivery_id"] = stringValue(assigned["delivery_id"])
+		out["rider_id"] = riderID
+		out["rider_name"] = riderName
+		out["phone"] = riderPhone
+		out["fee_minor"] = feeMinor
+		out["delivery_id"] = stringValue(assigned["delivery_id"])
+		out["delivery_status"] = stringValue(assigned["delivery_status"])
 		return out, "", nil
 
 	case node.Type == "delivery_request_quote":
@@ -500,6 +543,10 @@ func (d SafeDeps) FindRider(ctx context.Context, businessID uuid.UUID, zone stri
 		return d.FindRiderFn(ctx, businessID, zone)
 	}
 	return nil, fmt.Errorf("no rider available")
+}
+
+func (SafeDeps) AssignDelivery(_ context.Context, _ uuid.UUID, _ uuid.UUID, _ uuid.UUID, _ int64) (map[string]any, error) {
+	return map[string]any{"simulated": true, "delivery_id": "simulated-delivery", "delivery_status": "assigned"}, nil
 }
 
 func (SafeDeps) RequestQuote(_ context.Context, _ uuid.UUID, zone string, total int64) ([]Quote, error) {

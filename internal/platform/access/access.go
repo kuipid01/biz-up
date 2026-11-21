@@ -75,6 +75,15 @@ var roleRank = map[models.BusinessRole]int{
 	models.BusinessRoleStaff:     1,
 }
 
+// RevocationPrefix marks an entry in a member's extras that removes a role
+// default. Owners can therefore narrow a role for one person without having to
+// invent a custom role; the stored token is "!permission".
+const RevocationPrefix = "!"
+
+func IsRevocation(value string) bool {
+	return strings.HasPrefix(strings.TrimSpace(value), RevocationPrefix)
+}
+
 var legacyPermissions = map[string][]Permission{
 	"dashboard":   {CatalogueRead, SalesRead, SupportRead},
 	"orders":      {SalesRead, SalesWrite},
@@ -118,8 +127,10 @@ func ValidPermission(value string) bool {
 	return legacy
 }
 
-// Effective merges role defaults with extra grants. Unknown values are ignored
-// but legacy coarse permission names from the first staff release are mapped.
+// Effective merges role defaults with extra grants and revocations. Entries
+// prefixed with "!" remove a permission from the defaults. Unknown values are
+// ignored but legacy coarse permission names from the first staff release are
+// mapped. Revocations are applied after grants so a narrowed role always wins.
 func Effective(role models.BusinessRole, extras []string) []Permission {
 	seen := make(map[Permission]bool)
 	for _, permission := range roleDefaults[role] {
@@ -127,7 +138,7 @@ func Effective(role models.BusinessRole, extras []string) []Permission {
 	}
 	for _, value := range extras {
 		value = strings.TrimSpace(value)
-		if value == "" {
+		if value == "" || IsRevocation(value) {
 			continue
 		}
 		if mapped, ok := legacyPermissions[value]; ok {
@@ -140,6 +151,19 @@ func Effective(role models.BusinessRole, extras []string) []Permission {
 		for _, known := range allPermissions {
 			if permission == known {
 				seen[permission] = true
+				break
+			}
+		}
+	}
+	for _, value := range extras {
+		value = strings.TrimSpace(value)
+		if !IsRevocation(value) {
+			continue
+		}
+		permission := Permission(strings.TrimPrefix(value, RevocationPrefix))
+		for _, known := range allPermissions {
+			if permission == known {
+				delete(seen, permission)
 				break
 			}
 		}
@@ -161,23 +185,40 @@ func Has(role models.BusinessRole, extras []string, required Permission) bool {
 	return false
 }
 
+// NormalizeExtras validates the per-member overrides. A value prefixed with
+// "!" revokes a role default; every other value is an extra grant.
 func NormalizeExtras(values []string) ([]string, error) {
-	seen := make(map[string]bool)
-	result := make([]string, 0, len(values))
+	grants := make(map[string]bool)
+	revocations := make(map[string]bool)
 	for _, value := range values {
 		value = strings.ToLower(strings.TrimSpace(value))
-		if value == "" || seen[value] {
+		if value == "" {
 			continue
 		}
-		if !ValidPermission(value) {
-			return nil, fmt.Errorf("unknown permission %q", value)
+		revoked := IsRevocation(value)
+		name := strings.TrimPrefix(value, RevocationPrefix)
+		if !ValidPermission(name) {
+			return nil, fmt.Errorf("unknown permission %q", name)
 		}
-		if _, legacy := legacyPermissions[value]; legacy {
+		if _, legacy := legacyPermissions[name]; legacy {
 			// The UI and API use the canonical names only.
-			return nil, fmt.Errorf("permission %q is deprecated", value)
+			return nil, fmt.Errorf("permission %q is deprecated", name)
 		}
-		seen[value] = true
-		result = append(result, value)
+		if revoked {
+			revocations[name] = true
+			continue
+		}
+		grants[name] = true
+	}
+	result := make([]string, 0, len(grants)+len(revocations))
+	for name := range revocations {
+		if grants[name] {
+			return nil, fmt.Errorf("permission %q cannot be granted and revoked", name)
+		}
+		result = append(result, RevocationPrefix+name)
+	}
+	for name := range grants {
+		result = append(result, name)
 	}
 	sort.Strings(result)
 	return result, nil
@@ -194,14 +235,14 @@ func CanAssignRole(actor, target models.BusinessRole) bool {
 }
 
 type WorkspaceAccess struct {
-	MembershipID  uuid.UUID
-	UserID        uuid.UUID
-	BusinessID    uuid.UUID
-	Role          models.BusinessRole
-	Status        models.MembershipStatus
+	MembershipID   uuid.UUID
+	UserID         uuid.UUID
+	BusinessID     uuid.UUID
+	Role           models.BusinessRole
+	Status         models.MembershipStatus
 	BusinessStatus models.BusinessStatus
-	Permissions   []string
-	JoinedAt      *time.Time
+	Permissions    []string
+	JoinedAt       *time.Time
 }
 
 func (workspace WorkspaceAccess) Has(permission Permission) bool {

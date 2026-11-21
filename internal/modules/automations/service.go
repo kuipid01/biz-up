@@ -5,10 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"net/http"
 	"strings"
-	"time"
 
 	"github.com/google/uuid"
 
@@ -187,7 +184,13 @@ func (s *Service) ResolveBankAccount(ctx context.Context, input ResolveBankAccou
 	}, nil
 }
 
-func (s *Service) ConnectPayConnect(ctx context.Context, businessID uuid.UUID, input ConnectPayConnectInput) (*PaymentConfigResponse, error) {
+func (s *Service) ConnectPayConnect(ctx context.Context, userID, businessID uuid.UUID, input ConnectPayConnectInput) (*PaymentConfigResponse, error) {
+	// Linking PayConnect hands BizUp the ability to route money, so only a
+	// verified BizUp identity may start it. The email check happens here rather
+	// than in the handler so no future caller can skip it.
+	if err := s.requireVerifiedUser(ctx, userID); err != nil {
+		return nil, err
+	}
 	if strings.TrimSpace(input.APIKey) == "" {
 		return nil, apperrors.Invalid(fmt.Errorf("payconnect API key is required"))
 	}
@@ -197,9 +200,9 @@ func (s *Service) ConnectPayConnect(ctx context.Context, businessID uuid.UUID, i
 		baseURL = "https://api.payconnect.dev/v1"
 	}
 
-	// Verify credentials by calling PayConnect's ping/providers endpoint
-	if err := verifyPayConnectKey(baseURL, input.APIKey); err != nil {
-		return nil, apperrors.Invalid(fmt.Errorf("payconnect credential verification failed: %w", err))
+	// Verify the key and that the PayConnect account behind it is verified.
+	if err := verifyPayConnectAccount(ctx, baseURL, input.APIKey); err != nil {
+		return nil, err
 	}
 
 	// Mask last 4 characters for display
@@ -225,31 +228,26 @@ func (s *Service) TestPayConnectConnection(ctx context.Context, businessID uuid.
 	if err != nil {
 		return err
 	}
-	return verifyPayConnectKey(baseURL, apiKey)
+	return verifyPayConnectAccount(ctx, baseURL, apiKey)
 }
 
-// verifyPayConnectKey does a lightweight authenticated call to PayConnect to validate the key.
-func verifyPayConnectKey(baseURL, apiKey string) error {
-	req, err := http.NewRequest(http.MethodGet, baseURL+"/providers", nil)
+// requireVerifiedUser rejects identities that have not confirmed their email.
+// PayConnect issues a key for whatever address it is handed, so BizUp must not
+// rely on the handshake alone to prove the person linking is verified.
+func (s *Service) requireVerifiedUser(ctx context.Context, userID uuid.UUID) error {
+	if userID == uuid.Nil {
+		return apperrors.Unauthenticated(nil)
+	}
+	verified, err := s.repo.UserEmailVerified(ctx, userID)
 	if err != nil {
-		return fmt.Errorf("build verify request: %w", err)
+		return err
 	}
-	req.Header.Set("Authorization", "Bearer "+apiKey)
-	req.Header.Set("Accept", "application/json")
-
-	client := &http.Client{Timeout: 10 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return fmt.Errorf("connect to payconnect: %w", err)
-	}
-	defer resp.Body.Close()
-	io.Copy(io.Discard, resp.Body)
-
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return fmt.Errorf("invalid API key")
-	}
-	if resp.StatusCode >= 500 {
-		return fmt.Errorf("payconnect is temporarily unavailable")
+	if !verified {
+		return apperrors.WithCode(
+			apperrors.Forbidden(fmt.Errorf("verify your email address before connecting PayConnect")),
+			"email_not_verified",
+			"Verify your email address before connecting PayConnect.",
+		)
 	}
 	return nil
 }

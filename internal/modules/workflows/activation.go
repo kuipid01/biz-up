@@ -82,6 +82,40 @@ func PlatformManaged(slug string) bool {
 	return ok
 }
 
+// platformShippingEnvironment reports the account the platform credentials
+// actually point at, using the same fallback order as platformEnv. A live
+// deployment that only holds a sandbox key is therefore reported as sandbox
+// instead of being advertised as production.
+func platformShippingEnvironment(slug string) string {
+	creds, ok := platformProviderCredentials(slug)
+	if !ok {
+		return ""
+	}
+	if base, _ := creds["base_url"].(string); strings.Contains(strings.ToLower(base), "sandbox") {
+		return "sandbox"
+	}
+	sandbox := shippingMode() == "sandbox"
+	switch strings.ToLower(strings.TrimSpace(slug)) {
+	case ProviderShipbubble:
+		if sandbox && strings.TrimSpace(os.Getenv("SHIPBUBBLE_SANDBOX_API_KEY")) != "" {
+			return "sandbox"
+		}
+		if strings.TrimSpace(os.Getenv("SHIPBUBBLE_LIVE_API_KEY")) == "" {
+			return "sandbox"
+		}
+	case ProviderTerminalAfrica:
+		if sandbox && strings.TrimSpace(os.Getenv("TERMINAL_AFRICA_SANDBOX_API_KEY")) != "" {
+			return "sandbox"
+		}
+		if strings.TrimSpace(os.Getenv("TERMINAL_AFRICA_LIVE_API_KEY")) == "" {
+			return "sandbox"
+		}
+	default:
+		return ""
+	}
+	return "production"
+}
+
 func catalogueEntry(slug string) (ProviderCatalogueEntry, bool) {
 	for _, entry := range ProviderCatalogue() {
 		if entry.Slug == slug {
@@ -152,10 +186,12 @@ func (s *Service) ProviderSetupOptions(ctx context.Context, businessID uuid.UUID
 	// Serve the last good lists immediately. Stale data is refreshed in the
 	// background so opening the setup sheet never waits on a slow carrier.
 	if hasCache && !refresh {
-		if time.Since(cached.SavedAt) >= providerSetupRefreshAfter {
+		// A cached warning means the last read produced no usable list (parcels
+		// timed out). Retry quietly instead of showing that state for days.
+		if cached.needsRefresh(time.Now()) {
 			s.refreshProviderSetup(ctx, businessID, slug, *provider, cached)
 		}
-		setup := cached.setup()
+		setup := scopeProviderSetup(*provider, cached.setup())
 		return &setup, nil
 	}
 
@@ -171,7 +207,47 @@ func (s *Service) ProviderSetupOptions(ctx context.Context, businessID uuid.UUID
 		previous = cachedProviderSetup{}
 	}
 	s.saveProviderSetupCache(ctx, businessID, slug, previous, setup)
-	return &setup, nil
+	scoped := scopeProviderSetup(*provider, setup)
+	return &scoped, nil
+}
+
+// usesSharedCarrierAccount reports whether carrier calls for this business run
+// on BizUp's own platform account rather than one the merchant connected.
+func usesSharedCarrierAccount(provider Provider) bool {
+	if _, ok := platformProviderCredentials(provider.Slug); !ok {
+		return false
+	}
+	if len(provider.Config) == 0 {
+		return true
+	}
+	var stored map[string]any
+	if err := json.Unmarshal(provider.Config, &stored); err != nil {
+		return true
+	}
+	token, _ := stored["api_token"].(string)
+	return strings.TrimSpace(token) == ""
+}
+
+// scopeProviderSetup drops addresses that belong to the carrier account rather
+// than this merchant. On a shared platform account that list holds every
+// business's pickups, so showing it would let one merchant see another's saved
+// addresses (and pick one). Merchants still pick from their own saved
+// addresses; BizUp creates the carrier-side copy on save.
+func scopeProviderSetup(provider Provider, setup ProviderSetup) ProviderSetup {
+	// Caches written before the field existed still need to say which preset
+	// kind the carrier uses, otherwise an empty parcel list reads as "this
+	// carrier has categories" and the sheet shows the wrong selector.
+	setup.ParcelMode = setup.ParcelMode || providerParcelMode(provider.Slug)
+	if !usesSharedCarrierAccount(provider) {
+		return setup
+	}
+	setup.Addresses = nil
+	return setup
+}
+
+// providerParcelMode says which preset kind a carrier prices shipments with.
+func providerParcelMode(slug string) bool {
+	return strings.ToLower(strings.TrimSpace(slug)) == ProviderTerminalAfrica
 }
 
 // ShippingSetupInput is what the setup sheet collects: one pickup address, one
@@ -301,6 +377,8 @@ func (s *Service) CreateProviderAddress(ctx context.Context, businessID uuid.UUI
 	if strings.TrimSpace(input.Country) == "" {
 		input.Country = "NG"
 	}
+	// Carriers reject local numbers; send the international form.
+	input.Phone = normalizePhone(input.Country, input.Phone)
 
 	provider, err := s.repo.EnsureProvider(ctx, businessID, slug, entry.Name)
 	if err != nil {

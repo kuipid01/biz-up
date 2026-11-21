@@ -11,8 +11,30 @@ type recordingEventSink struct {
 	events []string
 }
 
+type recordingDeliveryCanceller struct {
+	businessID uuid.UUID
+	orderID    uuid.UUID
+}
+
+func (c *recordingDeliveryCanceller) CancelForOrder(_ context.Context, businessID, orderID uuid.UUID) error {
+	c.businessID, c.orderID = businessID, orderID
+	return nil
+}
+
 func (s *recordingEventSink) EmitOrderEvent(_ context.Context, _ uuid.UUID, eventType string, _ map[string]any) {
 	s.events = append(s.events, eventType)
+}
+
+func TestCancelDeliveryUsesTheDeliveriesHook(t *testing.T) {
+	canceller := &recordingDeliveryCanceller{}
+	svc := &Service{deliveryCanceller: canceller}
+	businessID, orderID := uuid.New(), uuid.New()
+	if err := svc.cancelDelivery(context.Background(), businessID, orderID); err != nil {
+		t.Fatalf("cancel delivery: %v", err)
+	}
+	if canceller.businessID != businessID || canceller.orderID != orderID {
+		t.Fatalf("canceller got business=%s order=%s", canceller.businessID, canceller.orderID)
+	}
 }
 
 func TestPaidOrderEmitsOneAutomationEvent(t *testing.T) {

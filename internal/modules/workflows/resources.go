@@ -28,7 +28,11 @@ func (s *Service) CreateRider(ctx context.Context, businessID uuid.UUID, in Crea
 	rider := &Rider{
 		BusinessID: businessID, Name: strings.TrimSpace(in.Name),
 		Phone: strings.TrimSpace(in.Phone), Email: strings.TrimSpace(in.Email),
-		ZoneIDList: in.ZoneIDs, ZoneNameList: in.Zones,
+		PhotoURL:           strings.TrimSpace(in.PhotoURL),
+		VehicleType:        defaultString(strings.TrimSpace(in.VehicleType), "bike"),
+		VehiclePlate:       strings.TrimSpace(in.VehiclePlate),
+		VehicleDescription: strings.TrimSpace(in.VehicleDescription),
+		ZoneIDList:         in.ZoneIDs, ZoneNameList: in.Zones,
 		FeeMinor: in.FeeMinor, Channel: defaultString(in.Channel, "whatsapp"),
 		IsActive: true, IsAvailable: true,
 	}
@@ -55,6 +59,18 @@ func (s *Service) UpdateRider(ctx context.Context, businessID, riderID uuid.UUID
 	if in.Email != nil {
 		updates["email"] = strings.TrimSpace(*in.Email)
 	}
+	if in.PhotoURL != nil {
+		updates["photo_url"] = strings.TrimSpace(*in.PhotoURL)
+	}
+	if in.VehicleType != nil {
+		updates["vehicle_type"] = defaultString(strings.TrimSpace(*in.VehicleType), "bike")
+	}
+	if in.VehiclePlate != nil {
+		updates["vehicle_plate"] = strings.TrimSpace(*in.VehiclePlate)
+	}
+	if in.VehicleDescription != nil {
+		updates["vehicle_description"] = strings.TrimSpace(*in.VehicleDescription)
+	}
 	if in.ZoneIDs != nil {
 		encoded, _ := jsonBytes(*in.ZoneIDs)
 		updates["zone_ids"] = models.JSONB(encoded)
@@ -79,10 +95,6 @@ func (s *Service) UpdateRider(ctx context.Context, businessID, riderID uuid.UUID
 		return s.repo.GetRider(ctx, businessID, riderID)
 	}
 	return s.repo.UpdateRider(ctx, businessID, riderID, updates)
-}
-
-func (s *Service) DeleteRider(ctx context.Context, businessID, riderID uuid.UUID) error {
-	return s.repo.DeleteRider(ctx, businessID, riderID)
 }
 
 // ─── Providers ───────────────────────────────────────────────────────────────

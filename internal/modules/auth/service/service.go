@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	stderrors "errors"
 	"fmt"
+	"log/slog"
 	"math/big"
 	"strings"
 	"time"
@@ -61,6 +62,8 @@ type Service struct {
 	challengeSecret []byte
 	tokens          *platformauth.Tokens
 	now             func() time.Time
+	logger          *slog.Logger
+	production      bool
 }
 
 type Tokens struct {
@@ -77,7 +80,12 @@ func New(
 	tokens *platformauth.Tokens,
 	emailSender email.Sender,
 	challengeSecret string,
+	logger *slog.Logger,
+	environment string,
 ) *Service {
+	if logger == nil {
+		logger = slog.Default()
+	}
 	return &Service{
 		users:           users,
 		sessions:        sessions,
@@ -85,6 +93,8 @@ func New(
 		tokens:          tokens,
 		emailSender:     emailSender,
 		challengeSecret: []byte(challengeSecret),
+		logger:          logger,
+		production:      strings.EqualFold(environment, "production"),
 		now:             time.Now,
 	}
 }
@@ -467,6 +477,17 @@ func (service *Service) sendEmailChallenge(
 			return nil
 		}
 		return fmt.Errorf("save email challenge: %w", err)
+	}
+
+	// Outside production the code is logged before the send is attempted: a
+	// development mailer never delivers, and a rejected provider send would
+	// otherwise leave the account unverifiable with no way to read the code.
+	if !service.production {
+		service.logger.Info("email verification code (development only)",
+			"to", user.Email,
+			"purpose", purpose,
+			"code", code,
+		)
 	}
 
 	subject := "Verify your BizUp email"

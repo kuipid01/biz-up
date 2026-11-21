@@ -21,9 +21,24 @@ type EventSink interface {
 	EmitOrderEvent(ctx context.Context, businessID uuid.UUID, eventType string, data map[string]any)
 }
 
+// DeliveryCanceller is implemented by the deliveries service. Cancelling an
+// order must also cancel its delivery; the interface keeps the orders module
+// independent of the deliveries repository.
+type DeliveryCanceller interface {
+	CancelForOrder(ctx context.Context, businessID, orderID uuid.UUID) error
+}
+
+// DeliveryFeeUpdater keeps a rider's fee in sync when a merchant edits the
+// delivery fee after the delivery was created.
+type DeliveryFeeUpdater interface {
+	UpdateFeeForOrder(ctx context.Context, businessID, orderID uuid.UUID, feeMinor int64) error
+}
+
 type Service struct {
-	repo *Repository
-	sink EventSink
+	repo              *Repository
+	sink              EventSink
+	deliveryCanceller DeliveryCanceller
+	deliveryFeeUpdater DeliveryFeeUpdater
 }
 
 func NewService(repo *Repository) *Service {
@@ -34,6 +49,14 @@ func NewService(repo *Repository) *Service {
 // application wiring, before orders are created.
 func (s *Service) SetEventSink(sink EventSink) {
 	s.sink = sink
+}
+
+func (s *Service) SetDeliveryCanceller(canceller DeliveryCanceller) {
+	s.deliveryCanceller = canceller
+}
+
+func (s *Service) SetDeliveryFeeUpdater(updater DeliveryFeeUpdater) {
+	s.deliveryFeeUpdater = updater
 }
 
 func (s *Service) emit(ctx context.Context, businessID uuid.UUID, eventType string, order *Order) {
@@ -176,7 +199,6 @@ func (s *Service) UpdateOrder(ctx context.Context, businessID, orderID uuid.UUID
 	if err != nil {
 		return nil, err
 	}
-
 	recalculate := false
 	if dto.CustomerID != nil {
 		order.CustomerID = dto.CustomerID
@@ -210,9 +232,19 @@ func (s *Service) UpdateOrder(ctx context.Context, businessID, orderID uuid.UUID
 		}
 		order.Total = total
 	}
+	if dto.OrderStatus != nil && *dto.OrderStatus == OrderStatusCancelled {
+		if err := s.cancelDelivery(ctx, businessID, orderID); err != nil {
+			return nil, err
+		}
+	}
 
 	if err := s.repo.UpdateOrder(ctx, order); err != nil {
 		return nil, err
+	}
+	if dto.DeliveryFee != nil && s.deliveryFeeUpdater != nil {
+		if err := s.deliveryFeeUpdater.UpdateFeeForOrder(ctx, businessID, orderID, order.DeliveryFee); err != nil {
+			return nil, fmt.Errorf("update delivery fee: %w", err)
+		}
 	}
 	s.emitStatusEvents(ctx, businessID, order)
 	return order, nil
@@ -243,6 +275,9 @@ func (s *Service) CancelOrder(ctx context.Context, businessID, orderID uuid.UUID
 	if err != nil {
 		return nil, err
 	}
+	if err := s.cancelDelivery(ctx, businessID, orderID); err != nil {
+		return nil, err
+	}
 	if order.OrderStatus == OrderStatusCancelled {
 		return order, nil
 	}
@@ -252,6 +287,16 @@ func (s *Service) CancelOrder(ctx context.Context, businessID, orderID uuid.UUID
 	}
 	s.emitStatusEvents(ctx, businessID, order)
 	return order, nil
+}
+
+func (s *Service) cancelDelivery(ctx context.Context, businessID, orderID uuid.UUID) error {
+	if s.deliveryCanceller == nil {
+		return nil
+	}
+	if err := s.deliveryCanceller.CancelForOrder(ctx, businessID, orderID); err != nil {
+		return fmt.Errorf("cancel delivery: %w", err)
+	}
+	return nil
 }
 
 func (s *Service) ListCustomerOrders(ctx context.Context, businessID, customerID uuid.UUID, limit, offset int) ([]Order, int64, error) {

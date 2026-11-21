@@ -15,6 +15,9 @@ type fakeDeps struct {
 	notifyFailures int
 	orderSet       string
 	quoteErr       error
+	assignedOrder  uuid.UUID
+	assignedRider  uuid.UUID
+	assignCalls    int
 }
 
 func (f *fakeDeps) FindRider(_ context.Context, _ uuid.UUID, _ string) (*Rider, error) {
@@ -22,6 +25,13 @@ func (f *fakeDeps) FindRider(_ context.Context, _ uuid.UUID, _ string) (*Rider, 
 		return nil, errors.New("no rider")
 	}
 	return f.rider, nil
+}
+
+func (f *fakeDeps) AssignDelivery(_ context.Context, _ uuid.UUID, orderID, riderID uuid.UUID, _ int64) (map[string]any, error) {
+	f.assignedOrder = orderID
+	f.assignedRider = riderID
+	f.assignCalls++
+	return map[string]any{"delivery_id": uuid.NewString(), "delivery_status": "assigned"}, nil
 }
 
 func (f *fakeDeps) RequestQuote(context.Context, uuid.UUID, string, int64) ([]Quote, error) {
@@ -100,6 +110,15 @@ func TestRunGraphFollowsYesBranch(t *testing.T) {
 	}
 	if _, ok := byID["d1"]; !ok {
 		t.Fatal("rider node should have run")
+	}
+	if deps.assignCalls != 1 {
+		t.Fatalf("expected one persisted delivery assignment, got %d", deps.assignCalls)
+	}
+	if deps.assignedRider != deps.rider.ID {
+		t.Fatalf("assigned rider = %s, want %s", deps.assignedRider, deps.rider.ID)
+	}
+	if deps.assignedOrder.String() != paidOrder()["id"].(string) {
+		t.Fatalf("assigned order = %s, want %s", deps.assignedOrder, paidOrder()["id"])
 	}
 	if _, ok := byID["n1"]; !ok {
 		t.Fatal("merchant notification should have run")

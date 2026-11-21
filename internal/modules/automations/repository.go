@@ -265,6 +265,22 @@ func (r *Repository) UpsertPaymentConfig(ctx context.Context, businessID uuid.UU
 	return &cfg, nil
 }
 
+// UserEmailVerified reports whether the signed-in user has proven control of
+// their email address. Payment linking is restricted to verified identities.
+func (r *Repository) UserEmailVerified(ctx context.Context, userID uuid.UUID) (bool, error) {
+	var user models.User
+	if err := r.db.WithContext(ctx).
+		Select("id, email_verified_at").
+		Where("id = ?", userID).
+		First(&user).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return false, apperrors.Unauthenticated(fmt.Errorf("user not found"))
+		}
+		return false, fmt.Errorf("load user verification: %w", err)
+	}
+	return user.EmailVerifiedAt != nil, nil
+}
+
 func (r *Repository) ConnectPayConnect(ctx context.Context, businessID uuid.UUID, apiKey, baseURL, last4 string) (*PaymentConfig, error) {
 	cfg := PaymentConfig{BusinessID: businessID}
 	err := r.db.WithContext(ctx).

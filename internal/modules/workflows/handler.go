@@ -330,21 +330,6 @@ func (h *Handler) UpdateRider(c fiber.Ctx) error {
 	return c.JSON(rider)
 }
 
-func (h *Handler) DeleteRider(c fiber.Ctx) error {
-	businessID, err := businessFrom(c)
-	if err != nil {
-		return err
-	}
-	riderID, err := uuid.Parse(c.Params("riderID"))
-	if err != nil {
-		return fiber.NewError(http.StatusBadRequest, "invalid rider ID")
-	}
-	if err := h.service.DeleteRider(c.Context(), businessID, riderID); err != nil {
-		return mapError(err)
-	}
-	return c.SendStatus(http.StatusNoContent)
-}
-
 // ─── Providers ───────────────────────────────────────────────────────────────
 
 func (h *Handler) ListProviders(c fiber.Ctx) error {

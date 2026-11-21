@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -105,6 +106,100 @@ func fetchPayConnectProviders(ctx context.Context, baseURL, apiKey string) ([]Pa
 		})
 	}
 	return providers, nil
+}
+
+// payconnectAccountPayload is the verification state PayConnect reports for the
+// merchant account behind an API key. Every field is optional so the check does
+// not depend on one PayConnect API revision spelling.
+type payconnectAccountPayload struct {
+	Verified           *bool  `json:"verified"`
+	AccountVerified    *bool  `json:"account_verified"`
+	EmailVerified      *bool  `json:"email_verified"`
+	VerificationStatus string `json:"verification_status"`
+	KYCStatus          string `json:"kyc_status"`
+	Status             string `json:"status"`
+}
+
+type payconnectVerification int
+
+const (
+	payconnectVerificationUnknown payconnectVerification = iota
+	payconnectVerificationVerified
+	payconnectVerificationUnverified
+)
+
+// verification collapses the flags and status strings PayConnect may send into
+// one answer. An explicit negative wins so a stale "active" label cannot
+// override a pending or rejected verification.
+func (p payconnectAccountPayload) verification() payconnectVerification {
+	state := payconnectVerificationUnknown
+	for _, flag := range []*bool{p.Verified, p.AccountVerified, p.EmailVerified} {
+		if flag == nil {
+			continue
+		}
+		if *flag {
+			if state == payconnectVerificationUnknown {
+				state = payconnectVerificationVerified
+			}
+			continue
+		}
+		state = payconnectVerificationUnverified
+	}
+	for _, raw := range []string{p.VerificationStatus, p.KYCStatus, p.Status} {
+		switch strings.ToLower(strings.TrimSpace(raw)) {
+		case "", "unknown":
+		case "verified", "approved", "active", "complete", "completed", "live":
+			if state != payconnectVerificationUnverified {
+				state = payconnectVerificationVerified
+			}
+		case "unverified", "not_verified", "pending", "in_review", "submitted", "incomplete",
+			"rejected", "declined", "failed", "restricted", "suspended", "blocked", "inactive":
+			state = payconnectVerificationUnverified
+		}
+	}
+	return state
+}
+
+// verifyPayConnectAccount proves the key works and that PayConnect has verified
+// the account behind it. An unverified merchant would only fail at checkout, so
+// BizUp refuses to store the link instead of accepting it and charging later.
+func verifyPayConnectAccount(ctx context.Context, baseURL, apiKey string) error {
+	if _, err := fetchPayConnectProviders(ctx, baseURL, apiKey); err != nil {
+		return payConnectKeyError(err)
+	}
+
+	var account payconnectAccountPayload
+	if err := payConnectRequest(ctx, baseURL, apiKey, http.MethodGet, "/account", nil, &account); err != nil {
+		var apiErr *payconnectAPIError
+		if errors.As(err, &apiErr) && (apiErr.Status == http.StatusNotFound || apiErr.Status == http.StatusMethodNotAllowed) {
+			return apperrors.Invalid(fmt.Errorf("PayConnect did not report an account status for this key, so BizUp cannot confirm the account is verified. Finish verification in PayConnect, then reconnect."))
+		}
+		return payConnectKeyError(err)
+	}
+
+	switch account.verification() {
+	case payconnectVerificationVerified:
+		return nil
+	case payconnectVerificationUnverified:
+		return apperrors.Invalid(fmt.Errorf("this PayConnect account is not verified yet, so it cannot be linked. Complete verification in PayConnect, then reconnect."))
+	default:
+		return apperrors.Invalid(fmt.Errorf("PayConnect could not confirm that this account is verified. Complete verification in PayConnect, then reconnect."))
+	}
+}
+
+// payConnectKeyError turns PayConnect's own rejections into actionable messages
+// and treats every other failure as an outage, never as a successful link.
+func payConnectKeyError(err error) error {
+	var apiErr *payconnectAPIError
+	if errors.As(err, &apiErr) {
+		switch apiErr.Status {
+		case http.StatusUnauthorized:
+			return apperrors.Invalid(fmt.Errorf("PayConnect rejected the API key. Copy a current key from PayConnect and try again."))
+		case http.StatusForbidden, http.StatusPaymentRequired, http.StatusConflict, http.StatusUnprocessableEntity:
+			return apperrors.Invalid(fmt.Errorf("this PayConnect account is not verified yet, so it cannot be linked. Complete verification in PayConnect, then reconnect."))
+		}
+	}
+	return apperrors.Unavailable(fmt.Errorf("verify PayConnect account: %w", err))
 }
 
 func providerDisplayName(provider string) string {
