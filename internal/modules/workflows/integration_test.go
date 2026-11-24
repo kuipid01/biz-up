@@ -62,7 +62,12 @@ func TestWorkflowEndToEnd(t *testing.T) {
 	businessID := uuid.New()
 	t.Cleanup(func() { cleanup(t, db, businessID) })
 
-	svc := NewService(NewRepository(db), NewDBDeps(db, nil), slog.Default())
+	deps := NewDBDeps(db, nil)
+	// Production wiring injects the deliveries service; the engine refuses to
+	// assign a rider without it, so the test supplies a recording stub.
+	assigner := &stubDeliveryAssigner{}
+	deps.SetDeliveryAssigner(assigner)
+	svc := NewService(NewRepository(db), deps, slog.Default())
 
 	// ── Resources: one rider covering Lekki.
 	rider, err := svc.CreateRider(ctx, businessID, CreateRiderInput{
@@ -154,16 +159,10 @@ func TestWorkflowEndToEnd(t *testing.T) {
 	if err := svc.EmitEvent(ctx, businessID, "order.created", map[string]any{"order": order}, "e2e-"+businessID.String()); err != nil {
 		t.Fatalf("emit event: %v", err)
 	}
-	if _, err := svc.ProcessPendingEvents(ctx, 50); err != nil {
-		t.Fatalf("process events: %v", err)
-	}
 
-	list, total, err := svc.ListExecutions(ctx, businessID, w.ID, "", 10, 0)
-	if err != nil {
-		t.Fatalf("list executions: %v", err)
-	}
-	if total != 1 || len(list) != 1 {
-		t.Fatalf("expected exactly one execution, got %d", total)
+	list := waitForExecutions(t, svc, ctx, businessID, w.ID, 1)
+	if len(list) != 1 {
+		t.Fatalf("expected exactly one execution, got %d", len(list))
 	}
 	exec, err := svc.GetExecution(ctx, businessID, list[0].ID)
 	if err != nil {
@@ -184,6 +183,9 @@ func TestWorkflowEndToEnd(t *testing.T) {
 	if riderNode == nil || riderNode.Status != NodeCompleted {
 		t.Fatalf("rider node did not complete: %+v", riderNode)
 	}
+	if assigner.calls != 1 {
+		t.Fatalf("delivery assigner calls = %d, want 1", assigner.calls)
+	}
 
 	// ── Idempotency: the same dedupe key must not create a second execution.
 	if err := svc.EmitEvent(ctx, businessID, "order.created", map[string]any{"order": order}, "e2e-"+businessID.String()); err != nil {
@@ -196,8 +198,8 @@ func TestWorkflowEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("list after duplicate: %v", err)
 	}
-	if totalAfter != total {
-		t.Fatalf("duplicate event created another execution: %d -> %d", total, totalAfter)
+	if totalAfter != int64(len(list)) {
+		t.Fatalf("duplicate event created another execution: %d -> %d", len(list), totalAfter)
 	}
 
 	// ── Test mode uses safe deps and never fails on missing channels.
@@ -230,13 +232,7 @@ func TestWorkflowEndToEnd(t *testing.T) {
 	if err := svc.EmitEvent(ctx, businessID, "order.created", map[string]any{"order": orderBad}, "bad-"+businessID.String()); err != nil {
 		t.Fatalf("emit bad event: %v", err)
 	}
-	if _, err := svc.ProcessPendingEvents(ctx, 50); err != nil {
-		t.Fatalf("process bad event: %v", err)
-	}
-	badList, _, err := svc.ListExecutions(ctx, businessID, badW.ID, "", 10, 0)
-	if err != nil {
-		t.Fatalf("list bad executions: %v", err)
-	}
+	badList := waitForExecutions(t, svc, ctx, businessID, badW.ID, 1)
 	if len(badList) != 1 || badList[0].Status != ExecutionFailed {
 		t.Fatalf("expected failed execution for unsupported zone, got %+v", badList)
 	}
@@ -313,5 +309,42 @@ func (s *Service) GetPublishedVersionForTest(ctx context.Context, businessID, wo
 	return v, nil
 }
 
+// waitForExecutions drains the shared outbox until this workflow has the
+// expected runs. The development API dispatcher also consumes the outbox, and
+// earlier tests can leave events queued ahead of this test's event.
+func waitForExecutions(t *testing.T, svc *Service, ctx context.Context, businessID, workflowID uuid.UUID, want int) []Execution {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, err := svc.ProcessPendingEvents(ctx, 500); err != nil {
+			t.Fatalf("process events: %v", err)
+		}
+		list, _, err := svc.ListExecutions(ctx, businessID, workflowID, "", 20, 0)
+		if err != nil {
+			t.Fatalf("list executions: %v", err)
+		}
+		if len(list) >= want || time.Now().After(deadline) {
+			return list
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
 func ptrGraph(g Graph) *Graph { return &g }
 func strPtr(s string) *string { return &s }
+
+// stubDeliveryAssigner stands in for the deliveries service so the workflow
+// package can test rider assignment without the deliveries module.
+type stubDeliveryAssigner struct {
+	calls int
+}
+
+func (s *stubDeliveryAssigner) AssignForOrder(_ context.Context, businessID, orderID, riderID uuid.UUID, feeMinor int64, _ string) (map[string]any, error) {
+	s.calls++
+	return map[string]any{
+		"delivery_id": uuid.NewString(), "order_id": orderID.String(),
+		"rider_id": riderID.String(), "fee_minor": feeMinor, "delivery_status": "assigned",
+	}, nil
+}
+
+func (s *stubDeliveryAssigner) CancelForOrder(_ context.Context, _, _ uuid.UUID) error { return nil }

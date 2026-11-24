@@ -8,6 +8,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	apperrors "github.com/kuipid01/bizup/internal/platform/errors"
+	"github.com/kuipid01/bizup/internal/platform/observability"
 )
 
 type errorResponse struct {
@@ -45,8 +46,12 @@ func ErrorHandler(logger *slog.Logger) fiber.ErrorHandler {
 		}
 
 		if status >= fiber.StatusInternalServerError {
-			logger.Error("request failed",
-				"request_id", c.GetRespHeader(fiber.HeaderXRequestID),
+			observability.FromContext(c.Context()).Error("request failed",
+				"module", "http",
+				"method", c.Method(),
+				"route", c.Route().Path,
+				"status", status,
+				"error_class", "server_error",
 				"error", err,
 			)
 		}

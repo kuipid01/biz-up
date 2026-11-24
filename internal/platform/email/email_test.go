@@ -102,3 +102,30 @@ func TestBrevoSenderReportsProviderFailureWithoutResponseBody(t *testing.T) {
 		t.Fatalf("Send() error = %q, want a sanitized provider status", got)
 	}
 }
+
+func TestDemoSenderCapturesMailForInspection(t *testing.T) {
+	sender := NewDemoSender(slog.New(slog.NewTextHandler(bytes.NewBuffer(nil), nil)))
+	for _, subject := range []string{"First", "Second"} {
+		if err := sender.Send(context.Background(), Message{
+			To: "merchant@example.com", Subject: subject, Text: "Order received",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	messages := sender.Messages()
+	if len(messages) != 2 {
+		t.Fatalf("captured %d messages, want 2", len(messages))
+	}
+	if messages[0].Subject != "Second" || messages[1].Subject != "First" {
+		t.Fatalf("messages are not newest first: %+v", messages)
+	}
+	if messages[0].To != "merchant@example.com" || messages[0].SentAt.IsZero() {
+		t.Fatalf("captured message lost its recipient or timestamp: %+v", messages[0])
+	}
+
+	sender.Clear()
+	if got := sender.Messages(); len(got) != 0 {
+		t.Fatalf("Clear left %d messages", len(got))
+	}
+}

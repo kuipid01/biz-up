@@ -10,6 +10,7 @@ import (
 
 	"github.com/kuipid01/bizup/internal/database/models"
 	apperrors "github.com/kuipid01/bizup/internal/platform/errors"
+	"github.com/kuipid01/bizup/internal/platform/observability"
 )
 
 // ─── Riders ──────────────────────────────────────────────────────────────────
@@ -265,8 +266,15 @@ func (s *Service) EmitOrderEvent(ctx context.Context, businessID uuid.UUID, even
 	if key == "" {
 		key = fmt.Sprintf("%s:%s:%d", businessID, eventType, time.Now().UnixNano())
 	}
+	log := observability.FromContext(ctx).With(
+		"module", "workflows",
+		"event_type", eventType,
+		"business_id", businessID,
+		"source", eventSource(eventType),
+	)
+	log.Info("order event received by workflow engine", "dedupe_key", key)
 	if err := s.EmitEvent(ctx, businessID, eventType, data, key); err != nil {
-		s.logger.Error("emit order event failed", "business_id", businessID, "event_type", eventType, "error", err)
+		log.Error("emit order event failed", "dedupe_key", key, "error", err)
 	}
 }
 

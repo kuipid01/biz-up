@@ -94,6 +94,11 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 	if err != nil {
 		return err
 	}
+	if demoSender, ok := mailSender.(*email.DemoSender); ok {
+		// Development only: newMailSender never returns the demo sender in
+		// production, so this inbox cannot exist on a production server.
+		registerDevMailOutbox(app, demoSender, logger)
+	}
 	users := userrepository.New(db)
 	authRepository := authrepository.New(db)
 	authService := authservice.New(
@@ -393,12 +398,14 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 	workflowService := workflows.NewService(
 		workflowRepo,
 		workflowDeps,
-		logger,
+		logger.With("module", "workflows"),
 	)
 	workflowService.SetExecutionUsageHook(billingService.RecordWorkflowExecution)
+	workflowService.SetWorkerCount(cfg.WorkflowWorkers)
 	workflowHandler := workflows.NewHandler(workflowService)
 	workflows.RegisterRoutes(protectedCatalogue, workflowHandler)
 	workflows.RegisterShippingRoutes(protectedCatalogue, workflowHandler)
+	orderService.SetLogger(logger.With("module", "orders"))
 	orderService.SetEventSink(workflowService)
 	dispatcherCtx, stopDispatcher := context.WithCancel(context.Background())
 	workflowService.StartDispatcher(dispatcherCtx, 2*time.Second)
@@ -419,20 +426,44 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 	automations.RegisterRoutes(protectedCatalogue, automationsHandler)
 	automations.RegisterPublicRoutes(api, automationsHandler)
 
-	// Automatically ingest incoming WhatsApp messages into conversations and create/match customers
-	whatsappService.SetInboundHook(func(ctx context.Context, msg *whatsapp.NormalizedInboundMessage) error {
-		_, err := conversationService.HandleInboundWhatsApp(
+	// Inbound WhatsApp messages are saved to the conversation, then emitted as
+	// a message.received automation event so a workflow can answer the reply.
+	ingestInboundWhatsApp := func(ctx context.Context, msg *whatsapp.NormalizedInboundMessage) error {
+		var connectionID *uuid.UUID
+		if msg.ConnectionID != uuid.Nil {
+			connectionID = &msg.ConnectionID
+		}
+		saved, err := conversationService.HandleInboundWhatsApp(
 			ctx,
 			msg.BusinessID,
-			&msg.ConnectionID,
+			connectionID,
 			msg.From,
 			msg.Text,
 			msg.MediaURL,
 			msg.MediaType,
 			msg.ProviderMessageID,
 		)
-		return err
-	})
+		if err != nil {
+			return err
+		}
+		message := map[string]any{
+			"text": msg.Text, "from": msg.From,
+			"provider_message_id": msg.ProviderMessageID,
+			"media_type":          msg.MediaType, "media_url": msg.MediaURL,
+			"received_at": msg.ReceivedAt,
+		}
+		if saved != nil {
+			message["conversation_id"] = saved.ConversationID.String()
+		}
+		workflowService.EmitMessageReceived(ctx, msg.BusinessID, message)
+		return nil
+	}
+	whatsappService.SetInboundHook(ingestInboundWhatsApp)
+	if !strings.EqualFold(cfg.Environment, "production") {
+		registerDevWhatsAppInbound(app, ingestInboundWhatsApp, func(ctx context.Context) (int, error) {
+			return workflowService.ProcessPendingEvents(ctx, 25)
+		}, logger)
+	}
 
 	userHandler := userhandler.New(userservice.New(users))
 	protectedUsers := api.Group("/users", middleware.Authenticate(authService))
@@ -570,6 +601,65 @@ func connectMetaTestNumber(
 		"phone_number_id", response.PhoneNumberID,
 		"webhook_url", response.WebhookURL,
 	)
+}
+
+// registerDevMailOutbox exposes the captured development mail so a live test
+// can assert what the app would have emailed.
+func registerDevMailOutbox(app *fiber.App, sender *email.DemoSender, logger *slog.Logger) {
+	app.Get("/dev/mail", func(c fiber.Ctx) error {
+		messages := sender.Messages()
+		return c.JSON(fiber.Map{"messages": messages, "total": len(messages)})
+	})
+	app.Delete("/dev/mail", func(c fiber.Ctx) error {
+		sender.Clear()
+		return c.SendStatus(http.StatusNoContent)
+	})
+	logger.Warn("development mail outbox exposed", "path", "/dev/mail", "reason", "MAIL_PROVIDER is demo")
+}
+
+// registerDevWhatsAppInbound simulates a Meta webhook delivery so the
+// conversational flow can be replayed without waiting on a phone. It is only
+// registered outside production.
+func registerDevWhatsAppInbound(
+	app *fiber.App,
+	ingest func(context.Context, *whatsapp.NormalizedInboundMessage) error,
+	process func(context.Context) (int, error),
+	logger *slog.Logger,
+) {
+	app.Post("/dev/whatsapp/inbound", func(c fiber.Ctx) error {
+		var in struct {
+			BusinessID string `json:"business_id"`
+			From       string `json:"from"`
+			Text       string `json:"text"`
+		}
+		if err := c.Bind().JSON(&in); err != nil {
+			return fiber.NewError(http.StatusBadRequest, "invalid request body")
+		}
+		businessID, err := uuid.Parse(strings.TrimSpace(in.BusinessID))
+		if err != nil {
+			return fiber.NewError(http.StatusBadRequest, "business_id must be a UUID")
+		}
+		if strings.TrimSpace(in.From) == "" || strings.TrimSpace(in.Text) == "" {
+			return fiber.NewError(http.StatusBadRequest, "from and text are required")
+		}
+		msg := &whatsapp.NormalizedInboundMessage{
+			BusinessID: businessID, From: strings.TrimSpace(in.From), Text: strings.TrimSpace(in.Text),
+			ProviderMessageID: "dev-" + uuid.NewString(), Direction: "inbound", ReceivedAt: time.Now().UTC(),
+		}
+		ctx, cancel := context.WithTimeout(c.Context(), 20*time.Second)
+		defer cancel()
+		if err := ingest(ctx, msg); err != nil {
+			return fiber.NewError(http.StatusBadGateway, err.Error())
+		}
+		processed, err := process(ctx)
+		if err != nil {
+			return fiber.NewError(http.StatusInternalServerError, err.Error())
+		}
+		return c.Status(http.StatusAccepted).JSON(fiber.Map{
+			"accepted": true, "processed": processed, "provider_message_id": msg.ProviderMessageID,
+		})
+	})
+	logger.Warn("development WhatsApp inbound simulator exposed", "path", "/dev/whatsapp/inbound")
 }
 
 func newMailSender(cfg *config.Config, logger *slog.Logger) (email.Sender, error) {

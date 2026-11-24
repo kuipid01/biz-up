@@ -40,7 +40,7 @@ func run() error {
 		return fmt.Errorf("logger configuration error: %w", err)
 	}
 
-	db, err := database.Connect(cfg.DatabaseConfig.URL())
+	db, err := database.Connect(cfg.DatabaseConfig.URL(), appLogger.With("module", "database"))
 	if err != nil {
 		return fmt.Errorf("database connection failed: %w", err)
 	}
@@ -66,7 +66,13 @@ func run() error {
 	serverErrors := make(chan error, 1)
 
 	go func() {
-		appLogger.Info("starting HTTP server", "port", cfg.Port)
+		appLogger.Info("starting HTTP server",
+			"module", "server",
+			"port", cfg.Port,
+			"environment", cfg.Environment,
+			"log_level", cfg.LogLevel,
+			"log_payloads", cfg.LogPayloads,
+		)
 		serverErrors <- app.Listen(":" + strconv.Itoa(cfg.Port))
 	}()
 

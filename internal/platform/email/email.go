@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -22,8 +23,22 @@ type Sender interface {
 	Send(context.Context, Message) error
 }
 
+// DemoMessage is one captured message from the development mail sender. It is
+// never delivered; it exists so a live test can read what the app would send.
+type DemoMessage struct {
+	To      string    `json:"to"`
+	Subject string    `json:"subject"`
+	Text    string    `json:"text"`
+	SentAt  time.Time `json:"sent_at"`
+}
+
+// demoOutboxLimit bounds memory in a long-running development process.
+const demoOutboxLimit = 100
+
 type DemoSender struct {
 	logger *slog.Logger
+	mu     sync.Mutex
+	outbox []DemoMessage
 }
 
 func NewDemoSender(logger *slog.Logger) *DemoSender {
@@ -45,7 +60,33 @@ func (sender *DemoSender) Send(ctx context.Context, message Message) error {
 		"subject", message.Subject,
 		"text", message.Text,
 	)
+	sender.mu.Lock()
+	sender.outbox = append(sender.outbox, DemoMessage{
+		To: message.To, Subject: message.Subject, Text: message.Text, SentAt: time.Now().UTC(),
+	})
+	if len(sender.outbox) > demoOutboxLimit {
+		sender.outbox = append([]DemoMessage(nil), sender.outbox[len(sender.outbox)-demoOutboxLimit:]...)
+	}
+	sender.mu.Unlock()
 	return nil
+}
+
+// Messages returns the captured mail, newest first.
+func (sender *DemoSender) Messages() []DemoMessage {
+	sender.mu.Lock()
+	defer sender.mu.Unlock()
+	out := make([]DemoMessage, 0, len(sender.outbox))
+	for i := len(sender.outbox) - 1; i >= 0; i-- {
+		out = append(out, sender.outbox[i])
+	}
+	return out
+}
+
+// Clear empties the captured mail so a new test run starts clean.
+func (sender *DemoSender) Clear() {
+	sender.mu.Lock()
+	sender.outbox = nil
+	sender.mu.Unlock()
 }
 
 type BrevoSender struct {

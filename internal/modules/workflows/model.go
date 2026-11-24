@@ -136,7 +136,11 @@ type Event struct {
 	AvailableAt time.Time    `gorm:"not null;default:now()" json:"available_at"`
 	ProcessedAt *time.Time   `gorm:"type:timestamptz" json:"processed_at,omitempty"`
 	LastError   string       `gorm:"type:text;not null;default:''" json:"last_error,omitempty"`
-	CreatedAt   time.Time    `gorm:"not null;default:now()" json:"created_at"`
+	// TraceID/RequestID preserve the originating request across asynchronous
+	// outbox processing, so logs stay correlated after the HTTP call ends.
+	TraceID   string    `gorm:"type:varchar(64);not null;default:''" json:"trace_id,omitempty"`
+	RequestID string    `gorm:"type:varchar(64);not null;default:''" json:"request_id,omitempty"`
+	CreatedAt time.Time `gorm:"not null;default:now()" json:"created_at"`
 }
 
 func (Event) TableName() string { return "automation_events" }

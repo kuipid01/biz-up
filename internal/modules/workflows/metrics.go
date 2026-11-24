@@ -14,6 +14,7 @@ type Metrics struct {
 	EventsProcessed  atomic.Int64
 	EventsFailed     atomic.Int64
 	EventsDuplicate  atomic.Int64
+	EventsNoMatch    atomic.Int64
 	ExecutionsTotal  atomic.Int64
 	ExecutionsFailed atomic.Int64
 	NodeFailures     atomic.Int64
@@ -54,6 +55,7 @@ type MetricsSnapshot struct {
 	EventsProcessed          int64            `json:"events_processed_total"`
 	EventsFailed             int64            `json:"events_failed_total"`
 	EventsDuplicate          int64            `json:"events_duplicate_total"`
+	EventsNoMatch            int64            `json:"events_no_match_total"`
 	ExecutionsTotal          int64            `json:"workflow_executions_total"`
 	ExecutionsFailed         int64            `json:"workflow_executions_failed_total"`
 	NodeFailures             int64            `json:"node_failures_total"`
@@ -80,6 +82,7 @@ func (m *Metrics) Snapshot() MetricsSnapshot {
 		EventsProcessed:          m.EventsProcessed.Load(),
 		EventsFailed:             m.EventsFailed.Load(),
 		EventsDuplicate:          m.EventsDuplicate.Load(),
+		EventsNoMatch:            m.EventsNoMatch.Load(),
 		ExecutionsTotal:          m.ExecutionsTotal.Load(),
 		ExecutionsFailed:         m.ExecutionsFailed.Load(),
 		NodeFailures:             m.NodeFailures.Load(),

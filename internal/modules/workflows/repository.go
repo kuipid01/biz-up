@@ -347,20 +347,37 @@ func (r *Repository) CountConnectedProviders(ctx context.Context, businessID uui
 
 // ─── Events ──────────────────────────────────────────────────────────────────
 
-func (r *Repository) InsertEvent(ctx context.Context, event *Event) error {
+// InsertEvent writes an outbox row and reports whether it was newly created.
+// A false result means the dedupe key already existed, so the caller can log a
+// duplicate rather than pretending a new event was queued.
+func (r *Repository) InsertEvent(ctx context.Context, event *Event) (bool, error) {
 	if event.ID == uuid.Nil {
 		event.ID = uuid.New()
 	}
 	if event.AvailableAt.IsZero() {
 		event.AvailableAt = time.Now().UTC()
 	}
-	err := r.db.WithContext(ctx).
+	res := r.db.WithContext(ctx).
 		Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "dedupe_key"}}, DoNothing: true}).
-		Create(event).Error
-	if err != nil {
-		return fmt.Errorf("insert automation event: %w", err)
+		Create(event)
+	if res.Error != nil {
+		return false, fmt.Errorf("insert automation event: %w", res.Error)
 	}
-	return nil
+	return res.RowsAffected > 0, nil
+}
+
+// EventByDedupeKey loads the already-persisted event so a duplicate log can
+// reference the real event id and status.
+func (r *Repository) EventByDedupeKey(ctx context.Context, dedupeKey string) (*Event, error) {
+	var event Event
+	err := r.db.WithContext(ctx).Where("dedupe_key = ?", dedupeKey).First(&event).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("find automation event by dedupe key: %w", err)
+	}
+	return &event, nil
 }
 
 func (r *Repository) ClaimPendingEvents(ctx context.Context, limit int) ([]Event, error) {

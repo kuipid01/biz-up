@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/rand"
 	"strings"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"gorm.io/gorm"
 
 	apperrors "github.com/kuipid01/bizup/internal/platform/errors"
+	"github.com/kuipid01/bizup/internal/platform/observability"
 )
 
 // EventSink receives committed order lifecycle facts. It is implemented by the
@@ -35,14 +37,20 @@ type DeliveryFeeUpdater interface {
 }
 
 type Service struct {
-	repo              *Repository
-	sink              EventSink
-	deliveryCanceller DeliveryCanceller
+	repo               *Repository
+	sink               EventSink
+	deliveryCanceller  DeliveryCanceller
 	deliveryFeeUpdater DeliveryFeeUpdater
+	logger             *slog.Logger
 }
 
 func NewService(repo *Repository) *Service {
 	return &Service{repo: repo}
+}
+
+// SetLogger attaches a structured logger for order events.
+func (s *Service) SetLogger(logger *slog.Logger) {
+	s.logger = logger
 }
 
 // SetEventSink enables order lifecycle events. It must be called once during
@@ -63,6 +71,23 @@ func (s *Service) emit(ctx context.Context, businessID uuid.UUID, eventType stri
 	if s.sink == nil || order == nil {
 		return
 	}
+	log := s.logger
+	if log == nil {
+		log = slog.Default()
+	}
+	if observability.HasLogger(ctx) {
+		log = observability.FromContext(ctx)
+	}
+	log.Info("order lifecycle event emitted",
+		"module", "orders",
+		"business_id", businessID,
+		"event_type", eventType,
+		"order_id", order.ID,
+		"order_number", order.OrderNumber,
+		"total_minor", order.Total,
+		"payment_status", string(order.PaymentStatus),
+		"order_status", string(order.OrderStatus),
+	)
 	data := map[string]any{"order": orderEventData(order)}
 	s.sink.EmitOrderEvent(ctx, businessID, eventType, data)
 }

@@ -3,16 +3,26 @@ package database
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	gormlogger "gorm.io/gorm/logger"
+
+	"github.com/kuipid01/bizup/internal/platform/observability"
 )
 
-func Connect(databaseURL string) (*gorm.DB, error) {
+// Connect opens the database. An optional logger keeps GORM on the same
+// structured output as the rest of the application; without one, slog.Default
+// is used. SQL parameters are never logged.
+func Connect(databaseURL string, loggers ...*slog.Logger) (*gorm.DB, error) {
+	base := slog.Default()
+	if len(loggers) > 0 && loggers[0] != nil {
+		base = loggers[0]
+	}
 	db, err := gorm.Open(postgres.Open(databaseURL), &gorm.Config{
-		Logger:         gormlogger.Default.LogMode(gormlogger.Warn),
+		Logger:         observability.NewGormLogger(base, gormlogger.Warn, 200*time.Millisecond),
 		TranslateError: true,
 	})
 	if err != nil {

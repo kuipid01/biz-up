@@ -64,6 +64,7 @@ var catalogue = []NodeSpec{
 	{Type: "trigger_order_delivered", Label: "Order delivered", Category: "trigger", Description: "Runs when an order is delivered.", Testable: true},
 	{Type: "trigger_customer_created", Label: "Customer created", Category: "trigger", Description: "Runs when a new customer is added.", Testable: true},
 	{Type: "trigger_low_stock", Label: "Low stock", Category: "trigger", Description: "Runs when inventory drops below a threshold.", Testable: true},
+	{Type: "trigger_message_received", Label: "WhatsApp message received", Category: "trigger", Description: "Runs when a customer sends a WhatsApp message. Combine with a message condition to answer a specific reply.", Testable: true},
 
 	{
 		Type: "condition_payment_status", Label: "Payment status", Category: "condition",
@@ -120,6 +121,17 @@ var catalogue = []NodeSpec{
 		ConfigSchema: []ConfigField{
 			{Key: "field", Type: "hidden", Default: "order_status"},
 			{Key: "value", Label: "Expected status", Type: "select", Required: true, Default: "paid", Options: orderStatusOptions},
+		},
+	},
+	{
+		Type: "condition_message_contains", Label: "Message contains", Category: "condition",
+		Description:    "Branch when the customer's WhatsApp message includes a word or phrase.",
+		RequiredConfig: []string{"value"}, Branches: []string{"yes", "no"}, Testable: true,
+		RecommendedAfter: []string{"trigger_message_received"},
+		ConfigSchema: []ConfigField{
+			{Key: "field", Type: "hidden", Default: "message_text"},
+			{Key: "operator", Type: "hidden", Default: "contains"},
+			{Key: "value", Label: "Word or phrase", Type: "text", Required: true, Placeholder: "delivery", Help: "Case-insensitive. Use short replies such as 1 or 2 to branch on a menu choice."},
 		},
 	},
 	{

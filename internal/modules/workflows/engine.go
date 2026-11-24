@@ -3,10 +3,13 @@ package workflows
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/kuipid01/bizup/internal/platform/observability"
 )
 
 // Deps is the set of side-effecting capabilities the engine may use. Keeping
@@ -72,6 +75,10 @@ func nodeErr(code, format string, args ...any) error {
 type RunOptions struct {
 	StartAt   string
 	Completed map[string]bool
+	Logger    *slog.Logger
+	// StepOffset keeps step numbers continuous when a retry resumes after
+	// already-completed nodes.
+	StepOffset int
 }
 
 // RunGraph traverses the graph from its trigger nodes and executes every
@@ -87,6 +94,19 @@ func RunGraphFrom(ctx context.Context, graph Graph, execCtx map[string]any, deps
 	graph.Normalize()
 	businessID, _ := uuid.Parse(stringValue(execCtx["business_id"]))
 	eventType := stringValue(execCtx["event_type"])
+	log := opts.Logger
+	if log == nil && observability.HasLogger(ctx) {
+		log = observability.FromContext(ctx)
+	}
+
+	if log != nil {
+		log.Info("workflow graph traversal starting",
+			"node_count", len(graph.Nodes),
+			"edge_count", len(graph.Edges),
+			"resumed_at", opts.StartAt,
+			"completed_nodes_count", len(opts.Completed),
+		)
+	}
 
 	adjacency := map[string][]GraphEdge{}
 	for _, e := range graph.Edges {
@@ -105,9 +125,15 @@ func RunGraphFrom(ctx context.Context, graph Graph, execCtx map[string]any, deps
 	if opts.StartAt != "" {
 		node, ok := graph.Node(opts.StartAt)
 		if !ok {
+			if log != nil {
+				log.Error("resume node missing in workflow version", "resume_node", opts.StartAt)
+			}
 			return nil, nodeErr("RESUME_NODE_MISSING", "The failed node %q is no longer in this workflow version.", opts.StartAt)
 		}
 		if visited[node.ID] {
+			if log != nil {
+				log.Error("resume node already completed", "resume_node", opts.StartAt)
+			}
 			return nil, nodeErr("RESUME_NODE_COMPLETED", "The failed node %q is already marked completed.", opts.StartAt)
 		}
 		queue = []GraphNode{node}
@@ -126,7 +152,13 @@ func RunGraphFrom(ctx context.Context, graph Graph, execCtx map[string]any, deps
 		if len(triggers) == 0 {
 			// Test executions always start; live ones only on a matching trigger.
 			if eventType != "" && eventType != "test" {
+				if log != nil {
+					log.Warn("no trigger in workflow matches event", "event_type", eventType)
+				}
 				return nil, nodeErr("NO_MATCHING_TRIGGER", "No trigger in this workflow matches event %q.", eventType)
+			}
+			if log != nil {
+				log.Warn("workflow has no trigger node")
 			}
 			return nil, nodeErr("MISSING_TRIGGER", "This workflow has no trigger.")
 		}
@@ -136,6 +168,9 @@ func RunGraphFrom(ctx context.Context, graph Graph, execCtx map[string]any, deps
 	for len(queue) > 0 {
 		select {
 		case <-ctx.Done():
+			if log != nil {
+				log.Warn("context cancelled during graph traversal", "error", ctx.Err())
+			}
 			return results, ctx.Err()
 		default:
 		}
@@ -147,9 +182,23 @@ func RunGraphFrom(ctx context.Context, graph Graph, execCtx map[string]any, deps
 		}
 		visited[node.ID] = true
 
+		stepNumber := opts.StepOffset + len(results) + 1
+		if log != nil {
+			log.Log(ctx, observability.ExecutionLevel(), "step started",
+				"step_number", stepNumber,
+				"step_id", node.ID,
+				"action_type", node.Type,
+				"category", node.Category,
+				"configuration", observability.SanitizeMap(nodeConfigMap(node)),
+				"input_data", executionSnapshot(execCtx),
+				"data_references", templateReferences(stringValue(node.Config["template"]), execCtx),
+			)
+		}
+
 		started := time.Now().UTC()
-		out, branch, err := executeNode(ctx, node, execCtx, deps, businessID)
+		out, branch, err := executeNode(ctx, node, execCtx, deps, businessID, log)
 		finished := time.Now().UTC()
+		duration := finished.Sub(started)
 
 		res := NodeResult{
 			NodeID: node.ID, NodeType: node.Type,
@@ -157,19 +206,57 @@ func RunGraphFrom(ctx context.Context, graph Graph, execCtx map[string]any, deps
 			Branch: branch, StartedAt: started, FinishedAt: finished,
 		}
 		if err != nil {
+			code, retryable := actionFailure(err)
+			if log != nil {
+				log.Error("step failed",
+					"step_number", stepNumber,
+					"step_id", node.ID,
+					"action_type", node.Type,
+					"error_type", code,
+					"retryable", retryable,
+					"error", err.Error(),
+					"duration_ms", duration.Milliseconds(),
+				)
+			}
 			res.Status = NodeFailed
 			res.Error = err.Error()
 			results = append(results, res)
 			return results, err
+		}
+		if log != nil {
+			log.Log(ctx, observability.ExecutionLevel(), "step completed",
+				"step_number", stepNumber,
+				"step_id", node.ID,
+				"action_type", node.Type,
+				"status", "success",
+				"branch", branch,
+				"duration_ms", duration.Milliseconds(),
+				"output_data", observability.SanitizeValue(out),
+			)
 		}
 		res.Status = NodeCompleted
 		results = append(results, res)
 
 		for _, edge := range adjacency[node.ID] {
 			if edge.SourceHandle != "" && branch != "" && edge.SourceHandle != branch {
+				if log != nil {
+					log.Debug("branch condition not matched, edge skipped",
+						"from_node", node.ID,
+						"to_node", edge.Target,
+						"edge_handle", edge.SourceHandle,
+						"active_branch", branch,
+					)
+				}
 				continue
 			}
 			if next, ok := graph.Node(edge.Target); ok && !visited[next.ID] {
+				if log != nil {
+					log.Info("following edge to next node",
+						"from_node", node.ID,
+						"to_node", next.ID,
+						"branch", branch,
+					)
+				}
 				queue = append(queue, next)
 			}
 		}
@@ -211,12 +298,22 @@ func triggerMatches(nodeType, eventType string) bool {
 	return want == got
 }
 
-func executeNode(ctx context.Context, node GraphNode, execCtx map[string]any, deps Deps, businessID uuid.UUID) (map[string]any, string, error) {
+func executeNode(ctx context.Context, node GraphNode, execCtx map[string]any, deps Deps, businessID uuid.UUID, log *slog.Logger) (map[string]any, string, error) {
 	out := map[string]any{}
 	switch {
 	case strings.HasPrefix(node.Type, "trigger_"):
 		out["event_type"] = execCtx["event_type"]
+		if text := orderField(execCtx, "message_text"); text != "" {
+			out["message_text"] = text
+		}
 		out["accepted"] = true
+		if log != nil {
+			log.Info("trigger node accepted event",
+				"node_id", node.ID,
+				"node_type", node.Type,
+				"event_type", execCtx["event_type"],
+			)
+		}
 		return out, "", nil
 
 	case strings.HasPrefix(node.Type, "condition_"), node.Type == "flow_if_else", node.Type == "flow_branch":
@@ -224,21 +321,43 @@ func executeNode(ctx context.Context, node GraphNode, execCtx map[string]any, de
 		out["matched"] = matched
 		out["detail"] = detail
 		execCtx["last_condition"] = matched
+		branch := "no"
 		if matched {
-			return out, "yes", nil
+			branch = "yes"
 		}
-		return out, "no", nil
+		if log != nil {
+			log.Info("condition evaluated",
+				"node_id", node.ID,
+				"condition_type", node.Type,
+				"matched", matched,
+				"branch", branch,
+				"detail", detail,
+			)
+		}
+		return out, branch, nil
 
 	case node.Type == "flow_wait":
 		minutes := int(numberValue(node.Config["minutes"]))
 		out["waited_minutes"] = minutes
 		out["note"] = "Wait is recorded; scheduling is handled by the queue."
+		if log != nil {
+			log.Info("flow wait node evaluated",
+				"node_id", node.ID,
+				"wait_minutes", minutes,
+			)
+		}
 		return out, "", nil
 
 	case node.Type == "delivery_find_rider":
 		zone := orderField(execCtx, "zone")
+		if log != nil {
+			log.Info("searching for available rider", "node_id", node.ID, "zone", zone)
+		}
 		rider, err := deps.FindRider(ctx, businessID, zone)
 		if err != nil {
+			if log != nil {
+				log.Warn("no available rider found", "node_id", node.ID, "zone", zone, "error", err)
+			}
 			return out, "", &ExecutionError{Code: "NO_AVAILABLE_RIDER", Message: err.Error()}
 		}
 		execCtx["assigned_rider"] = rider.Name
@@ -248,20 +367,47 @@ func executeNode(ctx context.Context, node GraphNode, execCtx map[string]any, de
 		out["rider_name"] = rider.Name
 		out["phone"] = rider.Phone
 		out["fee_minor"] = rider.FeeMinor
+		if log != nil {
+			log.Info("available rider found",
+				"node_id", node.ID,
+				"rider_id", rider.ID,
+				"rider_name", rider.Name,
+				"rider_phone", rider.Phone,
+				"fee_minor", rider.FeeMinor,
+				"zone", zone,
+			)
+		}
 		return out, "", nil
 
 	case node.Type == "delivery_assign_rider":
 		zone := orderField(execCtx, "zone")
+		if log != nil {
+			log.Info("locating rider for delivery assignment", "node_id", node.ID, "zone", zone)
+		}
 		rider, err := deps.FindRider(ctx, businessID, zone)
 		if err != nil {
+			if log != nil {
+				log.Warn("rider lookup failed for assignment", "node_id", node.ID, "zone", zone, "error", err)
+			}
 			return out, "", &ExecutionError{Code: "NO_AVAILABLE_RIDER", Message: err.Error()}
 		}
 		orderID, err := uuid.Parse(orderField(execCtx, "id"))
 		if err != nil {
+			if log != nil {
+				log.Warn("order ID missing or invalid for rider assignment", "node_id", node.ID, "error", err)
+			}
 			return out, "", &ExecutionError{Code: "ORDER_REQUIRED", Message: "Assigning a rider requires a saved order."}
 		}
 		assigned, err := deps.AssignDelivery(ctx, businessID, orderID, rider.ID, rider.FeeMinor)
 		if err != nil {
+			if log != nil {
+				log.Warn("delivery assignment failed",
+					"node_id", node.ID,
+					"order_id", orderID,
+					"rider_id", rider.ID,
+					"error", err,
+				)
+			}
 			return out, "", &ExecutionError{Code: "DELIVERY_ASSIGN_FAILED", Message: err.Error()}
 		}
 		riderID := rider.ID.String()
@@ -290,15 +436,40 @@ func executeNode(ctx context.Context, node GraphNode, execCtx map[string]any, de
 		out["fee_minor"] = feeMinor
 		out["delivery_id"] = stringValue(assigned["delivery_id"])
 		out["delivery_status"] = stringValue(assigned["delivery_status"])
+		if log != nil {
+			log.Info("delivery rider assigned successfully",
+				"node_id", node.ID,
+				"order_id", orderID,
+				"delivery_id", stringValue(assigned["delivery_id"]),
+				"delivery_status", stringValue(assigned["delivery_status"]),
+				"rider_id", riderID,
+				"rider_name", riderName,
+				"fee_minor", feeMinor,
+			)
+		}
 		return out, "", nil
 
 	case node.Type == "delivery_request_quote":
-		quotes, err := deps.RequestQuote(ctx, businessID, orderField(execCtx, "zone"), int64(numberValue(orderFieldValue(execCtx, "total_minor"))))
+		zone := orderField(execCtx, "zone")
+		totalMinor := int64(numberValue(orderFieldValue(execCtx, "total_minor")))
+		if log != nil {
+			log.Info("requesting delivery quotes from providers", "node_id", node.ID, "zone", zone, "total_minor", totalMinor)
+		}
+		quotes, err := deps.RequestQuote(ctx, businessID, zone, totalMinor)
 		if err != nil {
+			if log != nil {
+				log.Warn("request delivery quotes failed", "node_id", node.ID, "zone", zone, "error", err)
+			}
 			return out, "", &ExecutionError{Code: "QUOTE_FAILED", Message: err.Error()}
 		}
 		execCtx["quotes"] = quotes
 		out["quotes"] = quotes
+		if log != nil {
+			log.Info("delivery quotes received successfully",
+				"node_id", node.ID,
+				"quotes_count", len(quotes),
+			)
+		}
 		return out, "", nil
 
 	case node.Type == "delivery_book":
@@ -308,48 +479,106 @@ func executeNode(ctx context.Context, node GraphNode, execCtx map[string]any, de
 				quoteID = quotes[0].ID
 			}
 		}
+		if log != nil {
+			log.Info("booking carrier delivery", "node_id", node.ID, "quote_id", quoteID)
+		}
 		booking, err := deps.BookDelivery(ctx, businessID, quoteID)
 		if err != nil {
+			if log != nil {
+				log.Warn("book carrier delivery failed", "node_id", node.ID, "quote_id", quoteID, "error", err)
+			}
 			return out, "", &ExecutionError{Code: "BOOKING_FAILED", Message: err.Error()}
 		}
 		execCtx["booking"] = booking
+		if log != nil {
+			log.Info("carrier delivery booked successfully",
+				"node_id", node.ID,
+				"quote_id", quoteID,
+				"booking", booking,
+			)
+		}
 		return booking, "", nil
 
 	case node.Type == "action_update_order":
 		status := stringValue(node.Config["status"])
-		if err := deps.UpdateOrderStatus(ctx, businessID, orderField(execCtx, "id"), status); err != nil {
+		orderID := orderField(execCtx, "id")
+		if log != nil {
+			log.Info("updating order status", "node_id", node.ID, "order_id", orderID, "new_status", status)
+		}
+		if err := deps.UpdateOrderStatus(ctx, businessID, orderID, status); err != nil {
+			if log != nil {
+				log.Warn("update order status failed", "node_id", node.ID, "order_id", orderID, "new_status", status, "error", err)
+			}
 			return out, "", &ExecutionError{Code: "ORDER_UPDATE_FAILED", Message: err.Error()}
 		}
 		out["order_status"] = status
+		if log != nil {
+			log.Info("order status updated successfully", "node_id", node.ID, "order_id", orderID, "status", status)
+		}
 		return out, "", nil
 
 	case node.Type == "action_add_tag", node.Type == "action_remove_tag":
 		tag := stringValue(node.Config["tag"])
 		remove := node.Type == "action_remove_tag"
-		if err := deps.AddCustomerTag(ctx, businessID, orderField(execCtx, "customer_id"), tag, remove); err != nil {
+		customerID := orderField(execCtx, "customer_id")
+		if log != nil {
+			log.Info("updating customer tag", "node_id", node.ID, "customer_id", customerID, "tag", tag, "remove", remove)
+		}
+		if err := deps.AddCustomerTag(ctx, businessID, customerID, tag, remove); err != nil {
+			if log != nil {
+				log.Warn("customer tag update failed", "node_id", node.ID, "customer_id", customerID, "tag", tag, "error", err)
+			}
 			return out, "", &ExecutionError{Code: "TAG_FAILED", Message: err.Error()}
 		}
 		out["tag"] = tag
 		out["removed"] = remove
+		if log != nil {
+			log.Info("customer tag updated successfully",
+				"node_id", node.ID,
+				"customer_id", customerID,
+				"tag", tag,
+				"removed", remove,
+			)
+		}
 		return out, "", nil
 
 	case node.Type == "action_apply_discount":
 		percent := numberValue(node.Config["percent"])
-		if err := deps.ApplyDiscount(ctx, businessID, orderField(execCtx, "id"), percent); err != nil {
+		orderID := orderField(execCtx, "id")
+		if log != nil {
+			log.Info("applying order discount", "node_id", node.ID, "order_id", orderID, "percent", percent)
+		}
+		if err := deps.ApplyDiscount(ctx, businessID, orderID, percent); err != nil {
+			if log != nil {
+				log.Warn("apply discount failed", "node_id", node.ID, "order_id", orderID, "percent", percent, "error", err)
+			}
 			return out, "", &ExecutionError{Code: "DISCOUNT_FAILED", Message: err.Error()}
 		}
 		out["percent"] = percent
+		if log != nil {
+			log.Info("discount applied successfully", "node_id", node.ID, "order_id", orderID, "percent", percent)
+		}
 		return out, "", nil
 
 	case node.Type == "action_webhook":
 		url := stringValue(node.Config["url"])
+		if log != nil {
+			log.Info("triggering webhook action", "node_id", node.ID, "url", url)
+		}
 		if err := deps.CallWebhook(ctx, businessID, url, execCtx); err != nil {
+			if log != nil {
+				log.Warn("webhook call failed", "node_id", node.ID, "url", url, "error", err)
+			}
 			return out, "", &ExecutionError{Code: "WEBHOOK_FAILED", Message: err.Error()}
 		}
 		out["url"] = url
+		if log != nil {
+			log.Info("webhook called successfully", "node_id", node.ID, "url", url)
+		}
 		return out, "", nil
 
 	case strings.HasPrefix(node.Type, "action_notify") || node.Type == "action_send_whatsapp" || node.Type == "action_send_email":
+		actionStarted := time.Now()
 		channel := stringValue(node.Config["channel"])
 		if channel == "" {
 			if node.Type == "action_send_email" {
@@ -358,8 +587,20 @@ func executeNode(ctx context.Context, node GraphNode, execCtx map[string]any, de
 				channel = "whatsapp"
 			}
 		}
+		var actionLog *slog.Logger
+		if log != nil {
+			actionLog = log.With("action_type", node.Type, "action_id", node.ID, "channel", channel)
+			actionLog.Info("action started")
+		}
 		recipient := recipientFor(node, execCtx)
 		if strings.TrimSpace(recipient) == "" {
+			if actionLog != nil {
+				actionLog.Error("action failed",
+					"error_type", "NO_RECIPIENT",
+					"retryable", false,
+					"error", "no recipient configured or available",
+				)
+			}
 			return out, "", &ExecutionError{Code: "NO_RECIPIENT", Message: fmt.Sprintf("%s has no recipient configured or available.", node.Label)}
 		}
 		message := renderTemplate(stringValue(node.Config["template"]), execCtx)
@@ -371,8 +612,27 @@ func executeNode(ctx context.Context, node GraphNode, execCtx map[string]any, de
 			meta.ExecutionID, _ = uuid.Parse(executionID)
 			meta.IdempotencyKey = "notify:" + executionID + ":" + node.ID
 		}
+		if actionLog != nil {
+			actionLog.Info("action input",
+				"recipient", observability.MaskRecipient(recipient),
+				"template_configured", strings.TrimSpace(stringValue(node.Config["template"])) != "",
+				"message_length", len(message),
+				"data_references", templateReferences(stringValue(node.Config["template"]), execCtx),
+				"idempotency_key", meta.IdempotencyKey,
+			)
+			actionLog.Debug("action processing", "provider", channel, "request_started", true)
+		}
 		id, err := deps.Notify(ctx, businessID, channel, recipient, message, meta)
 		if err != nil {
+			code, retryable := actionFailure(&ExecutionError{Code: "NOTIFICATION_FAILED", Message: err.Error()})
+			if actionLog != nil {
+				actionLog.Error("action failed",
+					"error_type", code,
+					"retryable", retryable,
+					"duration_ms", time.Since(actionStarted).Milliseconds(),
+					"error", err,
+				)
+			}
 			return out, "", &ExecutionError{Code: "NOTIFICATION_FAILED", Message: err.Error()}
 		}
 		out["channel"] = channel
@@ -380,9 +640,19 @@ func executeNode(ctx context.Context, node GraphNode, execCtx map[string]any, de
 		out["message"] = message
 		out["provider_message_id"] = id
 		out["delivery_status"] = "requested"
+		if actionLog != nil {
+			actionLog.Info("action output",
+				"provider_message_id", id,
+				"delivery_status", "requested",
+			)
+			actionLog.Info("action completed", "duration_ms", time.Since(actionStarted).Milliseconds())
+		}
 		return out, "", nil
 
 	default:
+		if log != nil {
+			log.Error("unsupported node type encountered", "node_id", node.ID, "node_type", node.Type)
+		}
 		return out, "", &ExecutionError{Code: "UNSUPPORTED_NODE", Message: fmt.Sprintf("No handler for node type %q.", node.Type)}
 	}
 }
@@ -403,6 +673,9 @@ func evaluateCondition(node GraphNode, execCtx map[string]any) (bool, string) {
 	}
 	if node.Type == "condition_order_status" {
 		field, operator = "order_status", "equals"
+	}
+	if node.Type == "condition_message_contains" {
+		field, operator = "message_text", "contains"
 	}
 	if node.Type == "process" {
 		field = "customer_tag"

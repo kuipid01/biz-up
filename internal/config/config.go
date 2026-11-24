@@ -102,7 +102,12 @@ type Config struct {
 	PlatformAdminEmails []string `json:"-"`
 	DatabaseConfig      DbConfig `json:"database_config"`
 	LogLevel            string   `json:"log_level"`
-	CORSAllowedOrigins  []string `json:"cors_allowed_origins"`
+	// LogPayloads controls how much event payload detail reaches the log:
+	// off, summary (production default) or full (development default).
+	LogPayloads string `json:"log_payloads"`
+	// WorkflowWorkers bounds concurrent event processing per batch.
+	WorkflowWorkers    int      `json:"workflow_workers"`
+	CORSAllowedOrigins []string `json:"cors_allowed_origins"`
 }
 
 func Load() (*Config, error) {
@@ -129,7 +134,11 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	environment := GetEnv(os.Getenv("ENVIRONMENT"), "development")
+	envVal := strings.TrimSpace(os.Getenv("ENVIRONMENT"))
+	if envVal == "" {
+		envVal = strings.TrimSpace(os.Getenv("NODE_ENV"))
+	}
+	environment := GetEnv(envVal, "development")
 	defaultMailProvider := "demo"
 	if strings.EqualFold(environment, "production") {
 		defaultMailProvider = "brevo"
@@ -141,6 +150,10 @@ func Load() (*Config, error) {
 	}
 	walletIntentTTL := parseDuration(os.Getenv("WALLET_INTENT_TTL"), 24*time.Hour)
 	walletJanitorInterval := parseDuration(os.Getenv("WALLET_JANITOR_INTERVAL"), 15*time.Minute)
+	workflowWorkers, err := parseIntRange(os.Getenv("WORKFLOW_WORKERS"), 4, 1, 32)
+	if err != nil {
+		return nil, fmt.Errorf("WORKFLOW_WORKERS: %w", err)
+	}
 	cfg := &Config{
 		AppName:                    GetEnv(os.Getenv("APP_NAME"), "MyApp"),
 		Environment:                environment,
@@ -206,6 +219,8 @@ func Load() (*Config, error) {
 			Secure:   dbSecure,
 		},
 		LogLevel:           GetEnv(os.Getenv("LOG_LEVEL"), "info"),
+		LogPayloads:        strings.ToLower(strings.TrimSpace(os.Getenv("LOG_PAYLOADS"))),
+		WorkflowWorkers:    workflowWorkers,
 		CORSAllowedOrigins: corsOrigins,
 	}
 	if err := validateConfig(cfg); err != nil {
@@ -251,6 +266,16 @@ func validateConfig(cfg *Config) error {
 	case "debug", "info", "warn", "error":
 	default:
 		return fmt.Errorf("LOG_LEVEL must be one of debug, info, warn, or error")
+	}
+	switch cfg.LogPayloads {
+	case "", "off", "summary", "full":
+	default:
+		return fmt.Errorf("LOG_PAYLOADS must be one of off, summary, or full")
+	}
+	// Zero means "use the engine default"; only an explicit out-of-range
+	// value is rejected.
+	if cfg.WorkflowWorkers < 0 || cfg.WorkflowWorkers > 32 {
+		return fmt.Errorf("WORKFLOW_WORKERS must be between 1 and 32")
 	}
 	if len(cfg.CORSAllowedOrigins) == 0 {
 		return fmt.Errorf("CORS_ALLOWED_ORIGINS must contain at least one origin")
@@ -336,6 +361,20 @@ func parseInt64(value string, fallback int64) (int64, error) {
 	}
 	if parsed < 1 {
 		return 0, fmt.Errorf("value must be positive")
+	}
+	return parsed, nil
+}
+
+func parseIntRange(value string, fallback, minValue, maxValue int) (int, error) {
+	if strings.TrimSpace(value) == "" {
+		return fallback, nil
+	}
+	parsed, err := strconv.Atoi(strings.TrimSpace(value))
+	if err != nil {
+		return 0, fmt.Errorf("value must be an integer")
+	}
+	if parsed < minValue || parsed > maxValue {
+		return 0, fmt.Errorf("value must be between %d and %d", minValue, maxValue)
 	}
 	return parsed, nil
 }
