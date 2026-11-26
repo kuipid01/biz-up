@@ -21,9 +21,12 @@ type Message struct {
 	// HTML part and Text remains the plain-text fallback.
 	HTML    string
 	ReplyTo string
-	// From overrides the configured sender name only (never the address), so
-	// a merchant can present their store name without owning the domain.
+	// From overrides the configured sender name only, so a merchant can present
+	// their store name without owning the domain.
 	From string
+	// FromAddress is a merchant sender the provider has verified. When empty
+	// the transport's configured platform address is used.
+	FromAddress string
 }
 
 // IDTransport is implemented by providers that return the id they assigned to
@@ -233,6 +236,9 @@ func (sender *BrevoSender) SendWithID(ctx context.Context, message Message) (str
 		payload.Sender.Name = name
 	}
 	payload.Sender.Email = sender.from
+	if address := strings.TrimSpace(message.FromAddress); address != "" {
+		payload.Sender.Email = address
+	}
 	payload.To = append(payload.To, struct {
 		Email string `json:"email"`
 	}{Email: message.To})

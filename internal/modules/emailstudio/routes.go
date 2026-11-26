@@ -36,5 +36,13 @@ func RegisterRoutes(router fiber.Router, h *Handler) {
 	g.Get("/settings", h.Settings)
 	g.Patch("/settings", h.UpdateSettings)
 
+	g.Get("/senders", h.Senders)
+	g.Post("/senders", h.AddSender)
+	g.Post("/senders/default", h.SetDefaultSender)
+	g.Delete("/senders/:senderID", h.DeleteSender)
+	g.Post("/senders/domains", h.AddSenderDomain)
+	g.Get("/senders/domains/:domain", h.CheckSenderDomain)
+	g.Delete("/senders/domains/:domain", h.DeleteSenderDomain)
+
 	g.Get("/usage", h.Usage)
 }

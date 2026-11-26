@@ -434,6 +434,11 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 			StoreBaseURL:    storeBaseURL,
 		},
 	)
+	// Sender and domain management is provider-specific; without a management
+	// API (the demo sender) the settings page keeps the platform address only.
+	if cfg.MailProvider == "brevo" && strings.TrimSpace(cfg.BrevoAPIKey) != "" {
+		emailStudio.SetSenderDirectory(email.NewBrevoDirectory(cfg.BrevoAPIKey))
+	}
 	emailStudio.SetUserEmailResolver(func(ctx context.Context, userID uuid.UUID) (string, error) {
 		user, err := users.ByID(ctx, userID)
 		if err != nil {

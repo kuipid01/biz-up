@@ -50,6 +50,11 @@ type Service struct {
 	// delivery is the persistence the send path needs; it is the repository in
 	// production and a fake in tests.
 	delivery DeliveryStore
+	// directory manages provider senders and domains for the settings page. It
+	// is nil when the mail provider has no management API (the demo sender).
+	directory SenderDirectory
+	// dns reads TXT records, used to check each domain claim's own challenge.
+	dns DNSResolver
 	// queue decouples sending from the workflow dispatcher.
 	queue chan deliveryJob
 	// inflight counts jobs a worker is processing right now, so Drain (and an
@@ -65,6 +70,7 @@ func NewService(repo *Repository, sender Sender, usage UsageRecorder, logger *sl
 		repo: repo, sender: sender, usage: usage, logger: logger, cfg: cfg,
 		now:      func() time.Time { return time.Now().UTC() },
 		delivery: repo,
+		dns:      netDNS{},
 		queue:    make(chan deliveryJob, deliveryQueueDepth),
 	}
 	return service
@@ -126,9 +132,10 @@ type SettingsDTO struct {
 	DefaultFromName string            `json:"default_from_name"`
 }
 
+// UpdateSettingsInput deliberately has no from address or sender name: the
+// address a customer sees is chosen from verified senders, never typed here,
+// so a merchant cannot put an arbitrary address in the From header.
 type UpdateSettingsInput struct {
-	FromName      *string            `json:"from_name"`
-	FromEmail     *string            `json:"from_email"`
 	ReplyTo       *string            `json:"reply_to"`
 	LogoURL       *string            `json:"logo_url"`
 	PrimaryColor  *string            `json:"primary_color"`
@@ -644,30 +651,25 @@ func (s *Service) Settings(ctx context.Context, businessID uuid.UUID) (*Settings
 	if len(settings.SocialLinks) > 0 {
 		_ = jsonUnmarshal(settings.SocialLinks, &links)
 	}
-	return &SettingsDTO{
+	dto := &SettingsDTO{
 		FromName: settings.FromName, FromEmail: settings.FromEmail, ReplyTo: settings.ReplyTo,
 		LogoURL: settings.LogoURL, PrimaryColor: settings.PrimaryColor, AccentColor: settings.AccentColor,
 		FontFamily: settings.FontFamily, FooterAddress: settings.FooterAddress, SocialLinks: links,
 		Provider: s.cfg.Provider, Live: s.cfg.Live && s.cfg.Provider == "brevo",
 		DefaultFrom: s.cfg.DefaultFrom, DefaultFromName: s.cfg.DefaultFromName,
-	}, nil
+	}
+	// Report the address that actually goes in the From header, so no screen
+	// can show the platform default while a merchant sender is in use.
+	if sender, senderErr := s.repo.DefaultSenderAddress(ctx, businessID); senderErr == nil && sender != nil {
+		dto.FromName, dto.FromEmail = sender.Name, sender.Email
+	}
+	return dto, nil
 }
 
 func (s *Service) UpdateSettings(ctx context.Context, businessID uuid.UUID, in UpdateSettingsInput) (*SettingsDTO, error) {
 	settings, err := s.repo.GetSettings(ctx, businessID)
 	if err != nil {
 		return nil, err
-	}
-	if in.FromName != nil {
-		settings.FromName = strings.TrimSpace(*in.FromName)
-	}
-	if in.FromEmail != nil {
-		address := strings.TrimSpace(*in.FromEmail)
-		if address != "" && !strings.Contains(address, "@") {
-			return nil, apperrors.Invalid(fmt.Errorf("enter a valid from address"))
-		}
-		settings.FromEmail = address
-		settings.SenderVerified = address == "" || strings.Contains(address, "@")
 	}
 	if in.ReplyTo != nil {
 		replyTo := strings.TrimSpace(*in.ReplyTo)

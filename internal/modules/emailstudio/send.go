@@ -193,10 +193,21 @@ func (s *Service) SendTest(ctx context.Context, businessID, templateID, userID u
 }
 
 func (s *Service) deliver(ctx context.Context, send *Send, recipient, subject, body string, settings *Settings) {
+	// The merchant's default sender, when they have one, is the address the
+	// customer sees. It is only ever a provider-verified address; otherwise the
+	// platform address is used.
+	fromName := strings.TrimSpace(settings.FromName)
+	fromAddress := ""
+	if s.repo != nil {
+		if sender, err := s.repo.DefaultSenderAddress(ctx, send.BusinessID); err == nil && sender != nil {
+			fromName, fromAddress = sender.Name, sender.Email
+		}
+	}
 	message := email.Message{
 		To: recipient, Subject: subject, HTML: body, Text: plainText(body),
-		ReplyTo: strings.TrimSpace(settings.ReplyTo),
-		From:    strings.TrimSpace(settings.FromName),
+		ReplyTo:     strings.TrimSpace(settings.ReplyTo),
+		From:        fromName,
+		FromAddress: fromAddress,
 	}
 	messageID, err := s.sender.SendWithID(ctx, message)
 	if err != nil {

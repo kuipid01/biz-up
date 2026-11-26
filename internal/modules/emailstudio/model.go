@@ -83,6 +83,54 @@ type Settings struct {
 
 func (Settings) TableName() string { return "business_email_settings" }
 
+// SenderAddress is one address a merchant may send from. Status mirrors the
+// provider: an address is only usable once the provider reports it active.
+type SenderAddress struct {
+	ID               uuid.UUID      `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
+	BusinessID       uuid.UUID      `gorm:"type:uuid;not null;index" json:"business_id"`
+	Name             string         `gorm:"type:varchar(120);not null;default:''" json:"name"`
+	Email            string         `gorm:"type:varchar(255);not null" json:"email"`
+	Domain           string         `gorm:"type:varchar(255);not null" json:"domain"`
+	Provider         string         `gorm:"type:varchar(20);not null;default:'brevo'" json:"provider"`
+	ProviderSenderID string         `gorm:"column:provider_sender_id;type:varchar(64);not null;default:''" json:"provider_sender_id"`
+	Status           string         `gorm:"type:varchar(16);not null;default:'pending'" json:"status"`
+	IsDefault        bool           `gorm:"column:is_default;not null;default:false" json:"is_default"`
+	CreatedBy        *uuid.UUID     `gorm:"column:created_by;type:uuid" json:"created_by,omitempty"`
+	CreatedAt        time.Time      `gorm:"not null;default:now()" json:"created_at"`
+	UpdatedAt        time.Time      `gorm:"not null;default:now()" json:"updated_at"`
+	DeletedAt        gorm.DeletedAt `gorm:"index" json:"-"`
+}
+
+func (SenderAddress) TableName() string { return "email_sender_addresses" }
+
+// SenderDomain is a merchant-owned domain being authenticated with the
+// provider. The DNS records are kept as returned so the settings page can show
+// them again without another provider round trip.
+type SenderDomain struct {
+	ID         uuid.UUID    `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
+	BusinessID uuid.UUID    `gorm:"type:uuid;not null;index" json:"business_id"`
+	Domain     string       `gorm:"type:varchar(255);not null" json:"domain"`
+	Provider   string       `gorm:"type:varchar(20);not null;default:'brevo'" json:"provider"`
+	Status     string       `gorm:"type:varchar(16);not null;default:'pending'" json:"status"`
+	DNSRecords models.JSONB `gorm:"column:dns_records;type:jsonb;not null;default:'[]'" json:"-"`
+	// ChallengeToken is a per-claim TXT value. Publishing it is the only proof
+	// that this business controlled the domain, because the provider's own
+	// authentication is shared by every claim on the account.
+	ChallengeToken    string `gorm:"column:challenge_token;type:varchar(80);not null;default:''" json:"challenge_token"`
+	ChallengeVerified bool   `gorm:"column:challenge_verified;not null;default:false" json:"challenge_verified"`
+	// ProviderAuthenticated mirrors Brevo's account-wide domain flag. It is kept
+	// so the settings page can explain that Brevo already verified the domain
+	// while this claim's ownership record is still missing.
+	ProviderAuthenticated bool           `gorm:"column:provider_authenticated;not null;default:false" json:"provider_authenticated"`
+	LastCheckedAt         *time.Time     `gorm:"column:last_checked_at" json:"last_checked_at,omitempty"`
+	CreatedBy             *uuid.UUID     `gorm:"column:created_by;type:uuid" json:"created_by,omitempty"`
+	CreatedAt             time.Time      `gorm:"not null;default:now()" json:"created_at"`
+	UpdatedAt             time.Time      `gorm:"not null;default:now()" json:"updated_at"`
+	DeletedAt             gorm.DeletedAt `gorm:"index" json:"-"`
+}
+
+func (SenderDomain) TableName() string { return "email_sender_domains" }
+
 type Automation struct {
 	ID           uuid.UUID    `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
 	BusinessID   uuid.UUID    `gorm:"type:uuid;not null;index" json:"business_id"`

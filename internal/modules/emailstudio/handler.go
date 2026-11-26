@@ -276,6 +276,124 @@ func (h *Handler) UpdateSettings(c fiber.Ctx) error {
 	return c.JSON(settings)
 }
 
+func (h *Handler) Senders(c fiber.Ctx) error {
+	businessID, err := businessFrom(c)
+	if err != nil {
+		return err
+	}
+	list, err := h.service.Senders(c.Context(), businessID)
+	if err != nil {
+		return mapError(err)
+	}
+	return c.JSON(list)
+}
+
+func (h *Handler) AddSender(c fiber.Ctx) error {
+	businessID, err := businessFrom(c)
+	if err != nil {
+		return err
+	}
+	var in CreateSenderInput
+	if err := c.Bind().JSON(&in); err != nil {
+		return fiber.NewError(http.StatusBadRequest, "invalid request body")
+	}
+	sender, err := h.service.AddSender(c.Context(), businessID, userFrom(c), in)
+	if err != nil {
+		return mapError(err)
+	}
+	return c.Status(http.StatusCreated).JSON(sender)
+}
+
+// SetDefaultSender takes an empty sender_id to go back to the platform
+// address, which is why it is a POST rather than a delete.
+func (h *Handler) SetDefaultSender(c fiber.Ctx) error {
+	businessID, err := businessFrom(c)
+	if err != nil {
+		return err
+	}
+	var in SetDefaultSenderInput
+	if len(c.Body()) > 0 {
+		if err := c.Bind().JSON(&in); err != nil {
+			return fiber.NewError(http.StatusBadRequest, "invalid request body")
+		}
+	}
+	var senderID *uuid.UUID
+	if raw := strings.TrimSpace(in.SenderID); raw != "" {
+		id, parseErr := uuid.Parse(raw)
+		if parseErr != nil {
+			return fiber.NewError(http.StatusBadRequest, "invalid sender ID")
+		}
+		senderID = &id
+	}
+	list, err := h.service.SetDefaultSender(c.Context(), businessID, senderID)
+	if err != nil {
+		return mapError(err)
+	}
+	return c.JSON(list)
+}
+
+func (h *Handler) DeleteSender(c fiber.Ctx) error {
+	businessID, err := businessFrom(c)
+	if err != nil {
+		return err
+	}
+	senderID, err := senderParam(c)
+	if err != nil {
+		return err
+	}
+	if err := h.service.DeleteSender(c.Context(), businessID, senderID); err != nil {
+		return mapError(err)
+	}
+	return c.SendStatus(http.StatusNoContent)
+}
+
+func (h *Handler) AddSenderDomain(c fiber.Ctx) error {
+	businessID, err := businessFrom(c)
+	if err != nil {
+		return err
+	}
+	var in CreateSenderDomainInput
+	if err := c.Bind().JSON(&in); err != nil {
+		return fiber.NewError(http.StatusBadRequest, "invalid request body")
+	}
+	list, err := h.service.AddSenderDomain(c.Context(), businessID, userFrom(c), in)
+	if err != nil {
+		return mapError(err)
+	}
+	return c.Status(http.StatusCreated).JSON(list)
+}
+
+func (h *Handler) CheckSenderDomain(c fiber.Ctx) error {
+	businessID, err := businessFrom(c)
+	if err != nil {
+		return err
+	}
+	list, err := h.service.CheckSenderDomain(c.Context(), businessID, c.Params("domain"))
+	if err != nil {
+		return mapError(err)
+	}
+	return c.JSON(list)
+}
+
+func (h *Handler) DeleteSenderDomain(c fiber.Ctx) error {
+	businessID, err := businessFrom(c)
+	if err != nil {
+		return err
+	}
+	if err := h.service.DeleteSenderDomain(c.Context(), businessID, c.Params("domain")); err != nil {
+		return mapError(err)
+	}
+	return c.SendStatus(http.StatusNoContent)
+}
+
+func senderParam(c fiber.Ctx) (uuid.UUID, error) {
+	id, err := uuid.Parse(c.Params("senderID"))
+	if err != nil {
+		return uuid.Nil, fiber.NewError(http.StatusBadRequest, "invalid sender ID")
+	}
+	return id, nil
+}
+
 func (h *Handler) Automations(c fiber.Ctx) error {
 	businessID, err := businessFrom(c)
 	if err != nil {
