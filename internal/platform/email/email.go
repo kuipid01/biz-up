@@ -17,6 +17,19 @@ type Message struct {
 	To      string
 	Subject string
 	Text    string
+	// HTML is the rendered body. When present the transport sends it as the
+	// HTML part and Text remains the plain-text fallback.
+	HTML    string
+	ReplyTo string
+	// From overrides the configured sender name only (never the address), so
+	// a merchant can present their store name without owning the domain.
+	From string
+}
+
+// IDTransport is implemented by providers that return the id they assigned to
+// an accepted message. Billing and delivery tracking key on that id.
+type IDTransport interface {
+	SendWithID(context.Context, Message) (string, error)
 }
 
 // Transport is one mail provider adapter. Brevo is the current delivery
@@ -55,21 +68,36 @@ func NewMailer(transport Transport, logger *slog.Logger, live bool) *Mailer {
 // full message is printed to the console and nil is returned, so a caller can
 // preview mail without a demo provider.
 func (mailer *Mailer) Send(ctx context.Context, message Message) error {
+	_, err := mailer.SendWithID(ctx, message)
+	return err
+}
+
+// SendWithID delivers the message and returns the provider's message id. When
+// the mailer is not live nothing leaves the process, the full message is
+// logged, and an empty id is returned so callers never bill a dry run.
+func (mailer *Mailer) SendWithID(ctx context.Context, message Message) (string, error) {
 	if err := ValidateMessage(message); err != nil {
-		return err
+		return "", err
 	}
 	if !mailer.live {
 		mailer.logger.Info("email (MAIL_SEND_LIVE=false, not sent)",
 			"to", message.To,
 			"subject", message.Subject,
+			"html", message.HTML,
 			"text", message.Text,
 		)
-		return nil
+		return "", nil
 	}
 	if mailer.transport == nil {
-		return fmt.Errorf("no email transport is configured")
+		return "", fmt.Errorf("no email transport is configured")
 	}
-	return mailer.transport.Send(ctx, message)
+	if transport, ok := mailer.transport.(IDTransport); ok {
+		return transport.SendWithID(ctx, message)
+	}
+	if err := mailer.transport.Send(ctx, message); err != nil {
+		return "", err
+	}
+	return "", nil
 }
 
 // DemoMessage is one captured message from the development mail sender. It is
@@ -98,11 +126,16 @@ func NewDemoSender(logger *slog.Logger) *DemoSender {
 }
 
 func (sender *DemoSender) Send(ctx context.Context, message Message) error {
+	_, err := sender.SendWithID(ctx, message)
+	return err
+}
+
+func (sender *DemoSender) SendWithID(ctx context.Context, message Message) (string, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return "", err
 	}
 	if err := ValidateMessage(message); err != nil {
-		return err
+		return "", err
 	}
 	sender.logger.Info("demo email (not sent)",
 		"to", message.To,
@@ -117,7 +150,7 @@ func (sender *DemoSender) Send(ctx context.Context, message Message) error {
 		sender.outbox = append([]DemoMessage(nil), sender.outbox[len(sender.outbox)-demoOutboxLimit:]...)
 	}
 	sender.mu.Unlock()
-	return nil
+	return "", nil
 }
 
 // Messages returns the captured mail, newest first.
@@ -165,18 +198,40 @@ type brevoRequest struct {
 		Email string `json:"email"`
 	} `json:"to"`
 	Subject     string `json:"subject"`
-	TextContent string `json:"textContent"`
+	TextContent string `json:"textContent,omitempty"`
+	HtmlContent string `json:"htmlContent,omitempty"`
+	ReplyTo     *struct {
+		Email string `json:"email"`
+	} `json:"replyTo,omitempty"`
+	Headers map[string]string `json:"headers,omitempty"`
 }
 
 func (sender *BrevoSender) Send(ctx context.Context, message Message) error {
+	_, err := sender.SendWithID(ctx, message)
+	return err
+}
+
+func (sender *BrevoSender) SendWithID(ctx context.Context, message Message) (string, error) {
 	if err := ValidateMessage(message); err != nil {
-		return err
+		return "", err
 	}
 	payload := brevoRequest{
 		Subject:     message.Subject,
 		TextContent: message.Text,
+		HtmlContent: message.HTML,
+	}
+	if message.HTML != "" {
+		payload.Headers = map[string]string{"X-Mailin-custom": "bizup-email-studio"}
+	}
+	if replyTo := strings.TrimSpace(message.ReplyTo); replyTo != "" {
+		payload.ReplyTo = &struct {
+			Email string `json:"email"`
+		}{Email: replyTo}
 	}
 	payload.Sender.Name = sender.fromName
+	if name := strings.TrimSpace(message.From); name != "" {
+		payload.Sender.Name = name
+	}
 	payload.Sender.Email = sender.from
 	payload.To = append(payload.To, struct {
 		Email string `json:"email"`
@@ -184,13 +239,13 @@ func (sender *BrevoSender) Send(ctx context.Context, message Message) error {
 
 	body, err := json.Marshal(payload)
 	if err != nil {
-		return fmt.Errorf("encode Brevo email: %w", err)
+		return "", fmt.Errorf("encode Brevo email: %w", err)
 	}
 	request, err := http.NewRequestWithContext(
 		ctx, http.MethodPost, sender.apiURL, bytes.NewReader(body),
 	)
 	if err != nil {
-		return fmt.Errorf("create Brevo email request: %w", err)
+		return "", fmt.Errorf("create Brevo email request: %w", err)
 	}
 	request.Header.Set("api-key", sender.apiKey)
 	request.Header.Set("Content-Type", "application/json")
@@ -198,17 +253,23 @@ func (sender *BrevoSender) Send(ctx context.Context, message Message) error {
 
 	response, err := sender.client.Do(request)
 	if err != nil {
-		return fmt.Errorf("send Brevo email: %w", err)
+		return "", fmt.Errorf("send Brevo email: %w", err)
 	}
 	defer response.Body.Close()
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
 		detail, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
 		if explanation := brevoErrorDetail(detail); explanation != "" {
-			return fmt.Errorf("send Brevo email: provider returned HTTP %d: %s", response.StatusCode, explanation)
+			return "", fmt.Errorf("send Brevo email: provider returned HTTP %d: %s", response.StatusCode, explanation)
 		}
-		return fmt.Errorf("send Brevo email: provider returned HTTP %d", response.StatusCode)
+		return "", fmt.Errorf("send Brevo email: provider returned HTTP %d", response.StatusCode)
 	}
-	return nil
+	var accepted struct {
+		MessageID string `json:"messageId"`
+	}
+	if err := json.NewDecoder(io.LimitReader(response.Body, 8192)).Decode(&accepted); err != nil {
+		return "", nil
+	}
+	return accepted.MessageID, nil
 }
 
 // brevoErrorDetail extracts the human-readable reason from a Brevo error body
@@ -235,7 +296,7 @@ func brevoErrorDetail(body []byte) string {
 func ValidateMessage(message Message) error {
 	if strings.TrimSpace(message.To) == "" ||
 		strings.TrimSpace(message.Subject) == "" ||
-		strings.TrimSpace(message.Text) == "" {
+		(strings.TrimSpace(message.Text) == "" && strings.TrimSpace(message.HTML) == "") {
 		return fmt.Errorf("email recipient, subject, and body are required")
 	}
 	return nil

@@ -56,7 +56,7 @@ func TestInboundMessageFlowBranchesOnReply(t *testing.T) {
 	}
 
 	notifier := &recordingNotifier{}
-	svc := NewService(NewRepository(db), NewDBDeps(db, notifier), slog.Default())
+	svc := NewService(NewRepository(db), nil, NewDBDeps(db, notifier), slog.Default())
 
 	graph := Graph{
 		Nodes: []GraphNode{

@@ -37,7 +37,7 @@ func TestRetryResumesAtFailedNodeAndDoesNotResend(t *testing.T) {
 
 	notifier := &failingNotifier{failOn: 2}
 	deps := NewDBDeps(db, notifier)
-	svc := NewService(NewRepository(db), deps, slog.Default())
+	svc := NewService(NewRepository(db), nil, deps, slog.Default())
 
 	graph := Graph{
 		Nodes: []GraphNode{

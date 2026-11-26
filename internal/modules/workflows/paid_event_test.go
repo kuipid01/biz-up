@@ -14,7 +14,7 @@ func TestPaidOrderEventAliasesProduceOneExecution(t *testing.T) {
 	businessID := uuid.New()
 	t.Cleanup(func() { cleanup(t, db, businessID) })
 
-	svc := NewService(NewRepository(db), NewDBDeps(db, nil), slog.Default())
+	svc := NewService(NewRepository(db), nil, NewDBDeps(db, nil), slog.Default())
 	graph := Graph{
 		Nodes: []GraphNode{
 			{ID: "t1", Type: "trigger_order_paid", Category: "trigger", Label: "Order paid"},

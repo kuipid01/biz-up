@@ -67,7 +67,7 @@ func TestWorkflowEndToEnd(t *testing.T) {
 	// assign a rider without it, so the test supplies a recording stub.
 	assigner := &stubDeliveryAssigner{}
 	deps.SetDeliveryAssigner(assigner)
-	svc := NewService(NewRepository(db), deps, slog.Default())
+	svc := NewService(NewRepository(db), nil, deps, slog.Default())
 
 	// ── Resources: one rider covering Lekki.
 	rider, err := svc.CreateRider(ctx, businessID, CreateRiderInput{

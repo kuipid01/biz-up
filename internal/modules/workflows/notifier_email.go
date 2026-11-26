@@ -37,10 +37,23 @@ func (n EmailNotifier) Send(ctx context.Context, businessID uuid.UUID, channel, 
 		Subject: emailSubject(text),
 		Text:    text,
 	}
-	if err := n.Sender.Send(ctx, message); err != nil {
+	messageID := ""
+	if sender, ok := n.Sender.(interface {
+		SendWithID(context.Context, email.Message) (string, error)
+	}); ok {
+		id, err := sender.SendWithID(ctx, message)
+		if err != nil {
+			return "", fmt.Errorf("send email: %w", err)
+		}
+		messageID = id
+	} else if err := n.Sender.Send(ctx, message); err != nil {
 		return "", fmt.Errorf("send email: %w", err)
 	}
-	messageID := "email-" + uuid.NewString()[:8]
+	if messageID == "" {
+		// Nothing was accepted by a provider (dry run or a sender without
+		// ids), so there is nothing to bill and no id to report.
+		return "", nil
+	}
 	if n.UsageHook != nil {
 		_ = n.UsageHook(ctx, businessID, messageID, time.Now().UTC())
 	}

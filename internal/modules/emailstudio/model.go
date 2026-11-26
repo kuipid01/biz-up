@@ -1,0 +1,171 @@
+package emailstudio
+
+import (
+	"time"
+
+	"github.com/google/uuid"
+	"gorm.io/gorm"
+
+	"github.com/kuipid01/bizup/internal/database/models"
+)
+
+// Template is a merchant-owned email design. Blocks are the source of truth;
+// compiled HTML is only ever produced by the renderer.
+type Template struct {
+	ID               uuid.UUID      `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
+	BusinessID       uuid.UUID      `gorm:"type:uuid;not null;index" json:"business_id"`
+	Name             string         `gorm:"type:varchar(160);not null" json:"name"`
+	Description      string         `gorm:"type:text;not null;default:''" json:"description"`
+	Category         string         `gorm:"type:varchar(40);not null;default:'general'" json:"category"`
+	EmailType        string         `gorm:"column:email_type;type:varchar(40);not null" json:"email_type"`
+	Status           string         `gorm:"type:varchar(16);not null;default:'draft'" json:"status"`
+	Blocks           models.JSONB   `gorm:"type:jsonb;not null;default:'[]'" json:"-"`
+	SchemaVersion    int            `gorm:"not null;default:1" json:"schema_version"`
+	PublishedVersion *int           `json:"published_version,omitempty"`
+	IsDefaultFor     *string        `gorm:"column:is_default_for;type:varchar(40)" json:"is_default_for,omitempty"`
+	SourceHTML       string         `gorm:"column:source_html;type:text;not null;default:''" json:"-"`
+	LibraryKey       *string        `gorm:"column:library_key;type:varchar(80)" json:"library_key,omitempty"`
+	ForkedFromID     *uuid.UUID     `gorm:"column:forked_from_id;type:uuid" json:"forked_from_id,omitempty"`
+	CreatedBy        *uuid.UUID     `gorm:"column:created_by;type:uuid" json:"created_by,omitempty"`
+	CreatedAt        time.Time      `gorm:"not null;default:now()" json:"created_at"`
+	UpdatedAt        time.Time      `gorm:"not null;default:now()" json:"updated_at"`
+	DeletedAt        gorm.DeletedAt `gorm:"index" json:"-"`
+}
+
+func (Template) TableName() string { return "email_templates" }
+
+// TemplateVersion is immutable once written. An automation always resolves the
+// published version, so editing a design cannot change what customers receive
+// until the merchant publishes again.
+type TemplateVersion struct {
+	ID            uuid.UUID    `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
+	TemplateID    uuid.UUID    `gorm:"type:uuid;not null;index" json:"template_id"`
+	BusinessID    uuid.UUID    `gorm:"type:uuid;not null;index" json:"business_id"`
+	Version       int          `gorm:"not null" json:"version"`
+	Blocks        models.JSONB `gorm:"type:jsonb;not null;default:'[]'" json:"-"`
+	CompiledHTML  string       `gorm:"column:compiled_html;type:text;not null;default:''" json:"-"`
+	Variables     models.JSONB `gorm:"type:jsonb;not null;default:'[]'" json:"-"`
+	SchemaVersion int          `gorm:"not null;default:1" json:"schema_version"`
+	CreatedBy     *uuid.UUID   `gorm:"column:created_by;type:uuid" json:"created_by,omitempty"`
+	CreatedAt     time.Time    `gorm:"not null;default:now()" json:"created_at"`
+}
+
+func (TemplateVersion) TableName() string { return "email_template_versions" }
+
+type TemplatePurchase struct {
+	ID           uuid.UUID  `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
+	BusinessID   uuid.UUID  `gorm:"type:uuid;not null;index" json:"business_id"`
+	LibraryKey   string     `gorm:"column:library_key;type:varchar(80);not null" json:"library_key"`
+	PurchasedBy  *uuid.UUID `gorm:"column:purchased_by;type:uuid" json:"purchased_by,omitempty"`
+	PriceMinor   int64      `gorm:"not null;default:0" json:"price_minor"`
+	Currency     string     `gorm:"type:varchar(3);not null;default:'NGN'" json:"currency"`
+	UsageEventID *uuid.UUID `gorm:"column:usage_event_id;type:uuid" json:"usage_event_id,omitempty"`
+	CreatedAt    time.Time  `gorm:"not null;default:now()" json:"created_at"`
+}
+
+func (TemplatePurchase) TableName() string { return "email_template_purchases" }
+
+type Settings struct {
+	BusinessID     uuid.UUID    `gorm:"type:uuid;primaryKey" json:"business_id"`
+	FromName       string       `gorm:"type:varchar(120);not null;default:''" json:"from_name"`
+	FromEmail      string       `gorm:"type:varchar(255);not null;default:''" json:"from_email"`
+	ReplyTo        string       `gorm:"type:varchar(255);not null;default:''" json:"reply_to"`
+	LogoURL        string       `gorm:"column:logo_url;type:text;not null;default:''" json:"logo_url"`
+	PrimaryColor   string       `gorm:"type:varchar(9);not null;default:'#0B7A3B'" json:"primary_color"`
+	AccentColor    string       `gorm:"column:accent_color;type:varchar(9);not null;default:'#0B7A3B'" json:"accent_color"`
+	FontFamily     string       `gorm:"type:varchar(40);not null;default:'sans'" json:"font_family"`
+	FooterAddress  string       `gorm:"column:footer_address;type:text;not null;default:''" json:"footer_address"`
+	SocialLinks    models.JSONB `gorm:"column:social_links;type:jsonb;not null;default:'{}'" json:"-"`
+	SenderVerified bool         `gorm:"not null;default:false" json:"sender_verified"`
+	CreatedAt      time.Time    `gorm:"not null;default:now()" json:"created_at"`
+	UpdatedAt      time.Time    `gorm:"not null;default:now()" json:"updated_at"`
+}
+
+func (Settings) TableName() string { return "business_email_settings" }
+
+type Automation struct {
+	ID           uuid.UUID    `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
+	BusinessID   uuid.UUID    `gorm:"type:uuid;not null;index" json:"business_id"`
+	EventKey     string       `gorm:"column:event_key;type:varchar(40);not null" json:"event_key"`
+	Enabled      bool         `gorm:"not null;default:false" json:"enabled"`
+	TemplateID   *uuid.UUID   `gorm:"column:template_id;type:uuid" json:"template_id,omitempty"`
+	Subject      string       `gorm:"type:varchar(200);not null;default:''" json:"subject"`
+	DelaySeconds int          `gorm:"not null;default:0" json:"delay_seconds"`
+	Conditions   models.JSONB `gorm:"type:jsonb;not null;default:'{}'" json:"-"`
+	CreatedAt    time.Time    `gorm:"not null;default:now()" json:"created_at"`
+	UpdatedAt    time.Time    `gorm:"not null;default:now()" json:"updated_at"`
+}
+
+func (Automation) TableName() string { return "email_automations" }
+
+type Send struct {
+	ID                uuid.UUID    `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
+	BusinessID        uuid.UUID    `gorm:"type:uuid;not null;index" json:"business_id"`
+	AutomationID      *uuid.UUID   `gorm:"column:automation_id;type:uuid" json:"automation_id,omitempty"`
+	TemplateID        *uuid.UUID   `gorm:"column:template_id;type:uuid" json:"template_id,omitempty"`
+	TemplateVersion   int          `gorm:"not null;default:0" json:"template_version"`
+	EventKey          string       `gorm:"column:event_key;type:varchar(40);not null;default:''" json:"event_key"`
+	EntityID          string       `gorm:"column:entity_id;type:varchar(80);not null;default:''" json:"entity_id"`
+	Category          string       `gorm:"type:varchar(16);not null;default:'transactional'" json:"category"`
+	Recipient         string       `gorm:"type:varchar(255);not null;default:''" json:"recipient"`
+	Subject           string       `gorm:"type:varchar(255);not null;default:''" json:"subject"`
+	Status            string       `gorm:"type:varchar(24);not null;default:'queued'" json:"status"`
+	Provider          string       `gorm:"type:varchar(20);not null;default:'brevo'" json:"provider"`
+	ProviderMessageID string       `gorm:"column:provider_message_id;type:varchar(255);not null;default:''" json:"provider_message_id"`
+	IdempotencyKey    string       `gorm:"column:idempotency_key;type:varchar(200);not null;uniqueIndex" json:"-"`
+	HTML              string       `gorm:"type:text;not null;default:''" json:"-"`
+	Variables         models.JSONB `gorm:"type:jsonb;not null;default:'{}'" json:"-"`
+	Error             string       `gorm:"type:text;not null;default:''" json:"error"`
+	DryRun            bool         `gorm:"column:dry_run;not null;default:false" json:"dry_run"`
+	QueuedAt          time.Time    `gorm:"not null;default:now()" json:"queued_at"`
+	AcceptedAt        *time.Time   `json:"accepted_at,omitempty"`
+	DeliveredAt       *time.Time   `json:"delivered_at,omitempty"`
+	FailedAt          *time.Time   `json:"failed_at,omitempty"`
+	CreatedAt         time.Time    `gorm:"not null;default:now()" json:"created_at"`
+}
+
+func (Send) TableName() string { return "email_sends" }
+
+type ProviderEvent struct {
+	ID              uuid.UUID    `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
+	SendID          *uuid.UUID   `gorm:"column:send_id;type:uuid" json:"send_id,omitempty"`
+	BusinessID      *uuid.UUID   `gorm:"column:business_id;type:uuid" json:"business_id,omitempty"`
+	Provider        string       `gorm:"type:varchar(20);not null" json:"provider"`
+	ProviderEventID string       `gorm:"column:provider_event_id;type:varchar(180);not null" json:"provider_event_id"`
+	EventType       string       `gorm:"column:event_type;type:varchar(40);not null" json:"event_type"`
+	Payload         models.JSONB `gorm:"type:jsonb;not null;default:'{}'" json:"-"`
+	ReceivedAt      time.Time    `gorm:"not null;default:now()" json:"received_at"`
+}
+
+func (ProviderEvent) TableName() string { return "email_provider_events" }
+
+// OrderEmailContext is everything a transactional email needs, assembled from
+// the order, its items, the customer and (when present) the shipment.
+type OrderEmailContext struct {
+	OrderID        uuid.UUID
+	OrderNumber    string
+	Currency       string
+	Subtotal       int64
+	Discount       int64
+	DeliveryFee    int64
+	Total          int64
+	PaymentStatus  string
+	OrderStatus    string
+	CreatedAt      time.Time
+	CustomerFirst  string
+	CustomerLast   string
+	CustomerEmail  string
+	CustomerPhone  string
+	Items          []OrderItemEmail
+	Carrier        string
+	TrackingNumber string
+	TrackingURL    string
+}
+
+type OrderItemEmail struct {
+	Name      string
+	Variant   string
+	Quantity  int
+	UnitPrice int64
+	Total     int64
+}

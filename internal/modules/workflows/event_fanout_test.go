@@ -23,7 +23,7 @@ func TestOneEventCreatesDistinctExecutionPerWorkflow(t *testing.T) {
 	businessID := uuid.New()
 	t.Cleanup(func() { cleanup(t, db, businessID) })
 
-	svc := NewService(NewRepository(db), NewDBDeps(db, nil), slog.Default())
+	svc := NewService(NewRepository(db), nil, NewDBDeps(db, nil), slog.Default())
 
 	for _, name := range []string{"Fan-out A", "Fan-out B"} {
 		graph := Graph{

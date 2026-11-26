@@ -23,15 +23,20 @@ func (s *Service) RecordWorkflowExecution(ctx context.Context, businessID, execu
 	return err
 }
 
-// RecordEmailDelivery bills a successfully delivered email. Provider cost is
-// read from the admin-published allocation rate card, never hardcoded.
+// RecordEmailDelivery bills a successfully delivered email. Email is a flat-fee
+// service: the merchant pays the configured "email_delivery" fixed rule, so no
+// provider cost is passed through and no provider rate card is needed. (Without
+// an explicit cost, RecordUsage would demand one and refuse to bill a freshly
+// migrated workspace at all.)
 func (s *Service) RecordEmailDelivery(ctx context.Context, businessID uuid.UUID, provider, providerMessageID string, occurredAt time.Time) error {
 	if providerMessageID == "" {
 		return fmt.Errorf("email provider message ID is required for billing")
 	}
+	zero := int64(0)
 	_, err := s.RecordUsage(ctx, UsageInput{
 		BusinessID: businessID, ServiceKey: DefaultServiceEmail, Provider: provider,
 		ProviderReference: providerMessageID, Quantity: 1, Unit: "email",
+		ProviderCostNanos: &zero, ProviderCurrency: s.cfg.Currency,
 		IdempotencyKey:    "email_" + providerMessageID,
 		RelatedEntityType: "email_delivery", RelatedEntityID: providerMessageID,
 		OccurredAt: occurredAt,

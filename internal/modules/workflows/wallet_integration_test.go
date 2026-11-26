@@ -74,7 +74,7 @@ func TestDeliveryBookingRequiresAndChargesWallet(t *testing.T) {
 		t.Fatalf("settle funding: %v", err)
 	}
 
-	booking, err := deps.BookDelivery(ctx, businessID, quote)
+	booking, err := deps.BookDelivery(ctx, businessID, "", quote)
 	if err != nil {
 		t.Fatalf("book with funds: %v", err)
 	}

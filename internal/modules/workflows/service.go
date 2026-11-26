@@ -33,6 +33,17 @@ type Service struct {
 	// publicBaseURL is the origin carriers reach this server on; delivery
 	// webhook URLs are derived from it.
 	publicBaseURL string
+
+	// eventObserver sees every processed outbox event exactly once. Email
+	// Studio subscribes to it so email automations share this dispatcher
+	// instead of adding a second consumer that could race it.
+	eventObserver func(ctx context.Context, businessID uuid.UUID, eventType string, data map[string]any)
+}
+
+// SetEventObserver registers a side consumer that observes processed events.
+// It must not block: it is called inside the dispatcher loop.
+func (s *Service) SetEventObserver(observer func(ctx context.Context, businessID uuid.UUID, eventType string, data map[string]any)) {
+	s.eventObserver = observer
 }
 
 // SetExecutionUsageHook lets billing charge one successful execution per
@@ -932,6 +943,9 @@ func (s *Service) processEvent(ctx context.Context, event *Event) (eventOutcome,
 		if from := stringValue(message["from"]); from != "" {
 			execCtx["customer_phone"] = from
 		}
+	}
+	if s.eventObserver != nil {
+		s.eventObserver(ctx, event.BusinessID, event.EventType, execCtx)
 	}
 	raw, _ := json.Marshal(execCtx)
 	traceID := event.TraceID

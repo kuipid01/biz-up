@@ -29,6 +29,7 @@ import (
 	"github.com/kuipid01/bizup/internal/modules/conversations"
 	"github.com/kuipid01/bizup/internal/modules/customers"
 	"github.com/kuipid01/bizup/internal/modules/deliveries"
+	"github.com/kuipid01/bizup/internal/modules/emailstudio"
 	"github.com/kuipid01/bizup/internal/modules/integrations/whatsapp"
 	"github.com/kuipid01/bizup/internal/modules/orders"
 	pricinghandler "github.com/kuipid01/bizup/internal/modules/pricing/handler"
@@ -415,10 +416,42 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 	workflows.RegisterRoutes(protectedCatalogue, workflowHandler)
 	workflows.RegisterShippingRoutes(protectedCatalogue, workflowHandler)
 	workflows.RegisterDeliveryWebhookRoutes(api, workflowHandler)
+
+	storeBaseURL := ""
+	if len(cfg.CORSAllowedOrigins) > 0 {
+		storeBaseURL = cfg.CORSAllowedOrigins[0]
+	}
+	emailStudio := emailstudio.NewService(
+		emailstudio.NewRepository(db),
+		mailSender,
+		billingService,
+		logger.With("module", "emailstudio"),
+		emailstudio.Config{
+			Provider:        cfg.MailProvider,
+			Live:            cfg.MailSendLive,
+			DefaultFrom:     cfg.MailFrom,
+			DefaultFromName: cfg.MailFromName,
+			StoreBaseURL:    storeBaseURL,
+		},
+	)
+	emailStudio.SetUserEmailResolver(func(ctx context.Context, userID uuid.UUID) (string, error) {
+		user, err := users.ByID(ctx, userID)
+		if err != nil {
+			return "", err
+		}
+		return user.Email, nil
+	})
+	emailstudio.RegisterRoutes(protectedCatalogue, emailstudio.NewHandler(emailStudio))
+	// Email automations ride the existing outbox dispatcher; they never add a
+	// second consumer that could compete for the same event.
+	workflowService.SetEventObserver(emailStudio.HandleEvent)
 	orderService.SetLogger(logger.With("module", "orders"))
 	orderService.SetEventSink(workflowService)
 	dispatcherCtx, stopDispatcher := context.WithCancel(context.Background())
 	workflowService.StartDispatcher(dispatcherCtx, 2*time.Second)
+	// Email delivery runs on its own workers: a slow provider cannot hold up
+	// the workflow dispatcher that produced the event.
+	emailStudio.Start(dispatcherCtx)
 	app.Hooks().OnPreShutdown(func() error {
 		stopDispatcher()
 		return nil
@@ -531,7 +564,7 @@ func businessPermissionForRoute(method, path string) string {
 			return "support:read"
 		}
 		return "support:write"
-	case "automations", "workflows":
+	case "automations", "workflows", "emails":
 		return "channels:manage"
 	case "billing", "payments", "wallet", "subscriptions":
 		if read {
