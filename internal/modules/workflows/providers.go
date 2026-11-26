@@ -181,6 +181,10 @@ type ProviderSetup struct {
 	// parcels call failed and returned none.
 	ParcelMode bool   `json:"parcel_mode,omitempty"`
 	Warning    string `json:"warning,omitempty"`
+	// WebhookURL is the callback the carrier account must send status updates
+	// to. Shipbubble has no subscription API, so the merchant pastes this into
+	// the carrier dashboard.
+	WebhookURL string `json:"webhook_url,omitempty"`
 }
 
 func joinAddressParts(parts ...string) string {
@@ -967,6 +971,36 @@ func (a *terminalAfricaAdapter) do(ctx context.Context, method, path string, bod
 		}
 	}
 	return nil
+}
+
+// CreateWebhook registers a callback URL on the Terminal Africa account. It is
+// the only one of the two carriers with a subscription API; Shipbubble's URL is
+// configured in its dashboard.
+func (a *terminalAfricaAdapter) CreateWebhook(ctx context.Context, webhookURL string, live bool, events []string) (string, error) {
+	if err := a.cfg.validateBooking(); err != nil {
+		return "", err
+	}
+	webhookURL = strings.TrimSpace(webhookURL)
+	if webhookURL == "" {
+		return "", fmt.Errorf("a webhook url is required")
+	}
+	if len(events) == 0 {
+		return "", fmt.Errorf("at least one webhook event is required")
+	}
+	payload := map[string]any{
+		"name":   "BizUp shipment updates",
+		"active": true,
+		"events": events,
+		"live":   live,
+		"url":    webhookURL,
+	}
+	var out struct {
+		WebhookID string `json:"webhook_id"`
+	}
+	if err := a.do(ctx, http.MethodPost, "/webhooks", payload, &out); err != nil {
+		return "", err
+	}
+	return out.WebhookID, nil
 }
 
 func (a *terminalAfricaAdapter) Discover(ctx context.Context) (ProviderSetup, error) {

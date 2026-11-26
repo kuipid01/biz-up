@@ -3,6 +3,7 @@ package workflows
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -48,6 +49,92 @@ type batchSummary struct {
 	NoMatch   int
 	Duplicate int
 	Duration  time.Duration
+}
+
+// The helpers below build the nested objects every workflow record uses.
+// Identifiers live with the entity they describe instead of being flattened
+// into one long key/value line. A group is never named "event" because the
+// stable machine-readable event name occupies that top-level field.
+
+func workflowGroup(id, name string, extra ...any) slog.Attr {
+	attrs := make([]any, 0, 4+len(extra))
+	if id != "" {
+		attrs = append(attrs, "id", id)
+	}
+	if name != "" {
+		attrs = append(attrs, "name", name)
+	}
+	attrs = append(attrs, extra...)
+	return slog.Group("workflow", attrs...)
+}
+
+func triggerGroup(eventType, source string, matched bool, extra ...any) slog.Attr {
+	attrs := make([]any, 0, 4+len(extra))
+	if eventType != "" {
+		attrs = append(attrs, "type", eventType)
+	}
+	if source != "" {
+		attrs = append(attrs, "source", source)
+	}
+	attrs = append(attrs, "matched", matched)
+	attrs = append(attrs, extra...)
+	return slog.Group("trigger", attrs...)
+}
+
+func nodeGroup(id, nodeType string, extra ...any) slog.Attr {
+	attrs := make([]any, 0, 3+len(extra))
+	if id != "" {
+		attrs = append(attrs, "id", id)
+	}
+	if nodeType != "" {
+		attrs = append(attrs, "type", nodeType)
+	}
+	attrs = append(attrs, extra...)
+	return slog.Group("node", attrs...)
+}
+
+func actionGroup(id, actionType, channel string, extra ...any) slog.Attr {
+	attrs := make([]any, 0, 3+len(extra))
+	if id != "" {
+		attrs = append(attrs, "id", id)
+	}
+	if actionType != "" {
+		attrs = append(attrs, "type", actionType)
+	}
+	if channel != "" {
+		attrs = append(attrs, "channel", channel)
+	}
+	attrs = append(attrs, extra...)
+	return slog.Group("action", attrs...)
+}
+
+func decisionGroup(result, reason string, extra ...any) slog.Attr {
+	attrs := make([]any, 0, 2+len(extra))
+	if result != "" {
+		attrs = append(attrs, "result", result)
+	}
+	if reason != "" {
+		attrs = append(attrs, "reason", reason)
+	}
+	attrs = append(attrs, extra...)
+	return slog.Group("decision", attrs...)
+}
+
+// errorGroup keeps a failure together: code, readable message and whether a
+// retry could help. The message is redacted before it reaches the log.
+func errorGroup(code, message string, retryable bool) slog.Attr {
+	if code == "" {
+		code = "execution_error"
+	}
+	return slog.Group("error",
+		"code", code,
+		"message", observability.RedactText(message),
+		"retryable", retryable,
+	)
+}
+
+func timingGroup(d time.Duration) slog.Attr {
+	return slog.Group("timing", "duration_ms", d.Milliseconds())
 }
 
 // eventSource maps an event type to the module that produced it.
@@ -157,7 +244,7 @@ func actionFailure(err error) (code string, retryable bool) {
 		code = executionErr.Code
 	}
 	switch code {
-	case "NO_RECIPIENT", "UNSUPPORTED_NODE", "ORDER_REQUIRED",
+	case "NO_RECIPIENT", "RECIPIENT_NOT_EMAIL", "UNSUPPORTED_NODE", "ORDER_REQUIRED",
 		"NO_MATCHING_TRIGGER", "MISSING_TRIGGER", "RESUME_NODE_MISSING",
 		"RESUME_NODE_COMPLETED", "NOT_CONFIGURED":
 		return code, false

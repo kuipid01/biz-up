@@ -65,17 +65,18 @@ func TestRunGraphLogsCorrelatedStepsAndMasksContacts(t *testing.T) {
 
 	output := buffer.String()
 	for _, want := range []string{
-		"step started",
-		"step completed",
-		"step_number=1",
-		"step_number=2",
-		"step_id=n1",
-		"action_type=action_send_whatsapp",
-		"execution_id=" + executionID,
-		"trace_id=" + traceID,
-		"action completed",
-		"provider_message_id=msg-1",
-		"data_references",
+		`"event": "workflow.node.started"`,
+		`"event": "workflow.node.completed"`,
+		`"index": 1`,
+		`"index": 2`,
+		`"id": "n1"`,
+		`"type": "action_send_whatsapp"`,
+		`"execution_id": "` + executionID + `"`,
+		`"trace_id": "` + traceID + `"`,
+		`"event": "action.completed"`,
+		`"provider_message_id": "msg-1"`,
+		`"references"`,
+		"\n  \"node\": {",
 	} {
 		if !strings.Contains(output, want) {
 			t.Fatalf("log missing %q:\n%s", want, output)
@@ -108,11 +109,11 @@ func TestRunBatchKeepsConcurrentEventCorrelation(t *testing.T) {
 		t.Fatalf("summary = %+v", summary)
 	}
 	for _, event := range events {
-		if !strings.Contains(buffer.String(), "event_id="+event.ID.String()) {
+		if !strings.Contains(buffer.String(), `"event_id": "`+event.ID.String()+`"`) {
 			t.Fatalf("event %s missing its correlation in logs:\n%s", event.ID, buffer.String())
 		}
 	}
-	if !strings.Contains(buffer.String(), "batch_id=batch-test") {
+	if !strings.Contains(buffer.String(), `"batch_id": "batch-test"`) {
 		t.Fatalf("batch id missing from worker logs:\n%s", buffer.String())
 	}
 }

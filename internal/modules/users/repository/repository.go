@@ -184,3 +184,45 @@ func (repository *Repository) FindOrCreateGoogle(
 	}
 	return &user, nil
 }
+
+func (repository *Repository) GetUserFromBusinessId(
+	ctx context.Context,
+	businessID uuid.UUID,
+) (*models.User, error) {
+	var user models.User
+
+	err := repository.db.WithContext(ctx).
+		Model(&models.User{}).
+		Joins(`
+            JOIN business_members
+                ON business_members.user_id = users.id
+        `).
+		Where(
+			"business_members.business_id = ?",
+			businessID,
+		).
+		Where(
+			"business_members.role = ?",
+			models.BusinessRoleOwner,
+		).
+		Where(
+			"business_members.status = ?",
+			models.MembershipStatusActive,
+		).
+		First(&user).Error
+
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, apperrors.NotFound(
+				fmt.Errorf("business owner not found"),
+			)
+		}
+
+		return nil, fmt.Errorf(
+			"find business owner by business ID: %w",
+			err,
+		)
+	}
+
+	return &user, nil
+}

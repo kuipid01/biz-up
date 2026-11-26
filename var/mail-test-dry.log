@@ -1,0 +1,487 @@
+{
+  "time": "12:20:24.581",
+  "level": "INFO",
+  "source": "routes.go:145",
+  "message": "media uploads configured",
+  "env": "development",
+  "provider": "cloudinary"
+}
+{
+  "time": "12:20:24.582",
+  "level": "INFO",
+  "source": "routes.go:187",
+  "message": "AI product draft provider configured",
+  "env": "development",
+  "provider": "gemini",
+  "model": "gemini-3.8-flash"
+}
+{
+  "time": "12:20:24.694",
+  "level": "INFO",
+  "source": "routes.go:279",
+  "message": "meta whatsapp not configured",
+  "env": "development",
+  "hint": "set META_WHATSAPP_TOKEN and META_WHATSAPP_PHONE_NUMBER_ID to attach a Meta test number"
+}
+{
+  "time": "12:20:24.694",
+  "level": "INFO",
+  "source": "routes.go:283",
+  "message": "meta whatsapp webhook ready",
+  "env": "development",
+  "path": "/api/v1/integrations/whatsapp/webhook/meta",
+  "verify_token_configured": true,
+  "app_secret_configured": true,
+  "public_base_url": "https://repave-oblivious-snowdrift.ngrok-free.dev"
+}
+{
+  "time": "12:20:24.698",
+  "level": "INFO",
+  "source": "routes.go:382",
+  "message": "wallet routes registered",
+  "env": "development",
+  "payments_configured": true,
+  "intent_ttl": "24h0m0s",
+  "janitor_interval": "15m0s"
+}
+{
+  "time": "12:20:24.699",
+  "level": "INFO",
+  "source": "routes.go:418",
+  "message": "workflow engine routes registered",
+  "env": "development"
+}
+{
+  "time": "12:20:24.700",
+  "level": "WARN",
+  "source": "routes.go:664",
+  "message": "development WhatsApp inbound simulator exposed",
+  "env": "development",
+  "path": "/dev/whatsapp/inbound"
+}
+{
+  "time": "12:20:24.700",
+  "level": "INFO",
+  "source": "routes.go:473",
+  "message": "authentication and business routes registered",
+  "env": "development"
+}
+{
+  "time": "12:20:24.701",
+  "level": "INFO",
+  "source": "server.go:40",
+  "message": "HTTP server initialized",
+  "env": "development",
+  "app": "BizUp",
+  "environment": "development"
+}
+{
+  "time": "12:20:24.701",
+  "level": "INFO",
+  "source": "main.go:69",
+  "message": "starting HTTP server",
+  "env": "development",
+  "module": "server",
+  "port": 8081,
+  "environment": "development",
+  "log_level": "debug",
+  "log_payloads": ""
+}
+
+    _______ __
+   / ____(_) /_  ___  _____
+  / /_  / / __ \/ _ \/ ___/
+ / __/ / / /_/ /  __/ /
+/_/   /_/_.___/\___/_/          v3.6.1
+--------------------------------------------------
+INFO Server started on: 	http://127.0.0.1:8081 (bound on host 0.0.0.0 and port 8081)
+INFO Application name: 		BizUp
+INFO Total handlers: 		444
+INFO Prefork: 			Disabled
+INFO PID: 			8175
+INFO Total process count: 	1
+
+{
+  "time": "12:20:26.955",
+  "level": "WARN",
+  "source": "gorm.go:83",
+  "message": "slow database query",
+  "env": "development",
+  "module": "workflows",
+  "module": "database",
+  "duration_ms": 229,
+  "slow_threshold_ms": 200,
+  "rows_affected": 0
+}
+{
+  "time": "12:20:33.428",
+  "level": "WARN",
+  "source": "request_logger.go:73",
+  "message": "HTTP request completed with error",
+  "env": "development",
+  "module": "http",
+  "request_id": "NhFhukqF0qgXQ7Yn3IASgwcjWI3QNVvAHz5aKuy677c",
+  "trace_id": "NhFhukqF0qgXQ7Yn3IASgwcjWI3QNVvAHz5aKuy677c",
+  "method": "POST",
+  "route": "/api/v1/auth/register",
+  "path": "/api/v1/auth/register",
+  "status": 400,
+  "duration_ms": 1,
+  "error_class": "client_error"
+}
+{
+  "time": "12:20:35.704",
+  "level": "INFO",
+  "source": "service.go:486",
+  "message": "email verification code (development only)",
+  "env": "development",
+  "to": "kuipid01+bizup-dry@gmail.com",
+  "purpose": "verify_email",
+  "code": "672399"
+}
+{
+  "time": "12:20:35.705",
+  "level": "INFO",
+  "source": "email.go:62",
+  "message": "email (MAIL_SEND_LIVE=false, not sent)",
+  "env": "development",
+  "to": "kuipid01+bizup-dry@gmail.com",
+  "subject": "Verify your BizUp email",
+  "text": "Use this code to verify your email address: 672399\n\nThis code expires in 10 minutes. If you did not request this, you can ignore this email."
+}
+{
+  "time": "12:20:35.706",
+  "level": "INFO",
+  "source": "request_logger.go:79",
+  "message": "HTTP request completed",
+  "env": "development",
+  "module": "http",
+  "request_id": "wiOjGW0vTsu2rb-BBc6J7qudc1TL06QBcb6sHyHxm5s",
+  "trace_id": "wiOjGW0vTsu2rb-BBc6J7qudc1TL06QBcb6sHyHxm5s",
+  "method": "POST",
+  "route": "/api/v1/auth/register",
+  "path": "/api/v1/auth/register",
+  "status": 201,
+  "duration_ms": 2185
+}
+{
+  "time": "12:20:42.021",
+  "level": "WARN",
+  "source": "gorm.go:83",
+  "message": "slow database query",
+  "env": "development",
+  "module": "workflows",
+  "module": "database",
+  "duration_ms": 672,
+  "slow_threshold_ms": 200,
+  "rows_affected": 0
+}
+{
+  "time": "12:20:45.514",
+  "level": "WARN",
+  "source": "gorm.go:83",
+  "message": "slow database query",
+  "env": "development",
+  "module": "workflows",
+  "module": "database",
+  "duration_ms": 368,
+  "slow_threshold_ms": 200,
+  "rows_affected": 0
+}
+{
+  "time": "12:20:45.859",
+  "level": "WARN",
+  "source": "gorm.go:83",
+  "message": "slow database query",
+  "env": "development",
+  "module": "http",
+  "request_id": "JXE357GeDkR6-xfE-eAQFbGeGzZkn7CJxB5xXi1NhfY",
+  "trace_id": "JXE357GeDkR6-xfE-eAQFbGeGzZkn7CJxB5xXi1NhfY",
+  "module": "database",
+  "duration_ms": 4646,
+  "slow_threshold_ms": 200,
+  "rows_affected": 1
+}
+{
+  "time": "12:20:45.860",
+  "level": "INFO",
+  "source": "request_logger.go:79",
+  "message": "HTTP request completed",
+  "env": "development",
+  "module": "http",
+  "request_id": "JXE357GeDkR6-xfE-eAQFbGeGzZkn7CJxB5xXi1NhfY",
+  "trace_id": "JXE357GeDkR6-xfE-eAQFbGeGzZkn7CJxB5xXi1NhfY",
+  "method": "POST",
+  "route": "/api/v1/auth/login",
+  "path": "/api/v1/auth/login",
+  "status": 200,
+  "duration_ms": 8503
+}
+{
+  "time": "12:20:46.093",
+  "level": "WARN",
+  "source": "gorm.go:83",
+  "message": "slow database query",
+  "env": "development",
+  "module": "http",
+  "request_id": "OrTi2cGxLCGC2jlTYwOuFLehKacaQccnyJQkg9XC4tw",
+  "trace_id": "OrTi2cGxLCGC2jlTYwOuFLehKacaQccnyJQkg9XC4tw",
+  "module": "database",
+  "duration_ms": 222,
+  "slow_threshold_ms": 200,
+  "rows_affected": 1
+}
+{
+  "time": "12:20:46.515",
+  "level": "WARN",
+  "source": "gorm.go:83",
+  "message": "slow database query",
+  "env": "development",
+  "module": "http",
+  "request_id": "OrTi2cGxLCGC2jlTYwOuFLehKacaQccnyJQkg9XC4tw",
+  "trace_id": "OrTi2cGxLCGC2jlTYwOuFLehKacaQccnyJQkg9XC4tw",
+  "module": "database",
+  "duration_ms": 356,
+  "slow_threshold_ms": 200,
+  "rows_affected": 1
+}
+{
+  "time": "12:20:46.516",
+  "level": "DEBUG",
+  "source": "request_logger.go:77",
+  "message": "HTTP request completed",
+  "env": "development",
+  "module": "http",
+  "request_id": "OrTi2cGxLCGC2jlTYwOuFLehKacaQccnyJQkg9XC4tw",
+  "trace_id": "OrTi2cGxLCGC2jlTYwOuFLehKacaQccnyJQkg9XC4tw",
+  "method": "GET",
+  "route": "/api/v1/businesses/",
+  "path": "/api/v1/businesses",
+  "status": 200,
+  "duration_ms": 646
+}
+{
+  "time": "12:20:47.228",
+  "level": "WARN",
+  "source": "gorm.go:83",
+  "message": "slow database query",
+  "env": "development",
+  "module": "http",
+  "request_id": "k0PrMdVIBcVHjiwFBKETJHpOmTsX4FD4Qlm8kT83vJg",
+  "trace_id": "k0PrMdVIBcVHjiwFBKETJHpOmTsX4FD4Qlm8kT83vJg",
+  "module": "database",
+  "duration_ms": 612,
+  "slow_threshold_ms": 200,
+  "rows_affected": 1
+}
+{
+  "time": "12:20:47.228",
+  "level": "INFO",
+  "source": "service.go:81",
+  "message": "order lifecycle event emitted",
+  "env": "development",
+  "module": "http",
+  "request_id": "k0PrMdVIBcVHjiwFBKETJHpOmTsX4FD4Qlm8kT83vJg",
+  "trace_id": "k0PrMdVIBcVHjiwFBKETJHpOmTsX4FD4Qlm8kT83vJg",
+  "module": "orders",
+  "business_id": "142849a7-ee43-4d88-9c91-ccc5e07f5b77",
+  "event_type": "order.created",
+  "order_id": "bdc96fea-7027-4e6a-a531-2ac4ca51dfcf",
+  "order_number": "ORD-20261125-7722",
+  "total_minor": 125000,
+  "payment_status": "pending",
+  "order_status": "pending"
+}
+{
+  "time": "12:20:47.229",
+  "level": "INFO",
+  "source": "resources.go:279",
+  "message": "Order event received by the workflow engine",
+  "env": "development",
+  "module": "http",
+  "request_id": "k0PrMdVIBcVHjiwFBKETJHpOmTsX4FD4Qlm8kT83vJg",
+  "trace_id": "k0PrMdVIBcVHjiwFBKETJHpOmTsX4FD4Qlm8kT83vJg",
+  "service": "workflows",
+  "trigger": {
+    "type": "order.created",
+    "source": "orders",
+    "dedupe_key": "142849a7-ee43-4d88-9c91-ccc5e07f5b77:bdc96fea-7027-4e6a-a531-2ac4ca51dfcf:order.created",
+    "business_id": "142849a7-ee43-4d88-9c91-ccc5e07f5b77"
+  },
+  "event": "event.emit.requested"
+}
+{
+  "time": "12:20:47.229",
+  "level": "INFO",
+  "source": "service.go:583",
+  "message": "Automation event received",
+  "env": "development",
+  "module": "workflows",
+  "request_id": "k0PrMdVIBcVHjiwFBKETJHpOmTsX4FD4Qlm8kT83vJg",
+  "trace_id": "k0PrMdVIBcVHjiwFBKETJHpOmTsX4FD4Qlm8kT83vJg",
+  "service": "workflows",
+  "trigger": {
+    "type": "order.created",
+    "source": "orders",
+    "dedupe_key": "142849a7-ee43-4d88-9c91-ccc5e07f5b77:bdc96fea-7027-4e6a-a531-2ac4ca51dfcf:order.created",
+    "business_id": "142849a7-ee43-4d88-9c91-ccc5e07f5b77"
+  },
+  "event": "event.received",
+  "event_created_at": "2026-11-25T11:20:47.22983Z",
+  "entity_id": "bdc96fea-7027-4e6a-a531-2ac4ca51dfcf",
+  "payload": {
+    "order": {
+      "business_id": "142849a7-ee43-4d88-9c91-ccc5e07f5b77",
+      "currency": "NGN",
+      "customer_id": "9492253c-c22a-4fe7-af47-0c34cee99e29",
+      "discount": 0,
+      "fulfillment_status": "unfulfilled",
+      "id": "bdc96fea-7027-4e6a-a531-2ac4ca51dfcf",
+      "item_count": 1,
+      "order_number": "ORD-20261125-7722",
+      "order_status": "pending",
+      "payment_status": "pending",
+      "source": "manual",
+      "subtotal_minor": 125000,
+      "total_minor": 125000
+    }
+  }
+}
+{
+  "time": "12:20:47.448",
+  "level": "WARN",
+  "source": "gorm.go:83",
+  "message": "slow database query",
+  "env": "development",
+  "module": "workflows",
+  "request_id": "k0PrMdVIBcVHjiwFBKETJHpOmTsX4FD4Qlm8kT83vJg",
+  "trace_id": "k0PrMdVIBcVHjiwFBKETJHpOmTsX4FD4Qlm8kT83vJg",
+  "module": "database",
+  "duration_ms": 216,
+  "slow_threshold_ms": 200,
+  "rows_affected": 1
+}
+{
+  "time": "12:20:47.449",
+  "level": "INFO",
+  "source": "service.go:617",
+  "message": "Automation event persisted",
+  "env": "development",
+  "module": "workflows",
+  "request_id": "k0PrMdVIBcVHjiwFBKETJHpOmTsX4FD4Qlm8kT83vJg",
+  "trace_id": "k0PrMdVIBcVHjiwFBKETJHpOmTsX4FD4Qlm8kT83vJg",
+  "service": "workflows",
+  "trigger": {
+    "type": "order.created",
+    "source": "orders",
+    "dedupe_key": "142849a7-ee43-4d88-9c91-ccc5e07f5b77:bdc96fea-7027-4e6a-a531-2ac4ca51dfcf:order.created",
+    "business_id": "142849a7-ee43-4d88-9c91-ccc5e07f5b77"
+  },
+  "event": "event.persisted",
+  "event_id": "800d193c-6fe5-40c4-a68b-68ec1366338a",
+  "status": "pending",
+  "persistence": "automation_events",
+  "timing": {
+    "duration_ms": 217
+  }
+}
+{
+  "time": "12:20:47.450",
+  "level": "INFO",
+  "source": "request_logger.go:79",
+  "message": "HTTP request completed",
+  "env": "development",
+  "module": "http",
+  "request_id": "k0PrMdVIBcVHjiwFBKETJHpOmTsX4FD4Qlm8kT83vJg",
+  "trace_id": "k0PrMdVIBcVHjiwFBKETJHpOmTsX4FD4Qlm8kT83vJg",
+  "method": "POST",
+  "route": "/api/v1/businesses/:businessID/orders",
+  "path": "/api/v1/businesses/142849a7-ee43-4d88-9c91-ccc5e07f5b77/orders",
+  "status": 201,
+  "duration_ms": 926,
+  "business_id": "142849a7-ee43-4d88-9c91-ccc5e07f5b77"
+}
+{
+  "time": "12:20:56.506",
+  "level": "WARN",
+  "source": "gorm.go:83",
+  "message": "slow database query",
+  "env": "development",
+  "module": "http",
+  "request_id": "uj3A2TQXHFcP-3JrvbDcVgjpaFgLD-EHshXKxa-PyP0",
+  "trace_id": "uj3A2TQXHFcP-3JrvbDcVgjpaFgLD-EHshXKxa-PyP0",
+  "module": "database",
+  "duration_ms": 229,
+  "slow_threshold_ms": 200,
+  "rows_affected": 1
+}
+{
+  "time": "12:20:57.183",
+  "level": "WARN",
+  "source": "gorm.go:83",
+  "message": "slow database query",
+  "env": "development",
+  "module": "workflows",
+  "module": "database",
+  "duration_ms": 322,
+  "slow_threshold_ms": 200,
+  "rows_affected": 0
+}
+{
+  "time": "12:20:57.257",
+  "level": "WARN",
+  "source": "gorm.go:83",
+  "message": "slow database query",
+  "env": "development",
+  "module": "http",
+  "request_id": "uj3A2TQXHFcP-3JrvbDcVgjpaFgLD-EHshXKxa-PyP0",
+  "trace_id": "uj3A2TQXHFcP-3JrvbDcVgjpaFgLD-EHshXKxa-PyP0",
+  "module": "database",
+  "duration_ms": 491,
+  "slow_threshold_ms": 200,
+  "rows_affected": 1
+}
+{
+  "time": "12:20:57.916",
+  "level": "WARN",
+  "source": "gorm.go:83",
+  "message": "slow database query",
+  "env": "development",
+  "module": "http",
+  "request_id": "uj3A2TQXHFcP-3JrvbDcVgjpaFgLD-EHshXKxa-PyP0",
+  "trace_id": "uj3A2TQXHFcP-3JrvbDcVgjpaFgLD-EHshXKxa-PyP0",
+  "module": "database",
+  "duration_ms": 657,
+  "slow_threshold_ms": 200,
+  "rows_affected": 1
+}
+{
+  "time": "12:20:58.281",
+  "level": "WARN",
+  "source": "gorm.go:83",
+  "message": "slow database query",
+  "env": "development",
+  "module": "http",
+  "request_id": "uj3A2TQXHFcP-3JrvbDcVgjpaFgLD-EHshXKxa-PyP0",
+  "trace_id": "uj3A2TQXHFcP-3JrvbDcVgjpaFgLD-EHshXKxa-PyP0",
+  "module": "database",
+  "duration_ms": 207,
+  "slow_threshold_ms": 200,
+  "rows_affected": 1
+}
+{
+  "time": "12:20:58.308",
+  "level": "DEBUG",
+  "source": "request_logger.go:77",
+  "message": "HTTP request completed",
+  "env": "development",
+  "module": "http",
+  "request_id": "uj3A2TQXHFcP-3JrvbDcVgjpaFgLD-EHshXKxa-PyP0",
+  "trace_id": "uj3A2TQXHFcP-3JrvbDcVgjpaFgLD-EHshXKxa-PyP0",
+  "method": "GET",
+  "route": "/api/v1/businesses/:businessID/automations/executions",
+  "path": "/api/v1/businesses/142849a7-ee43-4d88-9c91-ccc5e07f5b77/automations/executions",
+  "status": 200,
+  "duration_ms": 2572,
+  "business_id": "142849a7-ee43-4d88-9c91-ccc5e07f5b77"
+}

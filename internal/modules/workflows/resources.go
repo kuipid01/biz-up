@@ -3,6 +3,7 @@ package workflows
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -151,6 +152,9 @@ func (s *Service) ConnectProvider(ctx context.Context, businessID uuid.UUID, slu
 	if _, err := adapter.Test(ctx); err != nil {
 		return nil, apperrors.Invalid(fmt.Errorf("provider connection could not be verified: %w", err))
 	}
+	// Terminal Africa subscriptions live on the account, so they are registered
+	// when that account is connected.
+	s.subscribeDeliveryWebhook(ctx, slug, credentials, credentials)
 	return s.repo.SetProviderConnection(ctx, businessID, slug, name, true, credentials)
 }
 
@@ -267,14 +271,20 @@ func (s *Service) EmitOrderEvent(ctx context.Context, businessID uuid.UUID, even
 		key = fmt.Sprintf("%s:%s:%d", businessID, eventType, time.Now().UnixNano())
 	}
 	log := observability.FromContext(ctx).With(
-		"module", "workflows",
-		"event_type", eventType,
-		"business_id", businessID,
-		"source", eventSource(eventType),
+		"service", "workflows",
+		slog.Group("trigger",
+			"type", eventType,
+			"source", eventSource(eventType),
+			"dedupe_key", key,
+			"business_id", businessID.String(),
+		),
 	)
-	log.Info("order event received by workflow engine", "dedupe_key", key)
+	log.Info("Order event received by the workflow engine", "event", "event.emit.requested")
 	if err := s.EmitEvent(ctx, businessID, eventType, data, key); err != nil {
-		log.Error("emit order event failed", "dedupe_key", key, "error", err)
+		log.Error("Order event could not be emitted",
+			"event", "event.emit.failed",
+			errorGroup("emit_failed", err.Error(), false),
+		)
 	}
 }
 

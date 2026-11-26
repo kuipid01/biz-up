@@ -58,7 +58,7 @@ func TestDeliveryBookingRequiresAndChargesWallet(t *testing.T) {
 		Partner: "Kwik", PriceMinor: 42000, Currency: "NGN",
 	})
 
-	_, err := deps.BookDelivery(ctx, businessID, quote)
+	_, err := deps.BookDelivery(ctx, businessID, "", quote)
 	if err == nil || !strings.Contains(err.Error(), "insufficient wallet balance") {
 		t.Fatalf("expected insufficient balance, got %v", err)
 	}

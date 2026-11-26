@@ -328,6 +328,9 @@ func TestRegisterRefreshAndRevokeSession(t *testing.T) {
 		t.Fatal("registration issued an authenticated session before email verification")
 	}
 	sender := service.emailSender.(*fakeEmailSender)
+	if len(sender.messages) == 0 {
+		t.Fatal("auth verification email was not handed to the mail sender")
+	}
 	code := codeFromMessage(t, sender.messages[0])
 	user, err = service.VerifyEmail(ctx, user.Email, code)
 	if err != nil {

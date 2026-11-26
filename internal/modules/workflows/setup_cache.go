@@ -3,6 +3,7 @@ package workflows
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"time"
 
 	"github.com/google/uuid"
@@ -92,7 +93,11 @@ func mergeProviderSetupCache(previous cachedProviderSetup, fresh ProviderSetup, 
 func (s *Service) saveProviderSetupCache(ctx context.Context, businessID uuid.UUID, slug string, previous cachedProviderSetup, fresh ProviderSetup) {
 	merged := mergeProviderSetupCache(previous, fresh, time.Now().UTC())
 	if err := s.repo.MergeProviderConfigValue(ctx, businessID, slug, providerSetupCacheKey, merged); err != nil {
-		s.logger.Warn("could not cache provider setup options", "provider", slug, "error", err)
+		s.logger.With("service", "workflows").Warn("Provider setup options could not be cached",
+			"event", "provider.setup_cache.failed",
+			slog.Group("provider", "slug", slug, "business_id", businessID.String()),
+			errorGroup("cache_write_failed", err.Error(), false),
+		)
 	}
 }
 

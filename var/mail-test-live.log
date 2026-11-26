@@ -1,0 +1,601 @@
+{
+  "time": "12:15:34.362",
+  "level": "INFO",
+  "source": "routes.go:145",
+  "message": "media uploads configured",
+  "env": "development",
+  "provider": "cloudinary"
+}
+{
+  "time": "12:15:34.366",
+  "level": "INFO",
+  "source": "routes.go:187",
+  "message": "AI product draft provider configured",
+  "env": "development",
+  "provider": "gemini",
+  "model": "gemini-3.8-flash"
+}
+{
+  "time": "12:15:34.407",
+  "level": "INFO",
+  "source": "routes.go:279",
+  "message": "meta whatsapp not configured",
+  "env": "development",
+  "hint": "set META_WHATSAPP_TOKEN and META_WHATSAPP_PHONE_NUMBER_ID to attach a Meta test number"
+}
+{
+  "time": "12:15:34.407",
+  "level": "INFO",
+  "source": "routes.go:283",
+  "message": "meta whatsapp webhook ready",
+  "env": "development",
+  "path": "/api/v1/integrations/whatsapp/webhook/meta",
+  "verify_token_configured": true,
+  "app_secret_configured": true,
+  "public_base_url": "https://repave-oblivious-snowdrift.ngrok-free.dev"
+}
+{
+  "time": "12:15:34.410",
+  "level": "INFO",
+  "source": "routes.go:382",
+  "message": "wallet routes registered",
+  "env": "development",
+  "payments_configured": true,
+  "intent_ttl": "24h0m0s",
+  "janitor_interval": "15m0s"
+}
+{
+  "time": "12:15:34.411",
+  "level": "INFO",
+  "source": "routes.go:418",
+  "message": "workflow engine routes registered",
+  "env": "development"
+}
+{
+  "time": "12:15:34.412",
+  "level": "WARN",
+  "source": "routes.go:664",
+  "message": "development WhatsApp inbound simulator exposed",
+  "env": "development",
+  "path": "/dev/whatsapp/inbound"
+}
+{
+  "time": "12:15:34.412",
+  "level": "INFO",
+  "source": "routes.go:473",
+  "message": "authentication and business routes registered",
+  "env": "development"
+}
+{
+  "time": "12:15:34.412",
+  "level": "INFO",
+  "source": "server.go:40",
+  "message": "HTTP server initialized",
+  "env": "development",
+  "app": "BizUp",
+  "environment": "development"
+}
+{
+  "time": "12:15:34.414",
+  "level": "INFO",
+  "source": "main.go:69",
+  "message": "starting HTTP server",
+  "env": "development",
+  "module": "server",
+  "port": 8081,
+  "environment": "development",
+  "log_level": "debug",
+  "log_payloads": ""
+}
+
+    _______ __
+   / ____(_) /_  ___  _____
+  / /_  / / __ \/ _ \/ ___/
+ / __/ / / /_/ /  __/ /
+/_/   /_/_.___/\___/_/          v3.6.1
+--------------------------------------------------
+INFO Server started on: 	http://127.0.0.1:8081 (bound on host 0.0.0.0 and port 8081)
+INFO Application name: 		BizUp
+INFO Total handlers: 		444
+INFO Prefork: 			Disabled
+INFO PID: 			7362
+INFO Total process count: 	1
+
+{
+  "time": "12:15:34.976",
+  "level": "WARN",
+  "source": "request_logger.go:73",
+  "message": "HTTP request completed with error",
+  "env": "development",
+  "module": "http",
+  "request_id": "hMD_xc2Zp3dbgMkp4v1-h5awcMs4TyfvnAbcAB8hcZ8",
+  "trace_id": "hMD_xc2Zp3dbgMkp4v1-h5awcMs4TyfvnAbcAB8hcZ8",
+  "method": "POST",
+  "route": "/api/v1/auth/register",
+  "path": "/api/v1/auth/register",
+  "status": 400,
+  "duration_ms": 1,
+  "error_class": "client_error"
+}
+{
+  "time": "12:15:43.692",
+  "level": "INFO",
+  "source": "service.go:486",
+  "message": "email verification code (development only)",
+  "env": "development",
+  "to": "kuipid01+bizup-mailtest@gmail.com",
+  "purpose": "verify_email",
+  "code": "360334"
+}
+{
+  "time": "12:15:44.635",
+  "level": "INFO",
+  "source": "request_logger.go:79",
+  "message": "HTTP request completed",
+  "env": "development",
+  "module": "http",
+  "request_id": "95FVP8bsFTG20CxxIKfCKmSjpp-URM3ARLKXrTBaFOg",
+  "trace_id": "95FVP8bsFTG20CxxIKfCKmSjpp-URM3ARLKXrTBaFOg",
+  "method": "POST",
+  "route": "/api/v1/auth/register",
+  "path": "/api/v1/auth/register",
+  "status": 201,
+  "duration_ms": 2257
+}
+{
+  "time": "12:15:59.324",
+  "level": "INFO",
+  "source": "request_logger.go:79",
+  "message": "HTTP request completed",
+  "env": "development",
+  "module": "http",
+  "request_id": "OjIGZF99ciH_RZNN2r4OM1r3Q16jfGBy_NHNZDKaheE",
+  "trace_id": "OjIGZF99ciH_RZNN2r4OM1r3Q16jfGBy_NHNZDKaheE",
+  "method": "POST",
+  "route": "/api/v1/auth/verify-email",
+  "path": "/api/v1/auth/verify-email",
+  "status": 200,
+  "duration_ms": 81
+}
+{
+  "time": "12:16:00.800",
+  "level": "WARN",
+  "source": "gorm.go:83",
+  "message": "slow database query",
+  "env": "development",
+  "module": "http",
+  "request_id": "A-uj3TyQNUHXmpv5xN_26NB5EZLWgQm2B1sBlIyLPHo",
+  "trace_id": "A-uj3TyQNUHXmpv5xN_26NB5EZLWgQm2B1sBlIyLPHo",
+  "module": "database",
+  "duration_ms": 266,
+  "slow_threshold_ms": 200,
+  "rows_affected": 1
+}
+{
+  "time": "12:16:00.800",
+  "level": "INFO",
+  "source": "request_logger.go:79",
+  "message": "HTTP request completed",
+  "env": "development",
+  "module": "http",
+  "request_id": "A-uj3TyQNUHXmpv5xN_26NB5EZLWgQm2B1sBlIyLPHo",
+  "trace_id": "A-uj3TyQNUHXmpv5xN_26NB5EZLWgQm2B1sBlIyLPHo",
+  "method": "POST",
+  "route": "/api/v1/auth/login",
+  "path": "/api/v1/auth/login",
+  "status": 200,
+  "duration_ms": 1403
+}
+{
+  "time": "12:16:16.353",
+  "level": "WARN",
+  "source": "gorm.go:83",
+  "message": "slow database query",
+  "env": "development",
+  "module": "http",
+  "request_id": "s6UldZuuG09l5tEA5_z2OYVq5JcCG88FdV1evSQQrxo",
+  "trace_id": "s6UldZuuG09l5tEA5_z2OYVq5JcCG88FdV1evSQQrxo",
+  "module": "database",
+  "duration_ms": 451,
+  "slow_threshold_ms": 200,
+  "rows_affected": 1
+}
+{
+  "time": "12:16:16.612",
+  "level": "WARN",
+  "source": "gorm.go:83",
+  "message": "slow database query",
+  "env": "development",
+  "module": "http",
+  "request_id": "s6UldZuuG09l5tEA5_z2OYVq5JcCG88FdV1evSQQrxo",
+  "trace_id": "s6UldZuuG09l5tEA5_z2OYVq5JcCG88FdV1evSQQrxo",
+  "module": "database",
+  "duration_ms": 258,
+  "slow_threshold_ms": 200,
+  "rows_affected": 1
+}
+{
+  "time": "12:16:16.912",
+  "level": "WARN",
+  "source": "gorm.go:83",
+  "message": "slow database query",
+  "env": "development",
+  "module": "http",
+  "request_id": "s6UldZuuG09l5tEA5_z2OYVq5JcCG88FdV1evSQQrxo",
+  "trace_id": "s6UldZuuG09l5tEA5_z2OYVq5JcCG88FdV1evSQQrxo",
+  "module": "database",
+  "duration_ms": 294,
+  "slow_threshold_ms": 200,
+  "rows_affected": 1
+}
+{
+  "time": "12:16:17.216",
+  "level": "WARN",
+  "source": "gorm.go:83",
+  "message": "slow database query",
+  "env": "development",
+  "module": "http",
+  "request_id": "s6UldZuuG09l5tEA5_z2OYVq5JcCG88FdV1evSQQrxo",
+  "trace_id": "s6UldZuuG09l5tEA5_z2OYVq5JcCG88FdV1evSQQrxo",
+  "module": "database",
+  "duration_ms": 304,
+  "slow_threshold_ms": 200,
+  "rows_affected": 0
+}
+{
+  "time": "12:16:17.518",
+  "level": "WARN",
+  "source": "gorm.go:83",
+  "message": "slow database query",
+  "env": "development",
+  "module": "http",
+  "request_id": "s6UldZuuG09l5tEA5_z2OYVq5JcCG88FdV1evSQQrxo",
+  "trace_id": "s6UldZuuG09l5tEA5_z2OYVq5JcCG88FdV1evSQQrxo",
+  "module": "database",
+  "duration_ms": 237,
+  "slow_threshold_ms": 200,
+  "rows_affected": 1
+}
+{
+  "time": "12:16:17.667",
+  "level": "INFO",
+  "source": "request_logger.go:79",
+  "message": "HTTP request completed",
+  "env": "development",
+  "module": "http",
+  "request_id": "s6UldZuuG09l5tEA5_z2OYVq5JcCG88FdV1evSQQrxo",
+  "trace_id": "s6UldZuuG09l5tEA5_z2OYVq5JcCG88FdV1evSQQrxo",
+  "method": "POST",
+  "route": "/api/v1/businesses/",
+  "path": "/api/v1/businesses",
+  "status": 201,
+  "duration_ms": 1767
+}
+{
+  "time": "12:16:40.926",
+  "level": "WARN",
+  "source": "request_logger.go:73",
+  "message": "HTTP request completed with error",
+  "env": "development",
+  "module": "http",
+  "request_id": "ITDC0PBb7cw8v8EgxOeJh4Dv8_ummy4jeJB0PzZ_Nh8",
+  "trace_id": "ITDC0PBb7cw8v8EgxOeJh4Dv8_ummy4jeJB0PzZ_Nh8",
+  "method": "GET",
+  "route": "/",
+  "path": "/dev/mail",
+  "status": 404,
+  "duration_ms": 0,
+  "error_class": "client_error"
+}
+{
+  "time": "12:17:18.707",
+  "level": "INFO",
+  "source": "service.go:486",
+  "message": "email verification code (development only)",
+  "env": "development",
+  "to": "kuipid01@gmail.com",
+  "purpose": "reset_password",
+  "code": "180696"
+}
+{
+  "time": "12:17:19.474",
+  "level": "INFO",
+  "source": "request_logger.go:79",
+  "message": "HTTP request completed",
+  "env": "development",
+  "module": "http",
+  "request_id": "uWjcnnRrL_OJkFZSw3tEEMEz4aN7Qf9nwuPxcMpK5HU",
+  "trace_id": "uWjcnnRrL_OJkFZSw3tEEMEz4aN7Qf9nwuPxcMpK5HU",
+  "method": "POST",
+  "route": "/api/v1/auth/forgot-password",
+  "path": "/api/v1/auth/forgot-password",
+  "status": 200,
+  "duration_ms": 969
+}
+{
+  "time": "12:18:38.865",
+  "level": "INFO",
+  "source": "request_logger.go:79",
+  "message": "HTTP request completed",
+  "env": "development",
+  "module": "http",
+  "request_id": "wqf76ARO2PpsUxvspxbPaCVvciRqm9grS2GdWISWtYs",
+  "trace_id": "wqf76ARO2PpsUxvspxbPaCVvciRqm9grS2GdWISWtYs",
+  "method": "POST",
+  "route": "/api/v1/auth/login",
+  "path": "/api/v1/auth/login",
+  "status": 200,
+  "duration_ms": 1434
+}
+{
+  "time": "12:18:38.967",
+  "level": "DEBUG",
+  "source": "request_logger.go:77",
+  "message": "HTTP request completed",
+  "env": "development",
+  "module": "http",
+  "request_id": "vkzcajM3I1Qf9IOChGlLtj1CRQzNl44SFxDaCJJXHgw",
+  "trace_id": "vkzcajM3I1Qf9IOChGlLtj1CRQzNl44SFxDaCJJXHgw",
+  "method": "GET",
+  "route": "/api/v1/businesses/",
+  "path": "/api/v1/businesses",
+  "status": 200,
+  "duration_ms": 89
+}
+{
+  "time": "12:18:39.103",
+  "level": "INFO",
+  "source": "request_logger.go:79",
+  "message": "HTTP request completed",
+  "env": "development",
+  "module": "http",
+  "request_id": "YPJS7BE1ejIQCwwg6Nc4cUz5inyxalj6Lrm15ks6EQk",
+  "trace_id": "YPJS7BE1ejIQCwwg6Nc4cUz5inyxalj6Lrm15ks6EQk",
+  "method": "POST",
+  "route": "/api/v1/businesses/:businessID/automations/workflows",
+  "path": "/api/v1/businesses/142849a7-ee43-4d88-9c91-ccc5e07f5b77/automations/workflows",
+  "status": 201,
+  "duration_ms": 133,
+  "business_id": "142849a7-ee43-4d88-9c91-ccc5e07f5b77"
+}
+{
+  "time": "12:18:39.513",
+  "level": "INFO",
+  "source": "request_logger.go:79",
+  "message": "HTTP request completed",
+  "env": "development",
+  "module": "http",
+  "request_id": "V4-2V7_uaLPlUWBPfbpTHIwVRLRTAJZ-qcSNiV9_hKs",
+  "trace_id": "V4-2V7_uaLPlUWBPfbpTHIwVRLRTAJZ-qcSNiV9_hKs",
+  "method": "POST",
+  "route": "/api/v1/businesses/:businessID/automations/workflows/:workflowID/publish",
+  "path": "/api/v1/businesses/142849a7-ee43-4d88-9c91-ccc5e07f5b77/automations/workflows/109f2e30-f1ff-42ab-b72d-3a3de3895dc6/publish",
+  "status": 200,
+  "duration_ms": 405,
+  "business_id": "142849a7-ee43-4d88-9c91-ccc5e07f5b77"
+}
+{
+  "time": "12:18:39.601",
+  "level": "INFO",
+  "source": "request_logger.go:79",
+  "message": "HTTP request completed",
+  "env": "development",
+  "module": "http",
+  "request_id": "RfkU6dGfl-px5dMg5piwLZdIuZ-fPSpg4Z65Q1EN4HA",
+  "trace_id": "RfkU6dGfl-px5dMg5piwLZdIuZ-fPSpg4Z65Q1EN4HA",
+  "method": "POST",
+  "route": "/api/v1/businesses/:businessID/automations/workflows",
+  "path": "/api/v1/businesses/142849a7-ee43-4d88-9c91-ccc5e07f5b77/automations/workflows",
+  "status": 201,
+  "duration_ms": 83,
+  "business_id": "142849a7-ee43-4d88-9c91-ccc5e07f5b77"
+}
+{
+  "time": "12:18:39.753",
+  "level": "INFO",
+  "source": "request_logger.go:79",
+  "message": "HTTP request completed",
+  "env": "development",
+  "module": "http",
+  "request_id": "kpilrl7qVsCx5XSeyob4U7DHar9sHldruU30fY3nJNA",
+  "trace_id": "kpilrl7qVsCx5XSeyob4U7DHar9sHldruU30fY3nJNA",
+  "method": "POST",
+  "route": "/api/v1/businesses/:businessID/automations/workflows/:workflowID/publish",
+  "path": "/api/v1/businesses/142849a7-ee43-4d88-9c91-ccc5e07f5b77/automations/workflows/1ded0cd2-8c15-4d89-9a81-5150f39161cc/publish",
+  "status": 200,
+  "duration_ms": 148,
+  "business_id": "142849a7-ee43-4d88-9c91-ccc5e07f5b77"
+}
+{
+  "time": "12:18:39.876",
+  "level": "INFO",
+  "source": "request_logger.go:79",
+  "message": "HTTP request completed",
+  "env": "development",
+  "module": "http",
+  "request_id": "T6Fm2mRMYhjC7vnW_LOJTSlFuQAu9kF_MWopzA9X964",
+  "trace_id": "T6Fm2mRMYhjC7vnW_LOJTSlFuQAu9kF_MWopzA9X964",
+  "method": "POST",
+  "route": "/api/v1/businesses/:businessID/automations/workflows",
+  "path": "/api/v1/businesses/142849a7-ee43-4d88-9c91-ccc5e07f5b77/automations/workflows",
+  "status": 201,
+  "duration_ms": 116,
+  "business_id": "142849a7-ee43-4d88-9c91-ccc5e07f5b77"
+}
+{
+  "time": "12:18:40.120",
+  "level": "INFO",
+  "source": "request_logger.go:79",
+  "message": "HTTP request completed",
+  "env": "development",
+  "module": "http",
+  "request_id": "NL3Xo5STgiVsrlMWcP5qwoi8hJbOty6WtSztESv8Q-k",
+  "trace_id": "NL3Xo5STgiVsrlMWcP5qwoi8hJbOty6WtSztESv8Q-k",
+  "method": "POST",
+  "route": "/api/v1/businesses/:businessID/automations/workflows/:workflowID/publish",
+  "path": "/api/v1/businesses/142849a7-ee43-4d88-9c91-ccc5e07f5b77/automations/workflows/bf1f2366-0221-4227-9cec-69224d136fc5/publish",
+  "status": 200,
+  "duration_ms": 240,
+  "business_id": "142849a7-ee43-4d88-9c91-ccc5e07f5b77"
+}
+{
+  "time": "12:18:40.280",
+  "level": "INFO",
+  "source": "request_logger.go:79",
+  "message": "HTTP request completed",
+  "env": "development",
+  "module": "http",
+  "request_id": "6x4VNIGh2TxTwQNPSsivwVJsTk-bBNmLFy9R-qp4-HQ",
+  "trace_id": "6x4VNIGh2TxTwQNPSsivwVJsTk-bBNmLFy9R-qp4-HQ",
+  "method": "POST",
+  "route": "/api/v1/businesses/:businessID/customers",
+  "path": "/api/v1/businesses/142849a7-ee43-4d88-9c91-ccc5e07f5b77/customers",
+  "status": 201,
+  "duration_ms": 156,
+  "business_id": "142849a7-ee43-4d88-9c91-ccc5e07f5b77"
+}
+{
+  "time": "12:18:40.496",
+  "level": "INFO",
+  "source": "service.go:81",
+  "message": "order lifecycle event emitted",
+  "env": "development",
+  "module": "http",
+  "request_id": "DNcwocbXZC5539WtArXI8qtzW3N5bDyHo48qPErM9QE",
+  "trace_id": "DNcwocbXZC5539WtArXI8qtzW3N5bDyHo48qPErM9QE",
+  "module": "orders",
+  "business_id": "142849a7-ee43-4d88-9c91-ccc5e07f5b77",
+  "event_type": "order.created",
+  "order_id": "bf313dc7-0730-47d3-a873-143ac9a18033",
+  "order_number": "ORD-20261125-8882",
+  "total_minor": 500000,
+  "payment_status": "pending",
+  "order_status": "pending"
+}
+{
+  "time": "12:18:40.498",
+  "level": "INFO",
+  "source": "resources.go:279",
+  "message": "Order event received by the workflow engine",
+  "env": "development",
+  "module": "http",
+  "request_id": "DNcwocbXZC5539WtArXI8qtzW3N5bDyHo48qPErM9QE",
+  "trace_id": "DNcwocbXZC5539WtArXI8qtzW3N5bDyHo48qPErM9QE",
+  "service": "workflows",
+  "trigger": {
+    "type": "order.created",
+    "source": "orders",
+    "dedupe_key": "142849a7-ee43-4d88-9c91-ccc5e07f5b77:bf313dc7-0730-47d3-a873-143ac9a18033:order.created",
+    "business_id": "142849a7-ee43-4d88-9c91-ccc5e07f5b77"
+  },
+  "event": "event.emit.requested"
+}
+{
+  "time": "12:18:40.498",
+  "level": "INFO",
+  "source": "service.go:583",
+  "message": "Automation event received",
+  "env": "development",
+  "module": "workflows",
+  "request_id": "DNcwocbXZC5539WtArXI8qtzW3N5bDyHo48qPErM9QE",
+  "trace_id": "DNcwocbXZC5539WtArXI8qtzW3N5bDyHo48qPErM9QE",
+  "service": "workflows",
+  "trigger": {
+    "type": "order.created",
+    "source": "orders",
+    "dedupe_key": "142849a7-ee43-4d88-9c91-ccc5e07f5b77:bf313dc7-0730-47d3-a873-143ac9a18033:order.created",
+    "business_id": "142849a7-ee43-4d88-9c91-ccc5e07f5b77"
+  },
+  "event": "event.received",
+  "event_created_at": "2026-11-25T11:18:40.498433Z",
+  "entity_id": "bf313dc7-0730-47d3-a873-143ac9a18033",
+  "payload": {
+    "order": {
+      "business_id": "142849a7-ee43-4d88-9c91-ccc5e07f5b77",
+      "currency": "NGN",
+      "customer_id": "9492253c-c22a-4fe7-af47-0c34cee99e29",
+      "discount": 0,
+      "fulfillment_status": "unfulfilled",
+      "id": "bf313dc7-0730-47d3-a873-143ac9a18033",
+      "item_count": 1,
+      "order_number": "ORD-20261125-8882",
+      "order_status": "pending",
+      "payment_status": "pending",
+      "source": "manual",
+      "subtotal_minor": 500000,
+      "total_minor": 500000
+    }
+  }
+}
+{
+  "time": "12:18:40.569",
+  "level": "INFO",
+  "source": "service.go:617",
+  "message": "Automation event persisted",
+  "env": "development",
+  "module": "workflows",
+  "request_id": "DNcwocbXZC5539WtArXI8qtzW3N5bDyHo48qPErM9QE",
+  "trace_id": "DNcwocbXZC5539WtArXI8qtzW3N5bDyHo48qPErM9QE",
+  "service": "workflows",
+  "trigger": {
+    "type": "order.created",
+    "source": "orders",
+    "dedupe_key": "142849a7-ee43-4d88-9c91-ccc5e07f5b77:bf313dc7-0730-47d3-a873-143ac9a18033:order.created",
+    "business_id": "142849a7-ee43-4d88-9c91-ccc5e07f5b77"
+  },
+  "event": "event.persisted",
+  "event_id": "a7c236ce-65f2-4e97-855f-3b0e07e399fe",
+  "status": "pending",
+  "persistence": "automation_events",
+  "timing": {
+    "duration_ms": 70
+  }
+}
+{
+  "time": "12:18:40.571",
+  "level": "INFO",
+  "source": "request_logger.go:79",
+  "message": "HTTP request completed",
+  "env": "development",
+  "module": "http",
+  "request_id": "DNcwocbXZC5539WtArXI8qtzW3N5bDyHo48qPErM9QE",
+  "trace_id": "DNcwocbXZC5539WtArXI8qtzW3N5bDyHo48qPErM9QE",
+  "method": "POST",
+  "route": "/api/v1/businesses/:businessID/orders",
+  "path": "/api/v1/businesses/142849a7-ee43-4d88-9c91-ccc5e07f5b77/orders",
+  "status": 201,
+  "duration_ms": 279,
+  "business_id": "142849a7-ee43-4d88-9c91-ccc5e07f5b77"
+}
+{
+  "time": "12:18:48.679",
+  "level": "DEBUG",
+  "source": "request_logger.go:77",
+  "message": "HTTP request completed",
+  "env": "development",
+  "module": "http",
+  "request_id": "_VCMpOYBFGQjzC2pjvAGCKp-y-zPgIr7K0FXIaOlUk8",
+  "trace_id": "_VCMpOYBFGQjzC2pjvAGCKp-y-zPgIr7K0FXIaOlUk8",
+  "method": "GET",
+  "route": "/api/v1/businesses/:businessID/automations/executions",
+  "path": "/api/v1/businesses/142849a7-ee43-4d88-9c91-ccc5e07f5b77/automations/executions",
+  "status": 200,
+  "duration_ms": 99,
+  "business_id": "142849a7-ee43-4d88-9c91-ccc5e07f5b77"
+}
+{
+  "time": "12:19:03.912",
+  "level": "DEBUG",
+  "source": "request_logger.go:77",
+  "message": "HTTP request completed",
+  "env": "development",
+  "module": "http",
+  "request_id": "5Hic6gBYie14wPRZE5g5o5aBee4zxygkEyWpez0j8Q4",
+  "trace_id": "5Hic6gBYie14wPRZE5g5o5aBee4zxygkEyWpez0j8Q4",
+  "method": "GET",
+  "route": "/api/v1/businesses/:businessID/automations/executions/:executionID",
+  "path": "/api/v1/businesses/142849a7-ee43-4d88-9c91-ccc5e07f5b77/automations/executions/d18219ef-7236-4400-9656-9d198b2eb58b",
+  "status": 200,
+  "duration_ms": 120,
+  "business_id": "142849a7-ee43-4d88-9c91-ccc5e07f5b77"
+}

@@ -2,6 +2,13 @@ package workflows
 
 import "github.com/gofiber/fiber/v3"
 
+// RegisterDeliveryWebhookRoutes mounts the carrier callbacks. They sit outside
+// the authenticated surface because carriers cannot hold a business session;
+// each request is authenticated by its signature instead.
+func RegisterDeliveryWebhookRoutes(api fiber.Router, h *Handler) {
+	api.Post("/integrations/delivery/webhooks/:provider", h.DeliveryWebhook)
+}
+
 // RegisterShippingRoutes mounts the shipping surface. It sits beside automations
 // so the page and the builder read the same provider catalogue.
 func RegisterShippingRoutes(router fiber.Router, h *Handler) {

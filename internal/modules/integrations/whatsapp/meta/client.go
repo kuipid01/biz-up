@@ -115,6 +115,32 @@ func (c *Client) PhoneNumber(ctx context.Context, phoneNumberID, accessToken str
 	return &details, nil
 }
 
+// WABAPhoneNumbers lists the phone numbers that belong to a WhatsApp Business
+// Account. It proves the account ID is real and which numbers it owns, so a
+// caller can check that a phone number ID belongs before using it.
+func (c *Client) WABAPhoneNumbers(ctx context.Context, wabaID, accessToken string) ([]PhoneNumberDetails, error) {
+	if strings.TrimSpace(wabaID) == "" {
+		return nil, fmt.Errorf("waba_id is required")
+	}
+	if strings.TrimSpace(accessToken) == "" {
+		return nil, fmt.Errorf("access token is required")
+	}
+
+	endpoint := c.apiURL("/" + strings.TrimSpace(wabaID) + "/phone_numbers?fields=id,display_phone_number,verified_name")
+	body, err := c.do(ctx, http.MethodGet, endpoint, accessToken, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	var payload struct {
+		Data []PhoneNumberDetails `json:"data"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil, fmt.Errorf("decode waba phone numbers: %w", err)
+	}
+	return payload.Data, nil
+}
+
 // SendText sends a free-form text message. Meta only allows free-form messages
 // inside the 24 hour customer service window; outside it a template is required.
 func (c *Client) SendText(ctx context.Context, phoneNumberID, accessToken, to, text string) (string, error) {

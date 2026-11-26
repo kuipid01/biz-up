@@ -58,6 +58,19 @@ type MetaStatusResponse struct {
 	TokenExpiresAt         string     `json:"token_expires_at,omitempty"`
 	TokenState             string     `json:"token_state,omitempty"`
 	NeedsReconnect         bool       `json:"needs_reconnect,omitempty"`
+	// ManualConnectAllowed tells the dashboard whether the signed-in account
+	// may use the developer-only manual connection form.
+	ManualConnectAllowed bool `json:"manual_connect_allowed"`
+}
+
+// ConnectMetaManualRequest is the developer-only manual connection. It takes
+// exactly the three Meta values and nothing else: the phone details are
+// discovered from Meta and the business comes from the signed-in workspace.
+type ConnectMetaManualRequest struct {
+	BusinessID    uuid.UUID `json:"-"`
+	AccessToken   string    `json:"access_token"`
+	WABAID        string    `json:"waba_id"`
+	PhoneNumberID string    `json:"phone_number_id"`
 }
 
 // ConnectMetaEmbeddedRequest connects a merchant through Meta's Embedded
@@ -171,7 +184,7 @@ func (s *Service) ConnectMeta(ctx context.Context, req ConnectMetaRequest) (*Con
 		webhookURL = s.MetaWebhookURL()
 	}
 
-	metadata, _ := json.Marshal(map[string]any{
+	conn, err := s.saveMetaConnection(ctx, req.BusinessID, phoneNumber, phoneNumberID, wabaID, webhookURL, displayName, map[string]any{
 		"verified_name":    strings.TrimSpace(details.VerifiedName),
 		"quality_rating":   strings.TrimSpace(details.QualityRating),
 		"waba_id":          wabaID,
@@ -179,15 +192,113 @@ func (s *Service) ConnectMeta(ctx context.Context, req ConnectMetaRequest) (*Con
 		"auto_provisioned": false,
 		"token_state":      "unknown",
 	})
+	if err != nil {
+		return nil, err
+	}
 
-	conn, err := s.repository.ByBusinessAndProvider(ctx, req.BusinessID, ProviderMetaCloud)
+	if err := s.storeMetaToken(ctx, conn.ID, accessToken); err != nil {
+		return nil, err
+	}
+
+	return connectMetaResponse(conn), nil
+}
+
+// ConnectMetaManual is the developer-only manual connection. It checks the
+// WABA owns the supplied phone number, subscribes BizUp's Meta app to that
+// account so webhooks reach this server, then stores the connection using the
+// same encrypted credential path as every other Meta connection.
+func (s *Service) ConnectMetaManual(ctx context.Context, req ConnectMetaManualRequest) (*ConnectMetaResponse, error) {
+	if req.BusinessID == uuid.Nil {
+		return nil, apperrors.Invalid(fmt.Errorf("business_id is required"))
+	}
+	accessToken := strings.TrimSpace(req.AccessToken)
+	wabaID := strings.TrimSpace(req.WABAID)
+	phoneNumberID := strings.TrimSpace(req.PhoneNumberID)
+	if accessToken == "" {
+		return nil, apperrors.Invalid(fmt.Errorf("access_token is required"))
+	}
+	if wabaID == "" {
+		return nil, apperrors.Invalid(fmt.Errorf("waba_id is required"))
+	}
+	if phoneNumberID == "" {
+		return nil, apperrors.Invalid(fmt.Errorf("phone_number_id is required"))
+	}
+	if s.metaClient == nil {
+		return nil, apperrors.Unavailable(fmt.Errorf("meta whatsapp client is not configured"))
+	}
+
+	// One call checks the token and the WABA, and proves the supplied phone
+	// number actually belongs to that account. Nothing is subscribed or stored
+	// for a number the WABA does not own.
+	numbers, err := s.metaClient.WABAPhoneNumbers(ctx, wabaID, accessToken)
+	if err != nil {
+		return nil, apperrors.Invalid(fmt.Errorf("could not read WhatsApp Business Account %s: %w", wabaID, err))
+	}
+	var number *meta.PhoneNumberDetails
+	for i := range numbers {
+		if strings.TrimSpace(numbers[i].ID) == phoneNumberID {
+			number = &numbers[i]
+			break
+		}
+	}
+	if number == nil {
+		return nil, apperrors.Invalid(fmt.Errorf("phone number ID %s does not belong to WhatsApp Business Account %s", phoneNumberID, wabaID))
+	}
+
+	// Subscribing the WABA is what makes Meta deliver webhooks to BizUp. It is
+	// done before saving so a connection that cannot receive messages is never
+	// stored as working.
+	if err := s.metaClient.SubscribeApp(ctx, wabaID, accessToken); err != nil {
+		return nil, apperrors.Invalid(fmt.Errorf("subscribe BizUp to WhatsApp Business Account %s: %w", wabaID, err))
+	}
+
+	phoneNumber := meta.NormalizePhone(number.DisplayPhoneNumber)
+	displayName := strings.TrimSpace(number.VerifiedName)
+	if displayName == "" {
+		displayName = "WhatsApp"
+	}
+
+	conn, err := s.saveMetaConnection(ctx, req.BusinessID, phoneNumber, phoneNumberID, wabaID, s.MetaWebhookURL(), displayName, map[string]any{
+		"verified_name":  strings.TrimSpace(number.VerifiedName),
+		"waba_id":        wabaID,
+		"is_test_number": false,
+		"onboarding":     "manual",
+		"token_state":    "ok",
+		"subscribed_at":  s.now().UTC().Format(time.RFC3339),
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	if err := s.storeMetaToken(ctx, conn.ID, accessToken); err != nil {
+		return nil, err
+	}
+
+	return connectMetaResponse(conn), nil
+}
+
+// saveMetaConnection creates or refreshes the single Meta Cloud connection for
+// a business. Every Meta onboarding path persists through here so the stored
+// shape stays identical.
+func (s *Service) saveMetaConnection(
+	ctx context.Context,
+	businessID uuid.UUID,
+	phoneNumber, phoneNumberID, wabaID, webhookURL, displayName string,
+	metadata map[string]any,
+) (*models.ChannelConnection, error) {
+	raw, err := json.Marshal(metadata)
+	if err != nil {
+		return nil, fmt.Errorf("encode meta connection metadata: %w", err)
+	}
+
+	conn, err := s.repository.ByBusinessAndProvider(ctx, businessID, ProviderMetaCloud)
 	if err != nil {
 		return nil, err
 	}
 	if conn == nil {
 		conn = &models.ChannelConnection{
 			ID:                uuid.New(),
-			BusinessID:        req.BusinessID,
+			BusinessID:        businessID,
 			ChannelType:       models.ChannelTypeWhatsApp,
 			Provider:          ProviderMetaCloud,
 			PhoneNumber:       phoneNumber,
@@ -196,28 +307,28 @@ func (s *Service) ConnectMeta(ctx context.Context, req ConnectMetaRequest) (*Con
 			WebhookURL:        webhookURL,
 			DisplayName:       displayName,
 			Status:            models.ChannelConnectionStatusConnected,
-			Metadata:          models.JSONB(metadata),
+			Metadata:          models.JSONB(raw),
 		}
 		if err := s.repository.CreateConnection(ctx, conn); err != nil {
 			return nil, fmt.Errorf("create meta whatsapp connection: %w", err)
 		}
-	} else {
-		conn.PhoneNumber = phoneNumber
-		conn.PhoneNumberID = phoneNumberID
-		conn.BusinessAccountID = wabaID
-		conn.WebhookURL = webhookURL
-		conn.DisplayName = displayName
-		conn.Status = models.ChannelConnectionStatusConnected
-		conn.Metadata = models.JSONB(metadata)
-		if err := s.repository.UpdateConnection(ctx, conn); err != nil {
-			return nil, fmt.Errorf("update meta whatsapp connection: %w", err)
-		}
+		return conn, nil
 	}
 
-	if err := s.storeMetaToken(ctx, conn.ID, accessToken); err != nil {
-		return nil, err
+	conn.PhoneNumber = phoneNumber
+	conn.PhoneNumberID = phoneNumberID
+	conn.BusinessAccountID = wabaID
+	conn.WebhookURL = webhookURL
+	conn.DisplayName = displayName
+	conn.Status = models.ChannelConnectionStatusConnected
+	conn.Metadata = models.JSONB(raw)
+	if err := s.repository.UpdateConnection(ctx, conn); err != nil {
+		return nil, fmt.Errorf("update meta whatsapp connection: %w", err)
 	}
+	return conn, nil
+}
 
+func connectMetaResponse(conn *models.ChannelConnection) *ConnectMetaResponse {
 	return &ConnectMetaResponse{
 		ConnectionID:  conn.ID,
 		BusinessID:    conn.BusinessID,
@@ -228,7 +339,7 @@ func (s *Service) ConnectMeta(ctx context.Context, req ConnectMetaRequest) (*Con
 		DisplayName:   conn.DisplayName,
 		WebhookURL:    conn.WebhookURL,
 		Status:        string(conn.Status),
-	}, nil
+	}
 }
 
 // ConnectMetaEmbedded onboards a merchant through Embedded Signup: it exchanges

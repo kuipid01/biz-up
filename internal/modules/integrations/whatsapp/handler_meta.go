@@ -41,29 +41,25 @@ func (h *Handler) MetaWebhook(c fiber.Ctx) error {
 	return c.Status(fiber.StatusOK).JSON(result)
 }
 
-// ConnectMeta links the business to a Cloud API phone number after verifying
-// the token against Meta.
-func (h *Handler) ConnectMeta(c fiber.Ctx) error {
+// ConnectMetaManual is the developer-only manual connection: an access token,
+// a WhatsApp Business Account ID and a phone number ID. BizUp checks the WABA
+// owns the number, subscribes it, and stores the encrypted connection.
+func (h *Handler) ConnectMetaManual(c fiber.Ctx) error {
+	if err := h.requireDeveloper(c); err != nil {
+		return err
+	}
 	businessID, err := parseBusinessID(c)
 	if err != nil {
 		return err
 	}
 
-	var req ConnectMetaRequest
+	var req ConnectMetaManualRequest
 	if err := c.Bind().JSON(&req); err != nil {
 		return apperrors.Invalid(fmt.Errorf("invalid request body: %w", err))
 	}
 	req.BusinessID = businessID
 
-	if req.WebhookBaseURL == "" {
-		scheme := c.Protocol()
-		host := c.Host()
-		if host != "" {
-			req.WebhookBaseURL = fmt.Sprintf("%s://%s", scheme, host)
-		}
-	}
-
-	resp, err := h.service.ConnectMeta(c.Context(), req)
+	resp, err := h.service.ConnectMetaManual(c.Context(), req)
 	if err != nil {
 		return err
 	}
@@ -103,6 +99,13 @@ func (h *Handler) GetMetaStatus(c fiber.Ctx) error {
 	if err != nil {
 		return err
 	}
+	// The dashboard renders the manual connection form only for the developer
+	// account, so publish that decision instead of duplicating it in the client.
+	allowed, err := h.developerAccount(c)
+	if err != nil {
+		return err
+	}
+	status.ManualConnectAllowed = allowed
 	return c.JSON(status)
 }
 

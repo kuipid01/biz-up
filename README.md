@@ -162,10 +162,13 @@ During development, `MAIL_PROVIDER=demo` is selected by default and no external
 mail provider is called. The demo email, including its code, is written to the
 backend log for local testing. To deliver real mail locally, including workflow
 `Send email` nodes, set `MAIL_PROVIDER=brevo`, `BREVO_API_KEY`, and a verified
-sender address in `MAIL_FROM`; set `MAIL_FROM_NAME` for the sender display name.
-Brevo is also the production default and requires the same values. The provider
-interface is in `internal/platform/email`, so additional transactional mail
-providers can be added without changing auth or workflow flows.
+sender address in `MAIL_FROM` (or `BREVO_SENDER_EMAIL`/`BREVO_SENDER`); set
+`MAIL_FROM_NAME` for the sender display name. Brevo is also the production
+default and requires the same values. `MAIL_SEND_LIVE` defaults to `true`; set it
+to `false` to keep the configured provider but print every message to the
+console instead of delivering it. The provider interface is in
+`internal/platform/email`, so additional transactional mail providers can be
+added without changing auth or workflow flows.
 
 Apply the email challenge schema with `make migrate` before running the new
 registration or recovery flows.

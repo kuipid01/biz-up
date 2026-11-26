@@ -17,7 +17,8 @@ func RegisterProtectedRoutes(router fiber.Router, handler *Handler) {
 	router.Delete("/twilio", handler.DisconnectTwilio)
 
 	// Option 3: Meta WhatsApp Cloud API (test number now, production later)
-	router.Post("/meta", handler.ConnectMeta)
+	// Developer-only manual connection: token + WABA ID + phone number ID.
+	router.Post("/meta", handler.ConnectMetaManual)
 	router.Post("/meta/embedded", handler.ConnectMetaEmbedded)
 	router.Get("/meta", handler.GetMetaStatus)
 	router.Delete("/meta", handler.DisconnectMeta)

@@ -13,7 +13,8 @@ import (
 )
 
 type Handler struct {
-	service *Service
+	service         *Service
+	developerLookup DeveloperUserLookup
 }
 
 func NewHandler(service *Service) *Handler {

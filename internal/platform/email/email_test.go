@@ -4,12 +4,57 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 )
+
+type recordingTransport struct {
+	message Message
+	sent    bool
+}
+
+func (transport *recordingTransport) Send(_ context.Context, message Message) error {
+	transport.message = message
+	transport.sent = true
+	return nil
+}
+
+func TestMailerPrintsInsteadOfSendingWhenDryRun(t *testing.T) {
+	var logs bytes.Buffer
+	transport := &recordingTransport{}
+	mailer := NewMailer(transport, slog.New(slog.NewTextHandler(&logs, nil)), false)
+
+	message := Message{To: "user@example.com", Subject: "Verify your email", Text: "Your code is 123456"}
+	if err := mailer.Send(context.Background(), message); err != nil {
+		t.Fatal(err)
+	}
+	if transport.sent {
+		t.Fatal("a dry-run mailer handed the message to the transport")
+	}
+	printed := logs.String()
+	for _, want := range []string{"MAIL_SEND_LIVE=false", "user@example.com", "Verify your email", "Your code is 123456"} {
+		if !strings.Contains(printed, want) {
+			t.Fatalf("console output %q is missing %q", printed, want)
+		}
+	}
+}
+
+func TestMailerSendsThroughTransportWhenLive(t *testing.T) {
+	transport := &recordingTransport{}
+	mailer := NewMailer(transport, slog.New(slog.NewTextHandler(io.Discard, nil)), true)
+
+	message := Message{To: "user@example.com", Subject: "Verify", Text: "Code 123456"}
+	if err := mailer.Send(context.Background(), message); err != nil {
+		t.Fatal(err)
+	}
+	if !transport.sent || transport.message.To != message.To || transport.message.Text != message.Text {
+		t.Fatalf("live send did not reach the transport: sent=%v message=%+v", transport.sent, transport.message)
+	}
+}
 
 func TestDemoSenderLogsVerificationCode(t *testing.T) {
 	var logs bytes.Buffer

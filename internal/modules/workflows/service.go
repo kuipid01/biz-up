@@ -13,12 +13,14 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/kuipid01/bizup/internal/database/models"
+	userRepo "github.com/kuipid01/bizup/internal/modules/users/repository"
 	apperrors "github.com/kuipid01/bizup/internal/platform/errors"
 	"github.com/kuipid01/bizup/internal/platform/observability"
 )
 
 type Service struct {
 	repo     *Repository
+	userRepo *userRepo.Repository
 	deps     Deps
 	safeDeps Deps
 	logger   *slog.Logger
@@ -27,6 +29,10 @@ type Service struct {
 	setupRefreshing sync.Map
 	usageHook       func(ctx context.Context, businessID, executionID uuid.UUID, occurredAt time.Time) error
 	workerCount     int
+
+	// publicBaseURL is the origin carriers reach this server on; delivery
+	// webhook URLs are derived from it.
+	publicBaseURL string
 }
 
 // SetExecutionUsageHook lets billing charge one successful execution per
@@ -35,7 +41,7 @@ func (s *Service) SetExecutionUsageHook(hook func(ctx context.Context, businessI
 	s.usageHook = hook
 }
 
-func NewService(repo *Repository, deps Deps, logger *slog.Logger) *Service {
+func NewService(repo *Repository, userRepo *userRepo.Repository, deps Deps, logger *slog.Logger) *Service {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -43,7 +49,7 @@ func NewService(repo *Repository, deps Deps, logger *slog.Logger) *Service {
 	if dbd, ok := deps.(*DBDeps); ok {
 		safe.FindRiderFn = dbd.FindRider
 	}
-	return &Service{repo: repo, deps: deps, safeDeps: safe, logger: logger, metrics: NewMetrics(), workerCount: 4}
+	return &Service{repo: repo, userRepo: userRepo, deps: deps, safeDeps: safe, logger: logger, metrics: NewMetrics(), workerCount: 4}
 }
 
 // SetWorkerCount bounds how many claimed events one batch processes at once.
@@ -361,12 +367,21 @@ func (s *Service) runExecutionFrom(ctx context.Context, exec *Execution, graph G
 	ctx = observability.WithCorrelation(ctx, correlation)
 
 	execLogger := observability.FromContext(ctx).With(
-		"workflow_version", exec.WorkflowVersion,
-		"mode", mode,
-		"trigger_type", exec.TriggerType,
+		"service", "workflows",
+		workflowGroup(
+			exec.WorkflowID.String(),
+			exec.WorkflowName,
+			"execution_id", exec.ID.String(),
+			"version", exec.WorkflowVersion,
+			"mode", mode,
+			"trigger_type", exec.TriggerType,
+		),
 	)
 	if err := s.repo.UpdateExecutionStatus(ctx, exec.ID, ExecutionRunning, ""); err != nil {
-		execLogger.Error("persist execution running status failed", "error", err)
+		execLogger.Error("Execution running status could not be persisted",
+			"event", "workflow.execution.persist_failed",
+			errorGroup("persistence_error", err.Error(), true),
+		)
 		return fmt.Errorf("mark execution %s running: %w", exec.ID, err)
 	}
 
@@ -384,11 +399,14 @@ func (s *Service) runExecutionFrom(ctx context.Context, exec *Execution, graph G
 	}
 	opts.Logger = execLogger
 
-	execLogger.Log(ctx, observability.ExecutionLevel(), "workflow execution started",
-		"steps_planned", len(graph.Nodes),
-		"execution_plan", executionPlan(graph),
-		"resumed_from", opts.StartAt,
-		"completed_steps", len(opts.Completed),
+	execLogger.Log(ctx, observability.ExecutionLevel(), "Workflow execution started",
+		"event", "workflow.execution.started",
+		slog.Group("input",
+			"steps_planned", len(graph.Nodes),
+			slog.Any("plan", executionPlan(graph)),
+			"resumed_from", opts.StartAt,
+			"completed_steps", len(opts.Completed),
+		),
 	)
 
 	results, runErr := RunGraphFrom(ctx, graph, execCtx, deps, opts)
@@ -404,10 +422,10 @@ func (s *Service) runExecutionFrom(ctx context.Context, exec *Execution, graph G
 			Error: res.Error, Attempt: 1, StartedAt: &started, FinishedAt: &finished,
 		}
 		if err := s.repo.CreateNodeExecution(ctx, node); err != nil {
-			execLogger.Error("persist node execution failed",
-				"step_id", res.NodeID,
-				"action_type", res.NodeType,
-				"error", err,
+			execLogger.Error("Node execution could not be persisted",
+				"event", "workflow.node.persist_failed",
+				nodeGroup(res.NodeID, res.NodeType),
+				errorGroup("persistence_error", err.Error(), true),
 			)
 		}
 		switch res.Status {
@@ -427,29 +445,45 @@ func (s *Service) runExecutionFrom(ctx context.Context, exec *Execution, graph G
 	}
 	if raw, err := json.Marshal(execCtx); err == nil {
 		if err := s.repo.UpdateExecutionContext(ctx, exec.ID, models.JSONB(raw)); err != nil {
-			execLogger.Error("persist execution context failed", "error", err)
+			execLogger.Error("Execution context could not be persisted",
+				"event", "workflow.execution.persist_failed",
+				errorGroup("persistence_error", err.Error(), true),
+			)
 		}
 	}
 	if err := s.repo.UpdateExecutionStatus(ctx, exec.ID, status, errMsg); err != nil {
-		execLogger.Error("persist execution status failed", "status", status, "error", err)
+		execLogger.Error("Execution status could not be persisted",
+			"event", "workflow.execution.persist_failed",
+			decisionGroup(string(status), ""),
+			errorGroup("persistence_error", err.Error(), true),
+		)
 		return fmt.Errorf("persist execution %s status %s: %w", exec.ID, status, err)
 	}
 	s.metrics.RecordExecution(time.Since(start), runErr != nil)
 	_ = s.repo.IncrementWorkflowRun(ctx, exec.WorkflowID, time.Now().UTC())
 	if status == ExecutionCompleted && mode != "test" && s.usageHook != nil {
 		if err := s.usageHook(ctx, exec.BusinessID, exec.ID, time.Now().UTC()); err != nil {
-			execLogger.Warn("workflow usage billing failed", "error", err)
+			execLogger.Warn("Workflow usage billing failed",
+				"event", "workflow.billing.failed",
+				errorGroup("billing_failed", err.Error(), false),
+			)
 		}
 	}
 
-	execLogger.Info("workflow execution finished",
-		"status", status,
-		"steps_completed", completed,
-		"steps_failed", failed,
-		"steps_executed", len(results),
-		"duration_ms", time.Since(start).Milliseconds(),
-		"error", errMsg,
-	)
+	finishedAttrs := []any{
+		"event", "workflow.execution.finished",
+		slog.Group("result",
+			"status", status,
+			"steps_completed", completed,
+			"steps_failed", failed,
+			"steps_executed", len(results),
+		),
+		timingGroup(time.Since(start)),
+	}
+	if errMsg != "" {
+		finishedAttrs = append(finishedAttrs, errorGroup("workflow_failed", errMsg, false))
+	}
+	execLogger.Info("Workflow execution finished", finishedAttrs...)
 	return nil
 }
 
@@ -475,7 +509,7 @@ func (s *Service) RequestQuotes(ctx context.Context, businessID uuid.UUID, zone 
 }
 
 func (s *Service) BookDelivery(ctx context.Context, businessID uuid.UUID, quoteID string) (map[string]any, error) {
-	booking, err := s.deps.BookDelivery(ctx, businessID, quoteID)
+	booking, err := s.deps.BookDelivery(ctx, businessID, "", quoteID)
 	if err != nil {
 		s.metrics.ProviderFailures.Add(1)
 		return nil, classifiedOrUnavailable(err)
@@ -494,9 +528,10 @@ func (s *Service) EmitMessageReceived(ctx context.Context, businessID uuid.UUID,
 		key = uuid.NewString()
 	}
 	if err := s.EmitEvent(ctx, businessID, "message.received", map[string]any{"message": message}, businessID.String()+":message:"+key); err != nil {
-		observability.FromContext(ctx).Error("emit inbound message event failed",
-			"business_id", businessID,
-			"error", err,
+		observability.FromContext(ctx).With("service", "workflows").Error("Inbound message event could not be emitted",
+			"event", "event.emit.failed",
+			slog.Group("trigger", "type", "message.received", "source", "whatsapp", "business_id", businessID.String()),
+			errorGroup("emit_failed", err.Error(), false),
 		)
 	}
 }
@@ -509,19 +544,26 @@ func (s *Service) EmitEvent(ctx context.Context, businessID uuid.UUID, eventType
 	ctx = observability.EnsureTrace(ctx)
 	ctx = observability.WithLogger(ctx, s.logger)
 	correlation := observability.CorrelationFrom(ctx)
+	if dedupeKey == "" {
+		dedupeKey = fmt.Sprintf("%s:%s:%s", businessID, eventType, uuid.NewString())
+	}
 	log := observability.FromContext(ctx).With(
-		"event_type", eventType,
-		"business_id", businessID,
-		"source", eventSource(eventType),
+		"service", "workflows",
+		slog.Group("trigger",
+			"type", eventType,
+			"source", eventSource(eventType),
+			"dedupe_key", dedupeKey,
+			"business_id", businessID.String(),
+		),
 	)
 
 	raw, err := json.Marshal(data)
 	if err != nil {
-		log.Error("encode event payload failed", "error", err)
+		log.Error("Automation event could not be encoded",
+			"event", "event.encode.failed",
+			errorGroup("encode_failed", err.Error(), false),
+		)
 		return fmt.Errorf("encode event data: %w", err)
-	}
-	if dedupeKey == "" {
-		dedupeKey = fmt.Sprintf("%s:%s:%s", businessID, eventType, uuid.NewString())
 	}
 	now := time.Now().UTC()
 	entityID := eventEntityID(data)
@@ -533,37 +575,37 @@ func (s *Service) EmitEvent(ctx context.Context, businessID uuid.UUID, eventType
 	}
 
 	attrs := []any{
-		"dedupe_key", dedupeKey,
+		"event", "event.received",
 		"event_created_at", now.Format(time.RFC3339Nano),
 	}
 	if entityID != "" {
 		attrs = append(attrs, "entity_id", entityID)
 	}
 	if payload := observability.PayloadForLog(data); payload != nil {
-		attrs = append(attrs, "payload", payload)
+		attrs = append(attrs, slog.Any("payload", payload))
 	}
-	log.Info("event received", attrs...)
+	log.Info("Automation event received", attrs...)
 
 	s.metrics.EventsReceived.Add(1)
 	persistStarted := time.Now()
 	created, err := s.repo.InsertEvent(ctx, event)
 	if err != nil {
-		log.Error("event persistence failed",
+		log.Error("Automation event could not be persisted",
+			"event", "event.persist.failed",
 			"persistence", "automation_events",
-			"dedupe_key", dedupeKey,
-			"error", err,
+			errorGroup("persistence_error", err.Error(), true),
 		)
 		return err
 	}
 	if !created {
 		duplicateAttrs := []any{
+			"event", "event.duplicate",
 			"duplicate", true,
-			"dedupe_key", dedupeKey,
 			"persistence", "automation_events",
-			"duration_ms", time.Since(persistStarted).Milliseconds(),
+			timingGroup(time.Since(persistStarted)),
 		}
 		if existing, lookupErr := s.repo.EventByDedupeKey(ctx, dedupeKey); lookupErr != nil {
-			duplicateAttrs = append(duplicateAttrs, "lookup_error", lookupErr)
+			duplicateAttrs = append(duplicateAttrs, errorGroup("lookup_failed", lookupErr.Error(), false))
 		} else if existing != nil {
 			duplicateAttrs = append(duplicateAttrs,
 				"event_id", existing.ID,
@@ -571,16 +613,17 @@ func (s *Service) EmitEvent(ctx context.Context, businessID uuid.UUID, eventType
 				"attempts", existing.Attempts,
 			)
 		}
-		log.Warn("event duplicate ignored", duplicateAttrs...)
+		log.Warn("Automation event ignored as a duplicate", duplicateAttrs...)
 		s.metrics.EventsDuplicate.Add(1)
 		return nil
 	}
 
-	log.Info("event persisted",
+	log.Info("Automation event persisted",
+		"event", "event.persisted",
 		"event_id", event.ID,
 		"status", event.Status,
 		"persistence", "automation_events",
-		"duration_ms", time.Since(persistStarted).Milliseconds(),
+		timingGroup(time.Since(persistStarted)),
 	)
 	return nil
 }
@@ -606,19 +649,24 @@ func (s *Service) ProcessPendingEvents(ctx context.Context, limit int) (int, err
 	}
 	started := time.Now()
 	ctx = observability.WithLogger(ctx, s.logger)
-	log := observability.FromContext(ctx)
+	log := observability.FromContext(ctx).With("service", "workflows")
 
 	claimStarted := time.Now()
 	events, err := s.repo.ClaimPendingEvents(ctx, limit)
 	if err != nil {
-		log.Error("event claim failed", "events_requested", limit, "error", err)
+		log.Error("Automation events could not be claimed",
+			"event", "batch.claim.failed",
+			"events_requested", limit,
+			errorGroup("claim_failed", err.Error(), true),
+		)
 		return 0, err
 	}
 	if len(events) == 0 {
-		log.Debug("no pending automation events",
-			"events_requested", limit,
-			"duration_ms", time.Since(started).Milliseconds(),
-		)
+		// log.Debug("No pending automation events",
+		// 	"event", "batch.empty",
+		// 	"events_requested", limit,
+		// 	timingGroup(time.Since(started)),
+		// )
 		return 0, nil
 	}
 
@@ -634,30 +682,37 @@ func (s *Service) ProcessPendingEvents(ctx context.Context, limit int) (int, err
 	for i := range events {
 		eventIDs = append(eventIDs, events[i].ID.String())
 	}
-	log.Info("batch started",
-		"batch_id", batchID,
-		"events_requested", limit,
-		"events_claimed", len(events),
-		"worker_count", workers,
-		"event_ids", eventIDs,
-		"claim_duration_ms", time.Since(claimStarted).Milliseconds(),
+	log.Info("Automation batch started",
+		"event", "batch.started",
+		slog.Group("batch",
+			"id", batchID,
+			"events_requested", limit,
+			"events_claimed", len(events),
+			"workers", workers,
+			slog.Any("event_ids", eventIDs),
+		),
+		timingGroup(time.Since(claimStarted)),
 	)
 
 	summary := s.runBatch(ctx, events, batchID, workers, s.processClaimedEvent)
 	summary.Duration = time.Since(started)
 	attrs := []any{
-		"batch_id", batchID,
-		"events_claimed", len(events),
-		"processed", summary.Processed,
-		"failed", summary.Failed,
-		"no_match", summary.NoMatch,
-		"duplicate", summary.Duplicate,
-		"total_duration_ms", summary.Duration.Milliseconds(),
+		"event", "batch.completed",
+		slog.Group("batch",
+			"id", batchID,
+			"events_claimed", len(events),
+			"processed", summary.Processed,
+			"failed", summary.Failed,
+			"no_match", summary.NoMatch,
+			"duplicate", summary.Duplicate,
+		),
+		timingGroup(summary.Duration),
 	}
 	if summary.Failed > 0 {
-		log.Warn("batch completed with failures", attrs...)
+		attrs = append(attrs, decisionGroup("completed_with_failures", "one or more events failed"))
+		log.Warn("Automation batch completed with failures", attrs...)
 	} else {
-		log.Info("batch completed", attrs...)
+		log.Info("Automation batch completed", attrs...)
 	}
 	return summary.Processed, nil
 }
@@ -746,11 +801,12 @@ func (s *Service) runBatch(
 // retry decision. The event status is only written as processed when the
 // database update succeeds.
 func (s *Service) processClaimedEvent(ctx context.Context, event *Event, batchID string, worker int) (eventStatus, error) {
-	log := observability.FromContext(ctx)
+	log := observability.FromContext(ctx).With("service", "workflows")
 	attempt := event.Attempts + 1
-	log.Info("event processing started",
+	log.Info("Automation event processing started",
+		"event", "event.processing.started",
 		"attempt", attempt,
-		"created_at", event.CreatedAt.UTC().Format(time.RFC3339Nano),
+		"event_created_at", event.CreatedAt.UTC().Format(time.RFC3339Nano),
 	)
 
 	outcome, err := s.processEvent(ctx, event)
@@ -758,28 +814,35 @@ func (s *Service) processClaimedEvent(ctx context.Context, event *Event, batchID
 		s.metrics.EventsFailed.Add(1)
 		markErr := s.repo.MarkEventFailed(ctx, event.ID, attempt, err.Error())
 		backoff := time.Duration(1<<min(attempt, 6)) * time.Second
+		retryAttrs := []any{"scheduled", markErr == nil}
+		if markErr == nil {
+			retryAttrs = append(retryAttrs, "in_seconds", int(backoff.Seconds()))
+		} else {
+			retryAttrs = append(retryAttrs, "error", observability.RedactText(markErr.Error()))
+		}
 		attrs := []any{
+			"event", "event.processing.failed",
 			"attempt", attempt,
-			"error", err,
-			"retry_scheduled", markErr == nil,
-			"retry_in_seconds", int(backoff.Seconds()),
+			errorGroup("processing_failed", err.Error(), false),
+			slog.Group("retry", retryAttrs...),
 		}
-		if markErr != nil {
-			attrs = append(attrs, "retry_error", markErr)
-		}
-		log.Error("event processing failed", attrs...)
+		log.Error("Automation event processing failed", attrs...)
 		return eventStatusFailed, err
 	}
 
 	if markErr := s.repo.MarkEventProcessed(ctx, event.ID); markErr != nil {
 		s.metrics.EventsFailed.Add(1)
-		log.Error("persist event processed status failed",
-			"final_status", outcome.Status,
-			"error", markErr,
+		log.Error("Automation event status could not be persisted",
+			"event", "event.status.persist_failed",
+			decisionGroup(string(outcome.Status), ""),
+			errorGroup("persistence_error", markErr.Error(), true),
 		)
 		// Requeue rather than leaving the row stuck in processing.
 		if retryErr := s.repo.MarkEventFailed(ctx, event.ID, attempt, "status update failed: "+markErr.Error()); retryErr != nil {
-			log.Error("requeue event after status failure failed", "error", retryErr)
+			log.Error("Automation event could not be requeued",
+				"event", "event.requeue.failed",
+				errorGroup("persistence_error", retryErr.Error(), true),
+			)
 		}
 		return eventStatusFailed, markErr
 	}
@@ -791,28 +854,33 @@ func (s *Service) processClaimedEvent(ctx context.Context, event *Event, batchID
 	case eventStatusDuplicate:
 		s.metrics.EventsDuplicate.Add(1)
 	}
-	log.Info("event status persisted",
-		"final_status", outcome.Status,
-		"workflows_found", outcome.WorkflowsFound,
-		"workflows_matched", outcome.WorkflowsMatched,
-		"workflows_executed", outcome.WorkflowsExecuted,
-		"successful_workflows", outcome.Succeeded,
-		"failed_workflows", outcome.Failed,
-		"total_duration_ms", outcome.Duration.Milliseconds(),
+	log.Info("Automation event status persisted",
+		"event", "event.status.persisted",
+		decisionGroup(string(outcome.Status), "",
+			"workflows_found", outcome.WorkflowsFound,
+			"workflows_matched", outcome.WorkflowsMatched,
+			"workflows_executed", outcome.WorkflowsExecuted,
+			"succeeded", outcome.Succeeded,
+			"failed", outcome.Failed,
+		),
+		timingGroup(outcome.Duration),
 	)
 	return outcome.Status, nil
 }
 
 func (s *Service) processEvent(ctx context.Context, event *Event) (eventOutcome, error) {
 	started := time.Now()
-	log := observability.FromContext(ctx)
+	log := observability.FromContext(ctx).With("service", "workflows")
 	outcome := eventOutcome{
 		EventID: event.ID, EventType: event.EventType, BusinessID: event.BusinessID,
 	}
 
 	workflows, err := s.repo.ActiveWorkflowsForEvent(ctx, event.BusinessID)
 	if err != nil {
-		log.Error("retrieve matching workflows failed", "error", err)
+		log.Error("Matching workflows could not be retrieved",
+			"event", "workflow.candidates.failed",
+			errorGroup("query_failed", err.Error(), true),
+		)
 		outcome.Duration = time.Since(started)
 		outcome.Status = eventStatusFailed
 		outcome.Err = err
@@ -827,17 +895,23 @@ func (s *Service) processEvent(ctx context.Context, event *Event) (eventOutcome,
 		workflowNames = append(workflowNames, workflows[i].Name)
 		workflowStatuses = append(workflowStatuses, string(workflows[i].Status))
 	}
-	log.Info("matching workflows retrieved",
-		"query", "status=active AND published_version > 0",
-		"workflows_found", len(workflows),
-		"workflow_ids", workflowIDs,
-		"workflow_names", workflowNames,
-		"workflow_statuses", workflowStatuses,
+	log.Info("Matching workflows retrieved",
+		"event", "workflow.candidates.found",
+		slog.Group("candidates",
+			"query", "status=active AND published_version > 0",
+			"count", len(workflows),
+			slog.Any("ids", workflowIDs),
+			slog.Any("names", workflowNames),
+			slog.Any("statuses", workflowStatuses),
+		),
 	)
 
 	var payload map[string]any
 	if err := json.Unmarshal(event.Payload, &payload); err != nil {
-		log.Warn("event payload could not be decoded", "error", err)
+		log.Warn("Automation event payload could not be decoded",
+			"event", "event.payload.invalid",
+			errorGroup("decode_failed", err.Error(), false),
+		)
 	}
 	order, _ := payload["order"].(map[string]any)
 	message, _ := payload["message"].(map[string]any)
@@ -870,13 +944,11 @@ func (s *Service) processEvent(ctx context.Context, event *Event) (eventOutcome,
 		graph, err := ParseGraph(w.PublishedGraph)
 		if err != nil {
 			executionErrors = append(executionErrors, err)
-			log.Error("workflow graph could not be parsed",
-				"workflow_id", w.ID,
-				"workflow_name", w.Name,
-				"workflow_version", w.PublishedVersion,
-				"decision", "FAILED",
-				"reason", "published graph is invalid",
-				"error", err,
+			log.Error("Workflow graph could not be parsed",
+				"event", "workflow.failed",
+				workflowGroup(w.ID.String(), w.Name, "version", w.PublishedVersion),
+				decisionGroup("FAILED", "published graph is invalid"),
+				errorGroup("invalid_graph", err.Error(), false),
 			)
 			continue
 		}
@@ -885,39 +957,42 @@ func (s *Service) processEvent(ctx context.Context, event *Event) (eventOutcome,
 			if observability.IsDevelopment() {
 				level = slog.LevelInfo
 			}
-			log.Log(ctx, level, "workflow skipped",
-				"workflow_id", w.ID,
-				"workflow_name", w.Name,
-				"trigger_types", workflowTriggerTypes(graph),
-				"event_type", event.EventType,
-				"trigger_match", false,
-				"decision", "SKIPPED",
-				"reason", "workflow does not listen for this event",
+			log.Log(ctx, level, "Workflow skipped",
+				"event", "workflow.skipped",
+				workflowGroup(w.ID.String(), w.Name, "version", w.PublishedVersion),
+				triggerGroup(event.EventType, eventSource(event.EventType), false,
+					slog.Any("accepted_types", workflowTriggerTypes(graph)),
+				),
+				decisionGroup("SKIPPED", "workflow does not listen for this event"),
 			)
 			continue
 		}
 		outcome.WorkflowsMatched++
-		log.Info("workflow matched",
-			"workflow_id", w.ID,
-			"workflow_name", w.Name,
-			"workflow_version", w.PublishedVersion,
-			"trigger_types", workflowTriggerTypes(graph),
-			"trigger_match", true,
-			"nodes_in_workflow", len(graph.Nodes),
-			"decision", "MATCHED",
+		log.Info("Workflow matched",
+			"event", "workflow.matched",
+			workflowGroup(w.ID.String(), w.Name,
+				"version", w.PublishedVersion,
+				"nodes", len(graph.Nodes),
+			),
+			triggerGroup(event.EventType, eventSource(event.EventType), true,
+				slog.Any("accepted_types", workflowTriggerTypes(graph)),
+			),
+			decisionGroup("MATCHED", ""),
 		)
 		exec := &Execution{
 			BusinessID: event.BusinessID, WorkflowID: w.ID,
 			WorkflowVersion: w.PublishedVersion, EventID: &event.ID,
 			TriggerType: event.EventType, Status: ExecutionQueued, Mode: "live",
 			Context: models.JSONB(raw), CorrelationID: traceID,
+			// Display-only; GORM ignores it, logs use it to name the workflow.
+			WorkflowName: w.Name,
 		}
 		created, err := s.repo.CreateExecutionIfAbsent(ctx, exec)
 		if err != nil {
-			log.Error("create execution record failed",
-				"workflow_id", w.ID,
-				"workflow_name", w.Name,
-				"error", err,
+			log.Error("Workflow execution could not be created",
+				"event", "workflow.execution.create_failed",
+				workflowGroup(w.ID.String(), w.Name),
+				errorGroup("persistence_error", err.Error(), true),
 			)
 			outcome.Duration = time.Since(started)
 			outcome.Status = eventStatusFailed
@@ -927,28 +1002,28 @@ func (s *Service) processEvent(ctx context.Context, event *Event) (eventOutcome,
 		}
 		if !created {
 			outcome.Duplicates++
-			log.Info("workflow execution skipped",
-				"workflow_id", w.ID,
-				"workflow_name", w.Name,
-				"decision", "SKIPPED_DUPLICATE",
-				"reason", "an execution for this event and workflow already exists",
+			log.Info("Workflow execution skipped",
+				"event", "workflow.execution.skipped",
+				workflowGroup(w.ID.String(), w.Name),
+				decisionGroup("SKIPPED_DUPLICATE", "an execution for this event and workflow already exists"),
 			)
 			continue
 		}
 		outcome.WorkflowsExecuted++
-		log.Info("workflow execution created",
-			"workflow_id", w.ID,
-			"workflow_name", w.Name,
-			"execution_id", exec.ID,
-			"workflow_version", w.PublishedVersion,
+		log.Info("Workflow execution created",
+			"event", "workflow.execution.created",
+			workflowGroup(w.ID.String(), w.Name,
+				"execution_id", exec.ID.String(),
+				"version", w.PublishedVersion,
+			),
 		)
 		if err := s.runExecution(ctx, exec, graph, s.deps, "live"); err != nil {
 			outcome.Failed++
 			executionErrors = append(executionErrors, err)
-			log.Error("workflow execution could not persist its result",
-				"workflow_id", w.ID,
-				"execution_id", exec.ID,
-				"error", err,
+			log.Error("Workflow execution result could not be persisted",
+				"event", "workflow.execution.failed",
+				workflowGroup(w.ID.String(), w.Name, "execution_id", exec.ID.String()),
+				errorGroup("persistence_error", err.Error(), true),
 			)
 			continue
 		}
@@ -976,32 +1051,37 @@ func (s *Service) processEvent(ctx context.Context, event *Event) (eventOutcome,
 }
 
 func logEventCompleted(log *slog.Logger, outcome *eventOutcome) {
-	message := "event processing completed"
+	message := "Automation event processing completed"
+	eventName := "event.processing.completed"
 	level := slog.LevelInfo
 	switch outcome.Status {
 	case eventStatusNoMatch:
-		message = "event processing completed with no matching workflow"
+		message = "Automation event processing completed with no matching workflow"
 	case eventStatusDuplicate:
-		message = "event processing completed without new executions"
+		message = "Automation event processing completed without new executions"
 	case eventStatusProcessedFailure:
-		message = "event processing completed with workflow failures"
+		message = "Automation event processing completed with workflow failures"
 		level = slog.LevelWarn
 	case eventStatusFailed:
-		message = "event processing failed"
+		message = "Automation event processing failed"
+		eventName = "event.processing.failed"
 		level = slog.LevelError
 	}
 	attrs := []any{
-		"final_status", outcome.Status,
-		"workflows_found", outcome.WorkflowsFound,
-		"workflows_matched", outcome.WorkflowsMatched,
-		"workflows_executed", outcome.WorkflowsExecuted,
-		"successful_workflows", outcome.Succeeded,
-		"failed_workflows", outcome.Failed,
-		"duplicate_workflows", outcome.Duplicates,
-		"total_duration_ms", outcome.Duration.Milliseconds(),
+		"event", eventName,
+		triggerGroup(outcome.EventType, eventSource(outcome.EventType), outcome.WorkflowsMatched > 0),
+		decisionGroup(string(outcome.Status), "",
+			"workflows_found", outcome.WorkflowsFound,
+			"workflows_matched", outcome.WorkflowsMatched,
+			"workflows_executed", outcome.WorkflowsExecuted,
+			"succeeded", outcome.Succeeded,
+			"failed", outcome.Failed,
+			"duplicates", outcome.Duplicates,
+		),
+		timingGroup(outcome.Duration),
 	}
 	if outcome.Err != nil {
-		attrs = append(attrs, "error", outcome.Err)
+		attrs = append(attrs, errorGroup("processing_failed", outcome.Err.Error(), false))
 	}
 	log.Log(context.Background(), level, message, attrs...)
 }
@@ -1013,87 +1093,146 @@ func logEventCompleted(log *slog.Logger, outcome *eventOutcome) {
 // enrichContext fills customer contact details, tags and the merchant's phone
 // from the business's own records. Order events resolve the customer by id;
 // inbound message events resolve the customer by the sender's phone.
-func (s *Service) enrichContext(ctx context.Context, businessID uuid.UUID, execCtx map[string]any) {
+
+func (s *Service) enrichContext(
+	ctx context.Context,
+	businessID uuid.UUID,
+	execCtx map[string]any,
+) {
 	order, _ := execCtx["order"].(map[string]any)
 	message, _ := execCtx["message"].(map[string]any)
-	if order == nil && message == nil {
-		return
-	}
-	var customerID, phone string
-	if order != nil {
-		customerID, _ = order["customer_id"].(string)
-		phone, _ = order["customer_phone"].(string)
-	}
-	if message != nil {
-		if v, ok := message["customer_id"].(string); ok && v != "" {
-			customerID = v
+
+	// --------------------------------------------------
+	// 1. Enrich customer information
+	// --------------------------------------------------
+
+	if order != nil || message != nil {
+		var customerID, phone string
+
+		if order != nil {
+			customerID, _ = order["customer_id"].(string)
+			phone, _ = order["customer_phone"].(string)
 		}
-		if v, ok := message["from"].(string); ok && v != "" {
-			phone = v
-		}
-	}
-	if customerID != "" || phone != "" {
-		var row struct {
-			FirstName string
-			LastName  string
-			Phone     string
-			Email     string
-			TagsText  string
-		}
-		query := `
-			SELECT first_name, last_name,
-			       COALESCE(phone, '') AS phone,
-			       COALESCE(email, '') AS email,
-			       COALESCE(tags::text, '[]') AS tags_text
-			FROM customers WHERE id = ? AND business_id = ? LIMIT 1`
-		arg := customerID
-		if customerID == "" {
-			query = `
-			SELECT first_name, last_name,
-			       COALESCE(phone, '') AS phone,
-			       COALESCE(email, '') AS email,
-			       COALESCE(tags::text, '[]') AS tags_text
-			FROM customers WHERE phone = ? AND business_id = ? LIMIT 1`
-			arg = phone
-		}
-		if err := s.repo.DB().WithContext(ctx).Raw(query, arg, businessID).Scan(&row).Error; err != nil {
-			s.logger.Warn("workflow customer enrichment failed", "business_id", businessID, "customer_id", customerID, "error", err)
-		} else {
-			name := strings.TrimSpace(row.FirstName + " " + row.LastName)
-			contacts := map[string]any{"customer_name": name, "customer_phone": row.Phone, "customer_email": row.Email}
-			for key, value := range contacts {
-				text, _ := value.(string)
-				if text == "" {
-					continue
-				}
-				if order != nil {
-					order[key] = text
-				}
-				execCtx[key] = text
+
+		if message != nil {
+			if v, ok := message["customer_id"].(string); ok && v != "" {
+				customerID = v
 			}
-			var tags []string
-			_ = json.Unmarshal([]byte(row.TagsText), &tags)
-			if len(tags) > 0 {
-				if order != nil {
-					order["customer_tags"] = tags
+
+			if v, ok := message["from"].(string); ok && v != "" {
+				phone = v
+			}
+		}
+
+		if customerID != "" || phone != "" {
+			var row struct {
+				FirstName string
+				LastName  string
+				Phone     string
+				Email     string
+				TagsText  string
+			}
+
+			query := `
+                SELECT first_name, last_name,
+                       COALESCE(phone, '') AS phone,
+                       COALESCE(email, '') AS email,
+                       COALESCE(tags::text, '[]') AS tags_text
+                FROM customers
+                WHERE id = ? AND business_id = ?
+                LIMIT 1
+            `
+
+			arg := customerID
+
+			if customerID == "" {
+				query = `
+                    SELECT first_name, last_name,
+                           COALESCE(phone, '') AS phone,
+                           COALESCE(email, '') AS email,
+                           COALESCE(tags::text, '[]') AS tags_text
+                    FROM customers
+                    WHERE phone = ? AND business_id = ?
+                    LIMIT 1
+                `
+				arg = phone
+			}
+
+			if err := s.repo.DB().
+				WithContext(ctx).
+				Raw(query, arg, businessID).
+				Scan(&row).Error; err != nil {
+
+				s.logger.With("service", "workflows").Warn(
+					"Workflow customer context enrichment failed",
+					"event", "workflow.context.customer_enrichment_failed",
+					"business_id", businessID,
+					"customer_id", customerID,
+					errorGroup("enrichment_failed", err.Error(), false),
+				)
+			} else {
+				name := strings.TrimSpace(
+					row.FirstName + " " + row.LastName,
+				)
+
+				contacts := map[string]string{
+					"customer_name":  name,
+					"customer_phone": row.Phone,
+					"customer_email": row.Email,
 				}
-				execCtx["customer_tags"] = tags
+
+				for key, value := range contacts {
+					if value == "" {
+						continue
+					}
+
+					if order != nil {
+						order[key] = value
+					}
+
+					execCtx[key] = value
+				}
+
+				var tags []string
+				if err := json.Unmarshal(
+					[]byte(row.TagsText),
+					&tags,
+				); err == nil && len(tags) > 0 {
+					if order != nil {
+						order["customer_tags"] = tags
+					}
+
+					execCtx["customer_tags"] = tags
+				}
 			}
 		}
 	}
 
-	var owner struct {
-		Phone string `gorm:"column:phone"`
+	// --------------------------------------------------
+	// 2. Enrich merchant information
+	// --------------------------------------------------
+
+	user, err := s.userRepo.GetUserFromBusinessId(ctx, businessID)
+
+	if err != nil {
+		s.logger.With("service", "workflows").Warn(
+			"Workflow merchant context enrichment failed",
+			"event", "workflow.context.merchant_enrichment_failed",
+			"business_id", businessID,
+			errorGroup("merchant_lookup_failed", err.Error(), false),
+		)
+		return
 	}
-	if err := s.repo.DB().WithContext(ctx).Raw(`
-		SELECT COALESCE(u.phone, '') AS phone FROM business_members m
-		JOIN users u ON u.id = m.user_id
-		WHERE m.business_id = ? AND m.role IN ('owner','admin')
-		  AND m.status = 'active' AND COALESCE(u.phone, '') <> ''
-		ORDER BY CASE m.role WHEN 'owner' THEN 0 ELSE 1 END
-		LIMIT 1`, businessID).Scan(&owner).Error; err == nil && owner.Phone != "" {
-		execCtx["merchant_phone"] = owner.Phone
+
+	if user != nil {
+		if user.Phone != "" {
+			execCtx["merchant_phone"] = user.Phone
+		}
+		if user.Email != "" {
+			execCtx["merchant_email"] = user.Email
+		}
 	}
+
 }
 
 // rehydrateContext restores typed values that JSON unmarshalling turns into

@@ -157,6 +157,7 @@ func (s *Service) ActivateProvider(ctx context.Context, businessID uuid.UUID, sl
 	stored := storedProviderConfig(*existing)
 	stored["platform_managed"] = true
 	stored["activated_at"] = time.Now().UTC().Format(time.RFC3339)
+	s.subscribeDeliveryWebhook(ctx, slug, effective, stored)
 
 	provider, err := s.repo.SetProviderConnection(ctx, businessID, slug, entry.Name, true, stored)
 	if err != nil {
@@ -192,6 +193,7 @@ func (s *Service) ProviderSetupOptions(ctx context.Context, businessID uuid.UUID
 			s.refreshProviderSetup(ctx, businessID, slug, *provider, cached)
 		}
 		setup := scopeProviderSetup(*provider, cached.setup())
+		setup.WebhookURL = s.carrierWebhookURL(slug)
 		return &setup, nil
 	}
 
@@ -208,6 +210,7 @@ func (s *Service) ProviderSetupOptions(ctx context.Context, businessID uuid.UUID
 	}
 	s.saveProviderSetupCache(ctx, businessID, slug, previous, setup)
 	scoped := scopeProviderSetup(*provider, setup)
+	scoped.WebhookURL = s.carrierWebhookURL(slug)
 	return &scoped, nil
 }
 

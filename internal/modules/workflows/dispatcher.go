@@ -29,11 +29,17 @@ func (s *Service) StartDispatcher(ctx context.Context, interval time.Duration) {
 				func() {
 					defer func() {
 						if r := recover(); r != nil {
-							s.logger.Error("automation dispatcher panic", "error", fmt.Sprint(r))
+							s.logger.With("service", "workflows").Error("Automation dispatcher panic",
+								"event", "dispatcher.panic",
+								errorGroup("panic", fmt.Sprint(r), false),
+							)
 						}
 					}()
 					if _, err := s.ProcessPendingEvents(ctx, 20); err != nil {
-						s.logger.Error("automation dispatcher poll failed", "error", err)
+						s.logger.With("service", "workflows").Error("Automation dispatcher poll failed",
+							"event", "dispatcher.poll_failed",
+							errorGroup("poll_failed", err.Error(), true),
+						)
 					}
 				}()
 			}

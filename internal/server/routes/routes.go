@@ -90,15 +90,16 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 	if err != nil {
 		return err
 	}
-	mailSender, err := newMailSender(cfg, logger)
+	mailTransport, err := newMailSender(cfg, logger)
 	if err != nil {
 		return err
 	}
-	if demoSender, ok := mailSender.(*email.DemoSender); ok {
+	if demoSender, ok := mailTransport.(*email.DemoSender); ok {
 		// Development only: newMailSender never returns the demo sender in
 		// production, so this inbox cannot exist on a production server.
 		registerDevMailOutbox(app, demoSender, logger)
 	}
+	mailSender := email.NewMailer(mailTransport, logger, cfg.MailSendLive)
 	users := userrepository.New(db)
 	authRepository := authrepository.New(db)
 	authService := authservice.New(
@@ -255,6 +256,10 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 		logger.Info("migrated plaintext credentials to encrypted storage", "count", migrated)
 	}
 	whatsappHandler := whatsapp.NewHandler(whatsappService)
+	// The manual Meta connection is developer tooling: it resolves the
+	// signed-in account through the users repository and only the developer
+	// account may use it.
+	whatsappHandler.SetDeveloperAccess(users)
 	whatsapp.RegisterProtectedRoutes(protectedCatalogue.Group("/integrations/whatsapp"), whatsappHandler)
 	whatsapp.RegisterPublicRoutes(api.Group("/integrations/whatsapp"), whatsappHandler)
 
@@ -397,14 +402,19 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 	workflowDeps.SetDeliveryAssigner(deliveryService)
 	workflowService := workflows.NewService(
 		workflowRepo,
+		users,
 		workflowDeps,
 		logger.With("module", "workflows"),
 	)
 	workflowService.SetExecutionUsageHook(billingService.RecordWorkflowExecution)
 	workflowService.SetWorkerCount(cfg.WorkflowWorkers)
+	// Carriers post shipment status here; without a public origin Terminal
+	// Africa cannot be subscribed, so activation logs the gap instead of failing.
+	workflowService.SetPublicBaseURL(cfg.PublicAPIBaseURL)
 	workflowHandler := workflows.NewHandler(workflowService)
 	workflows.RegisterRoutes(protectedCatalogue, workflowHandler)
 	workflows.RegisterShippingRoutes(protectedCatalogue, workflowHandler)
+	workflows.RegisterDeliveryWebhookRoutes(api, workflowHandler)
 	orderService.SetLogger(logger.With("module", "orders"))
 	orderService.SetEventSink(workflowService)
 	dispatcherCtx, stopDispatcher := context.WithCancel(context.Background())
@@ -662,7 +672,10 @@ func registerDevWhatsAppInbound(
 	logger.Warn("development WhatsApp inbound simulator exposed", "path", "/dev/whatsapp/inbound")
 }
 
-func newMailSender(cfg *config.Config, logger *slog.Logger) (email.Sender, error) {
+// newMailSender selects the provider transport. The provider is swappable
+// (Brevo today, Mailtrap or another platform later) because modules only ever
+// see email.Sender, not the transport itself.
+func newMailSender(cfg *config.Config, logger *slog.Logger) (email.Transport, error) {
 	provider := cfg.MailProvider
 	if provider == "" && !strings.EqualFold(cfg.Environment, "production") {
 		provider = "demo"

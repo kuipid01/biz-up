@@ -2,6 +2,7 @@ package workflows
 
 import (
 	"fmt"
+	"net/mail"
 	"net/url"
 	"strings"
 )
@@ -193,6 +194,19 @@ func validateNodeConfig(n GraphNode, spec NodeSpec, res *ValidationResult) {
 		res.Errors = append(res.Errors, issue("MISSING_NODE_CONFIG", n.ID, key, "error",
 			fmt.Sprintf("%s needs %q to be configured.", n.Label, key),
 			Resolution{Type: "configure_node", Message: "Open the node and complete its settings."}))
+	}
+
+	// An email step must carry an address: publishing a workflow whose email
+	// node is addressed to a phone number would only fail at delivery time.
+	if strings.EqualFold(stringValue(n.Config["channel"]), "email") || spec.RequiresChannel == "email" {
+		raw, _ := n.Config["recipient"].(string)
+		if trimmed := strings.TrimSpace(raw); trimmed != "" {
+			if _, err := mail.ParseAddress(trimmed); err != nil {
+				res.Errors = append(res.Errors, issue("INVALID_RECIPIENT", n.ID, "recipient", "error",
+					fmt.Sprintf("%s sends email, but %q is not an email address.", n.Label, trimmed),
+					Resolution{Type: "configure_node", Message: "Enter an email address for this step."}))
+			}
+		}
 	}
 
 	switch n.Type {

@@ -109,6 +109,10 @@ func orderEventData(order *Order) map[string]any {
 	if order.CustomerID != nil {
 		data["customer_id"] = order.CustomerID.String()
 	}
+	if order.BusinessID != uuid.Nil {
+		data["business_id"] = order.BusinessID.String()
+	}
+
 	return data
 }
 

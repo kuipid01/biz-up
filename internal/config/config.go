@@ -65,6 +65,9 @@ type Config struct {
 	BrevoAPIKey             string `json:"-"`
 	MailFrom                string `json:"-"`
 	MailFromName            string `json:"-"`
+	// MailSendLive mirrors MAIL_SEND_LIVE. When false every send is printed to
+	// the console instead of being delivered.
+	MailSendLive            bool   `json:"-"`
 	PaystackSecretKey       string `json:"-"`
 	PaystackBaseURL         string `json:"-"`
 	DPOCompanyToken         string `json:"-"`
@@ -139,8 +142,28 @@ func Load() (*Config, error) {
 		envVal = strings.TrimSpace(os.Getenv("NODE_ENV"))
 	}
 	environment := GetEnv(envVal, "development")
+	mailFrom := strings.TrimSpace(os.Getenv("MAIL_FROM"))
+	if mailFrom == "" {
+		mailFrom = strings.TrimSpace(os.Getenv("BREVO_SENDER_EMAIL"))
+	}
+	if mailFrom == "" {
+		mailFrom = strings.TrimSpace(os.Getenv("BREVO_SENDER"))
+	}
+	mailFromName := GetEnv(os.Getenv("MAIL_FROM_NAME"),
+		GetEnv(os.Getenv("BREVO_SENDER_NAME"), GetEnv(os.Getenv("APP_NAME"), "MyApp")))
+	brevoAPIKey := strings.TrimSpace(os.Getenv("BREVO_API_KEY"))
+	// MAIL_SEND_LIVE defaults to true so configured providers deliver mail.
+	// Set it to false to print every message to the console instead.
+	mailSendLive, err := parseBool(os.Getenv("MAIL_SEND_LIVE"), true)
+	if err != nil {
+		return nil, fmt.Errorf("MAIL_SEND_LIVE: %w", err)
+	}
+	// An explicit MAIL_PROVIDER always wins. Otherwise configured Brevo
+	// credentials mean live delivery; without them development keeps the
+	// console outbox and production still defaults to Brevo so a missing key
+	// fails loudly at startup.
 	defaultMailProvider := "demo"
-	if strings.EqualFold(environment, "production") {
+	if strings.EqualFold(environment, "production") || (brevoAPIKey != "" && mailFrom != "") {
 		defaultMailProvider = "brevo"
 	}
 
@@ -177,9 +200,10 @@ func Load() (*Config, error) {
 		CloudinaryAPISecret:        strings.TrimSpace(os.Getenv("CLOUDINARY_API_SECRET")),
 		CloudinaryFolder:           GetEnv(strings.TrimSpace(os.Getenv("CLOUDINARY_FOLDER")), "bizup"),
 		MailProvider:               strings.ToLower(strings.TrimSpace(GetEnv(os.Getenv("MAIL_PROVIDER"), defaultMailProvider))),
-		BrevoAPIKey:                strings.TrimSpace(os.Getenv("BREVO_API_KEY")),
-		MailFrom:                   strings.TrimSpace(os.Getenv("MAIL_FROM")),
-		MailFromName:               GetEnv(os.Getenv("MAIL_FROM_NAME"), GetEnv(os.Getenv("APP_NAME"), "MyApp")),
+		BrevoAPIKey:                brevoAPIKey,
+		MailFrom:                   mailFrom,
+		MailFromName:               mailFromName,
+		MailSendLive:               mailSendLive,
 		PaystackSecretKey:          paystackSecretKey(),
 		PaystackBaseURL:            GetEnv(strings.TrimSpace(os.Getenv("PAYSTACK_BASE_URL")), "https://api.paystack.co"),
 		DPOCompanyToken:            strings.TrimSpace(os.Getenv("DPO_COMPANY_TOKEN")),

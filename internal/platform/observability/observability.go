@@ -4,18 +4,20 @@
 package observability
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/lmittmann/tint"
-	"github.com/mattn/go-isatty"
 )
 
 // PayloadPolicy controls how much of an event payload reaches the log.
@@ -94,9 +96,10 @@ type Options struct {
 	Payloads    PayloadPolicy
 }
 
-// New builds the single application logger. Development gets readable,
-// colourised output with source locations; production gets JSON with stable
-// timestamp and message keys for log aggregation.
+// New builds the single application logger. Both environments use
+// slog.NewJSONHandler. Development pretty-prints every record so a terminal
+// shows one indented JSON object per log line; production keeps compact JSON
+// Lines with stable timestamp and message keys for log aggregation.
 func New(opts Options) (*slog.Logger, error) {
 	env := NormalizeEnvironment(opts.Environment)
 	currentEnvironment.Store(env)
@@ -146,11 +149,26 @@ func New(opts Options) (*slog.Logger, error) {
 			},
 		})
 	} else {
-		handler = tint.NewHandler(writer, &tint.Options{
-			Level:      level,
-			AddSource:  true,
-			TimeFormat: "15:04:05.000",
-			NoColor:    !writerIsTerminal(writer),
+		handler = slog.NewJSONHandler(&prettyJSONWriter{out: writer}, &slog.HandlerOptions{
+			Level:     level,
+			AddSource: true,
+			ReplaceAttr: func(_ []string, attr slog.Attr) slog.Attr {
+				switch attr.Key {
+				case slog.TimeKey:
+					if t, ok := attr.Value.Any().(time.Time); ok {
+						attr.Value = slog.StringValue(t.Format("15:04:05.000"))
+					}
+				case slog.MessageKey:
+					attr.Key = "message"
+				case slog.SourceKey:
+					// A full path on every record buries the data; file:line is
+					// enough to jump to the call site.
+					if src, ok := attr.Value.Any().(*slog.Source); ok {
+						attr.Value = slog.StringValue(fmt.Sprintf("%s:%d", filepath.Base(src.File), src.Line))
+					}
+				}
+				return attr
+			},
 		})
 	}
 
@@ -182,9 +200,48 @@ func ParseLevel(value string) (slog.Level, error) {
 	return level, nil
 }
 
-func writerIsTerminal(writer io.Writer) bool {
-	file, ok := writer.(*os.File)
-	return ok && isatty.IsTerminal(file.Fd())
+// prettyJSONWriter indents each record the JSON handler emits. Records are
+// terminated by a newline, so buffering by line keeps concurrent producers
+// from interleaving and needs no knowledge of the handler's internals.
+type prettyJSONWriter struct {
+	mu  sync.Mutex
+	out io.Writer
+	buf bytes.Buffer
+}
+
+func (p *prettyJSONWriter) Write(chunk []byte) (int, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	p.buf.Write(chunk)
+	for {
+		line, err := p.buf.ReadBytes('\n')
+		if err != nil {
+			// Incomplete record: put the read bytes back and wait for the rest.
+			p.buf.Write(line)
+			break
+		}
+		if err := p.writeRecord(line); err != nil {
+			return len(chunk), err
+		}
+	}
+	return len(chunk), nil
+}
+
+func (p *prettyJSONWriter) writeRecord(line []byte) error {
+	trimmed := bytes.TrimSpace(line)
+	if len(trimmed) == 0 {
+		return nil
+	}
+	var pretty bytes.Buffer
+	if err := json.Indent(&pretty, trimmed, "", "  "); err != nil {
+		// Not JSON (a panic line, for example): keep it verbatim.
+		pretty.Reset()
+		pretty.Write(trimmed)
+	}
+	pretty.WriteByte('\n')
+	_, err := p.out.Write(pretty.Bytes())
+	return err
 }
 
 // ─── Correlation ─────────────────────────────────────────────────────────────

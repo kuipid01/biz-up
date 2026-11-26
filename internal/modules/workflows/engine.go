@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net/mail"
 	"strings"
 	"time"
 
@@ -19,7 +20,7 @@ type Deps interface {
 	FindRider(ctx context.Context, businessID uuid.UUID, zone string) (*Rider, error)
 	AssignDelivery(ctx context.Context, businessID, orderID, riderID uuid.UUID, feeMinor int64) (map[string]any, error)
 	RequestQuote(ctx context.Context, businessID uuid.UUID, zone string, orderTotalMinor int64) ([]Quote, error)
-	BookDelivery(ctx context.Context, businessID uuid.UUID, quoteID string) (map[string]any, error)
+	BookDelivery(ctx context.Context, businessID uuid.UUID, orderID, quoteID string) (map[string]any, error)
 	Notify(ctx context.Context, businessID uuid.UUID, channel, recipient, message string, meta NotificationMeta) (string, error)
 	UpdateOrderStatus(ctx context.Context, businessID uuid.UUID, orderID, status string) error
 	AddCustomerTag(ctx context.Context, businessID uuid.UUID, customerID, tag string, remove bool) error
@@ -100,11 +101,14 @@ func RunGraphFrom(ctx context.Context, graph Graph, execCtx map[string]any, deps
 	}
 
 	if log != nil {
-		log.Info("workflow graph traversal starting",
-			"node_count", len(graph.Nodes),
-			"edge_count", len(graph.Edges),
-			"resumed_at", opts.StartAt,
-			"completed_nodes_count", len(opts.Completed),
+		log.Info("Workflow traversal started",
+			"event", "workflow.traversal.started",
+			slog.Group("graph",
+				"nodes", len(graph.Nodes),
+				"edges", len(graph.Edges),
+				"resumed_at", opts.StartAt,
+				"completed_nodes", len(opts.Completed),
+			),
 		)
 	}
 
@@ -125,16 +129,26 @@ func RunGraphFrom(ctx context.Context, graph Graph, execCtx map[string]any, deps
 	if opts.StartAt != "" {
 		node, ok := graph.Node(opts.StartAt)
 		if !ok {
+			failure := nodeErr("RESUME_NODE_MISSING", "The failed node %q is no longer in this workflow version.", opts.StartAt)
 			if log != nil {
-				log.Error("resume node missing in workflow version", "resume_node", opts.StartAt)
+				log.Error("Workflow traversal could not resume",
+					"event", "workflow.traversal.failed",
+					nodeGroup(opts.StartAt, "", "found", false),
+					errorGroup("RESUME_NODE_MISSING", failure.Error(), false),
+				)
 			}
-			return nil, nodeErr("RESUME_NODE_MISSING", "The failed node %q is no longer in this workflow version.", opts.StartAt)
+			return nil, failure
 		}
 		if visited[node.ID] {
+			failure := nodeErr("RESUME_NODE_COMPLETED", "The failed node %q is already marked completed.", opts.StartAt)
 			if log != nil {
-				log.Error("resume node already completed", "resume_node", opts.StartAt)
+				log.Error("Workflow traversal could not resume",
+					"event", "workflow.traversal.failed",
+					nodeGroup(opts.StartAt, "", "completed", true),
+					errorGroup("RESUME_NODE_COMPLETED", failure.Error(), false),
+				)
 			}
-			return nil, nodeErr("RESUME_NODE_COMPLETED", "The failed node %q is already marked completed.", opts.StartAt)
+			return nil, failure
 		}
 		queue = []GraphNode{node}
 	} else {
@@ -152,15 +166,27 @@ func RunGraphFrom(ctx context.Context, graph Graph, execCtx map[string]any, deps
 		if len(triggers) == 0 {
 			// Test executions always start; live ones only on a matching trigger.
 			if eventType != "" && eventType != "test" {
+				failure := nodeErr("NO_MATCHING_TRIGGER", "No trigger in this workflow matches event %q.", eventType)
 				if log != nil {
-					log.Warn("no trigger in workflow matches event", "event_type", eventType)
+					log.Warn("Workflow skipped because no trigger matched the event",
+						"event", "workflow.skipped",
+						triggerGroup(eventType, eventSource(eventType), false),
+						decisionGroup("SKIPPED", "no trigger in this workflow matches the event"),
+						errorGroup("NO_MATCHING_TRIGGER", failure.Error(), false),
+					)
 				}
-				return nil, nodeErr("NO_MATCHING_TRIGGER", "No trigger in this workflow matches event %q.", eventType)
+				return nil, failure
 			}
+			failure := nodeErr("MISSING_TRIGGER", "This workflow has no trigger.")
 			if log != nil {
-				log.Warn("workflow has no trigger node")
+				log.Warn("Workflow skipped because it has no trigger",
+					"event", "workflow.skipped",
+					triggerGroup(eventType, "", false),
+					decisionGroup("SKIPPED", "this workflow has no trigger"),
+					errorGroup("MISSING_TRIGGER", failure.Error(), false),
+				)
 			}
-			return nil, nodeErr("MISSING_TRIGGER", "This workflow has no trigger.")
+			return nil, failure
 		}
 		queue = append([]GraphNode{}, triggers...)
 	}
@@ -169,7 +195,10 @@ func RunGraphFrom(ctx context.Context, graph Graph, execCtx map[string]any, deps
 		select {
 		case <-ctx.Done():
 			if log != nil {
-				log.Warn("context cancelled during graph traversal", "error", ctx.Err())
+				log.Warn("Workflow traversal cancelled",
+					"event", "workflow.traversal.cancelled",
+					errorGroup("context_cancelled", ctx.Err().Error(), false),
+				)
 			}
 			return results, ctx.Err()
 		default:
@@ -184,14 +213,17 @@ func RunGraphFrom(ctx context.Context, graph Graph, execCtx map[string]any, deps
 
 		stepNumber := opts.StepOffset + len(results) + 1
 		if log != nil {
-			log.Log(ctx, observability.ExecutionLevel(), "step started",
-				"step_number", stepNumber,
-				"step_id", node.ID,
-				"action_type", node.Type,
-				"category", node.Category,
-				"configuration", observability.SanitizeMap(nodeConfigMap(node)),
-				"input_data", executionSnapshot(execCtx),
-				"data_references", templateReferences(stringValue(node.Config["template"]), execCtx),
+			log.Log(ctx, observability.ExecutionLevel(), "Workflow node started",
+				"event", "workflow.node.started",
+				nodeGroup(node.ID, node.Type,
+					"category", node.Category,
+					"index", stepNumber,
+				),
+				slog.Any("configuration", observability.SanitizeMap(nodeConfigMap(node))),
+				slog.Group("input",
+					slog.Any("data", executionSnapshot(execCtx)),
+					slog.Any("references", templateReferences(stringValue(node.Config["template"]), execCtx)),
+				),
 			)
 		}
 
@@ -208,14 +240,14 @@ func RunGraphFrom(ctx context.Context, graph Graph, execCtx map[string]any, deps
 		if err != nil {
 			code, retryable := actionFailure(err)
 			if log != nil {
-				log.Error("step failed",
-					"step_number", stepNumber,
-					"step_id", node.ID,
-					"action_type", node.Type,
-					"error_type", code,
-					"retryable", retryable,
-					"error", err.Error(),
-					"duration_ms", duration.Milliseconds(),
+				log.Error("Workflow node failed",
+					"event", "workflow.node.failed",
+					nodeGroup(node.ID, node.Type,
+						"index", stepNumber,
+						"status", "failed",
+					),
+					errorGroup(code, err.Error(), retryable),
+					timingGroup(duration),
 				)
 			}
 			res.Status = NodeFailed
@@ -224,14 +256,15 @@ func RunGraphFrom(ctx context.Context, graph Graph, execCtx map[string]any, deps
 			return results, err
 		}
 		if log != nil {
-			log.Log(ctx, observability.ExecutionLevel(), "step completed",
-				"step_number", stepNumber,
-				"step_id", node.ID,
-				"action_type", node.Type,
-				"status", "success",
-				"branch", branch,
-				"duration_ms", duration.Milliseconds(),
-				"output_data", observability.SanitizeValue(out),
+			log.Log(ctx, observability.ExecutionLevel(), "Workflow node completed",
+				"event", "workflow.node.completed",
+				nodeGroup(node.ID, node.Type,
+					"index", stepNumber,
+					"status", "completed",
+					"branch", branch,
+				),
+				slog.Any("output", observability.SanitizeValue(out)),
+				timingGroup(duration),
 			)
 		}
 		res.Status = NodeCompleted
@@ -240,21 +273,28 @@ func RunGraphFrom(ctx context.Context, graph Graph, execCtx map[string]any, deps
 		for _, edge := range adjacency[node.ID] {
 			if edge.SourceHandle != "" && branch != "" && edge.SourceHandle != branch {
 				if log != nil {
-					log.Debug("branch condition not matched, edge skipped",
-						"from_node", node.ID,
-						"to_node", edge.Target,
-						"edge_handle", edge.SourceHandle,
-						"active_branch", branch,
+					log.Debug("Workflow edge skipped",
+						"event", "workflow.edge.skipped",
+						slog.Group("edge",
+							"from", node.ID,
+							"to", edge.Target,
+							"handle", edge.SourceHandle,
+							"active_branch", branch,
+						),
+						decisionGroup("SKIPPED", "edge branch does not match the active branch"),
 					)
 				}
 				continue
 			}
 			if next, ok := graph.Node(edge.Target); ok && !visited[next.ID] {
 				if log != nil {
-					log.Info("following edge to next node",
-						"from_node", node.ID,
-						"to_node", next.ID,
-						"branch", branch,
+					log.Info("Workflow edge traversed",
+						"event", "workflow.edge.traversed",
+						slog.Group("edge",
+							"from", node.ID,
+							"to", next.ID,
+							"branch", branch,
+						),
 					)
 				}
 				queue = append(queue, next)
@@ -308,10 +348,10 @@ func executeNode(ctx context.Context, node GraphNode, execCtx map[string]any, de
 		}
 		out["accepted"] = true
 		if log != nil {
-			log.Info("trigger node accepted event",
-				"node_id", node.ID,
-				"node_type", node.Type,
-				"event_type", execCtx["event_type"],
+			log.Info("Trigger accepted the event",
+				"event", "trigger.accepted",
+				nodeGroup(node.ID, node.Type),
+				triggerGroup(stringValue(execCtx["event_type"]), "", true),
 			)
 		}
 		return out, "", nil
@@ -326,12 +366,13 @@ func executeNode(ctx context.Context, node GraphNode, execCtx map[string]any, de
 			branch = "yes"
 		}
 		if log != nil {
-			log.Info("condition evaluated",
-				"node_id", node.ID,
-				"condition_type", node.Type,
-				"matched", matched,
-				"branch", branch,
-				"detail", detail,
+			log.Info("Decision evaluated",
+				"event", "decision.evaluated",
+				nodeGroup(node.ID, node.Type),
+				decisionGroup(branch, detail,
+					"matched", matched,
+					"branch", branch,
+				),
 			)
 		}
 		return out, branch, nil
@@ -341,9 +382,10 @@ func executeNode(ctx context.Context, node GraphNode, execCtx map[string]any, de
 		out["waited_minutes"] = minutes
 		out["note"] = "Wait is recorded; scheduling is handled by the queue."
 		if log != nil {
-			log.Info("flow wait node evaluated",
-				"node_id", node.ID,
-				"wait_minutes", minutes,
+			log.Info("Wait node recorded",
+				"event", "workflow.wait.recorded",
+				nodeGroup(node.ID, node.Type, "wait_minutes", minutes),
+				decisionGroup("recorded", "wait scheduling is handled by the queue"),
 			)
 		}
 		return out, "", nil
@@ -351,30 +393,43 @@ func executeNode(ctx context.Context, node GraphNode, execCtx map[string]any, de
 	case node.Type == "delivery_find_rider":
 		zone := orderField(execCtx, "zone")
 		if log != nil {
-			log.Info("searching for available rider", "node_id", node.ID, "zone", zone)
+			log.Info("Searching for an available rider",
+				"event", "delivery.rider.search.started",
+				nodeGroup(node.ID, node.Type),
+				slog.Group("input", "zone", zone),
+			)
 		}
 		rider, err := deps.FindRider(ctx, businessID, zone)
 		if err != nil {
 			if log != nil {
-				log.Warn("no available rider found", "node_id", node.ID, "zone", zone, "error", err)
+				log.Warn("No available rider found",
+					"event", "delivery.rider.search.failed",
+					nodeGroup(node.ID, node.Type),
+					slog.Group("input", "zone", zone),
+					errorGroup("NO_AVAILABLE_RIDER", err.Error(), false),
+				)
 			}
 			return out, "", &ExecutionError{Code: "NO_AVAILABLE_RIDER", Message: err.Error()}
 		}
 		execCtx["assigned_rider"] = rider.Name
 		execCtx["assigned_rider_id"] = rider.ID.String()
 		execCtx["assigned_rider_phone"] = rider.Phone
+		execCtx["assigned_rider_email"] = rider.Email
 		out["rider_id"] = rider.ID.String()
 		out["rider_name"] = rider.Name
 		out["phone"] = rider.Phone
 		out["fee_minor"] = rider.FeeMinor
 		if log != nil {
-			log.Info("available rider found",
-				"node_id", node.ID,
-				"rider_id", rider.ID,
-				"rider_name", rider.Name,
-				"rider_phone", rider.Phone,
-				"fee_minor", rider.FeeMinor,
-				"zone", zone,
+			log.Info("Available rider found",
+				"event", "delivery.rider.search.completed",
+				nodeGroup(node.ID, node.Type),
+				slog.Any("output", observability.SanitizeMap(map[string]any{
+					"rider_id":    rider.ID.String(),
+					"rider_name":  rider.Name,
+					"rider_phone": rider.Phone,
+					"fee_minor":   rider.FeeMinor,
+					"zone":        zone,
+				})),
 			)
 		}
 		return out, "", nil
@@ -382,30 +437,43 @@ func executeNode(ctx context.Context, node GraphNode, execCtx map[string]any, de
 	case node.Type == "delivery_assign_rider":
 		zone := orderField(execCtx, "zone")
 		if log != nil {
-			log.Info("locating rider for delivery assignment", "node_id", node.ID, "zone", zone)
+			log.Info("Assigning a rider to the delivery",
+				"event", "delivery.assignment.started",
+				nodeGroup(node.ID, node.Type),
+				slog.Group("input", "zone", zone),
+			)
 		}
 		rider, err := deps.FindRider(ctx, businessID, zone)
 		if err != nil {
 			if log != nil {
-				log.Warn("rider lookup failed for assignment", "node_id", node.ID, "zone", zone, "error", err)
+				log.Warn("Rider lookup failed for assignment",
+					"event", "delivery.assignment.failed",
+					nodeGroup(node.ID, node.Type),
+					slog.Group("input", "zone", zone),
+					errorGroup("NO_AVAILABLE_RIDER", err.Error(), false),
+				)
 			}
 			return out, "", &ExecutionError{Code: "NO_AVAILABLE_RIDER", Message: err.Error()}
 		}
 		orderID, err := uuid.Parse(orderField(execCtx, "id"))
 		if err != nil {
 			if log != nil {
-				log.Warn("order ID missing or invalid for rider assignment", "node_id", node.ID, "error", err)
+				log.Warn("Order id missing for rider assignment",
+					"event", "delivery.assignment.failed",
+					nodeGroup(node.ID, node.Type),
+					errorGroup("ORDER_REQUIRED", "Assigning a rider requires a saved order.", false),
+				)
 			}
 			return out, "", &ExecutionError{Code: "ORDER_REQUIRED", Message: "Assigning a rider requires a saved order."}
 		}
 		assigned, err := deps.AssignDelivery(ctx, businessID, orderID, rider.ID, rider.FeeMinor)
 		if err != nil {
 			if log != nil {
-				log.Warn("delivery assignment failed",
-					"node_id", node.ID,
-					"order_id", orderID,
-					"rider_id", rider.ID,
-					"error", err,
+				log.Warn("Delivery assignment failed",
+					"event", "delivery.assignment.failed",
+					nodeGroup(node.ID, node.Type),
+					slog.Group("input", "order_id", orderID, "rider_id", rider.ID),
+					errorGroup("DELIVERY_ASSIGN_FAILED", err.Error(), true),
 				)
 			}
 			return out, "", &ExecutionError{Code: "DELIVERY_ASSIGN_FAILED", Message: err.Error()}
@@ -429,6 +497,7 @@ func executeNode(ctx context.Context, node GraphNode, execCtx map[string]any, de
 		execCtx["assigned_rider"] = riderName
 		execCtx["assigned_rider_id"] = riderID
 		execCtx["assigned_rider_phone"] = riderPhone
+		execCtx["assigned_rider_email"] = rider.Email
 		execCtx["delivery_id"] = stringValue(assigned["delivery_id"])
 		out["rider_id"] = riderID
 		out["rider_name"] = riderName
@@ -437,14 +506,17 @@ func executeNode(ctx context.Context, node GraphNode, execCtx map[string]any, de
 		out["delivery_id"] = stringValue(assigned["delivery_id"])
 		out["delivery_status"] = stringValue(assigned["delivery_status"])
 		if log != nil {
-			log.Info("delivery rider assigned successfully",
-				"node_id", node.ID,
-				"order_id", orderID,
-				"delivery_id", stringValue(assigned["delivery_id"]),
-				"delivery_status", stringValue(assigned["delivery_status"]),
-				"rider_id", riderID,
-				"rider_name", riderName,
-				"fee_minor", feeMinor,
+			log.Info("Delivery rider assigned",
+				"event", "delivery.assignment.completed",
+				nodeGroup(node.ID, node.Type),
+				slog.Any("output", observability.SanitizeMap(map[string]any{
+					"order_id":        orderID.String(),
+					"delivery_id":     stringValue(assigned["delivery_id"]),
+					"delivery_status": stringValue(assigned["delivery_status"]),
+					"rider_id":        riderID,
+					"rider_name":      riderName,
+					"fee_minor":       feeMinor,
+				})),
 			)
 		}
 		return out, "", nil
@@ -453,21 +525,31 @@ func executeNode(ctx context.Context, node GraphNode, execCtx map[string]any, de
 		zone := orderField(execCtx, "zone")
 		totalMinor := int64(numberValue(orderFieldValue(execCtx, "total_minor")))
 		if log != nil {
-			log.Info("requesting delivery quotes from providers", "node_id", node.ID, "zone", zone, "total_minor", totalMinor)
+			log.Info("Requesting delivery quotes",
+				"event", "delivery.quote.started",
+				nodeGroup(node.ID, node.Type),
+				slog.Group("input", "zone", zone, "total_minor", totalMinor),
+			)
 		}
 		quotes, err := deps.RequestQuote(ctx, businessID, zone, totalMinor)
 		if err != nil {
 			if log != nil {
-				log.Warn("request delivery quotes failed", "node_id", node.ID, "zone", zone, "error", err)
+				log.Warn("Requesting delivery quotes failed",
+					"event", "delivery.quote.failed",
+					nodeGroup(node.ID, node.Type),
+					slog.Group("input", "zone", zone),
+					errorGroup("QUOTE_FAILED", err.Error(), true),
+				)
 			}
 			return out, "", &ExecutionError{Code: "QUOTE_FAILED", Message: err.Error()}
 		}
 		execCtx["quotes"] = quotes
 		out["quotes"] = quotes
 		if log != nil {
-			log.Info("delivery quotes received successfully",
-				"node_id", node.ID,
-				"quotes_count", len(quotes),
+			log.Info("Delivery quotes received",
+				"event", "delivery.quote.completed",
+				nodeGroup(node.ID, node.Type),
+				slog.Group("output", "quotes_count", len(quotes)),
 			)
 		}
 		return out, "", nil
@@ -480,21 +562,30 @@ func executeNode(ctx context.Context, node GraphNode, execCtx map[string]any, de
 			}
 		}
 		if log != nil {
-			log.Info("booking carrier delivery", "node_id", node.ID, "quote_id", quoteID)
+			log.Info("Booking carrier delivery",
+				"event", "delivery.booking.started",
+				nodeGroup(node.ID, node.Type),
+				slog.Group("input", "quote_id", quoteID),
+			)
 		}
-		booking, err := deps.BookDelivery(ctx, businessID, quoteID)
+		booking, err := deps.BookDelivery(ctx, businessID, orderField(execCtx, "id"), quoteID)
 		if err != nil {
 			if log != nil {
-				log.Warn("book carrier delivery failed", "node_id", node.ID, "quote_id", quoteID, "error", err)
+				log.Warn("Booking carrier delivery failed",
+					"event", "delivery.booking.failed",
+					nodeGroup(node.ID, node.Type),
+					slog.Group("input", "quote_id", quoteID),
+					errorGroup("BOOKING_FAILED", err.Error(), true),
+				)
 			}
 			return out, "", &ExecutionError{Code: "BOOKING_FAILED", Message: err.Error()}
 		}
 		execCtx["booking"] = booking
 		if log != nil {
-			log.Info("carrier delivery booked successfully",
-				"node_id", node.ID,
-				"quote_id", quoteID,
-				"booking", booking,
+			log.Info("Carrier delivery booked",
+				"event", "delivery.booking.completed",
+				nodeGroup(node.ID, node.Type),
+				slog.Any("output", observability.SanitizeValue(booking)),
 			)
 		}
 		return booking, "", nil
@@ -503,17 +594,30 @@ func executeNode(ctx context.Context, node GraphNode, execCtx map[string]any, de
 		status := stringValue(node.Config["status"])
 		orderID := orderField(execCtx, "id")
 		if log != nil {
-			log.Info("updating order status", "node_id", node.ID, "order_id", orderID, "new_status", status)
+			log.Info("Updating order status",
+				"event", "order.status.update.started",
+				nodeGroup(node.ID, node.Type),
+				slog.Group("input", "order_id", orderID, "new_status", status),
+			)
 		}
 		if err := deps.UpdateOrderStatus(ctx, businessID, orderID, status); err != nil {
 			if log != nil {
-				log.Warn("update order status failed", "node_id", node.ID, "order_id", orderID, "new_status", status, "error", err)
+				log.Warn("Updating order status failed",
+					"event", "order.status.update.failed",
+					nodeGroup(node.ID, node.Type),
+					slog.Group("input", "order_id", orderID, "new_status", status),
+					errorGroup("ORDER_UPDATE_FAILED", err.Error(), true),
+				)
 			}
 			return out, "", &ExecutionError{Code: "ORDER_UPDATE_FAILED", Message: err.Error()}
 		}
 		out["order_status"] = status
 		if log != nil {
-			log.Info("order status updated successfully", "node_id", node.ID, "order_id", orderID, "status", status)
+			log.Info("Order status updated",
+				"event", "order.status.update.completed",
+				nodeGroup(node.ID, node.Type),
+				slog.Group("output", "order_id", orderID, "status", status),
+			)
 		}
 		return out, "", nil
 
@@ -522,22 +626,30 @@ func executeNode(ctx context.Context, node GraphNode, execCtx map[string]any, de
 		remove := node.Type == "action_remove_tag"
 		customerID := orderField(execCtx, "customer_id")
 		if log != nil {
-			log.Info("updating customer tag", "node_id", node.ID, "customer_id", customerID, "tag", tag, "remove", remove)
+			log.Info("Updating customer tag",
+				"event", "customer.tag.update.started",
+				nodeGroup(node.ID, node.Type),
+				slog.Group("input", "customer_id", customerID, "tag", tag, "remove", remove),
+			)
 		}
 		if err := deps.AddCustomerTag(ctx, businessID, customerID, tag, remove); err != nil {
 			if log != nil {
-				log.Warn("customer tag update failed", "node_id", node.ID, "customer_id", customerID, "tag", tag, "error", err)
+				log.Warn("Updating customer tag failed",
+					"event", "customer.tag.update.failed",
+					nodeGroup(node.ID, node.Type),
+					slog.Group("input", "customer_id", customerID, "tag", tag),
+					errorGroup("TAG_FAILED", err.Error(), true),
+				)
 			}
 			return out, "", &ExecutionError{Code: "TAG_FAILED", Message: err.Error()}
 		}
 		out["tag"] = tag
 		out["removed"] = remove
 		if log != nil {
-			log.Info("customer tag updated successfully",
-				"node_id", node.ID,
-				"customer_id", customerID,
-				"tag", tag,
-				"removed", remove,
+			log.Info("Customer tag updated",
+				"event", "customer.tag.update.completed",
+				nodeGroup(node.ID, node.Type),
+				slog.Group("output", "customer_id", customerID, "tag", tag, "removed", remove),
 			)
 		}
 		return out, "", nil
@@ -546,34 +658,60 @@ func executeNode(ctx context.Context, node GraphNode, execCtx map[string]any, de
 		percent := numberValue(node.Config["percent"])
 		orderID := orderField(execCtx, "id")
 		if log != nil {
-			log.Info("applying order discount", "node_id", node.ID, "order_id", orderID, "percent", percent)
+			log.Info("Applying order discount",
+				"event", "order.discount.started",
+				nodeGroup(node.ID, node.Type),
+				slog.Group("input", "order_id", orderID, "percent", percent),
+			)
 		}
 		if err := deps.ApplyDiscount(ctx, businessID, orderID, percent); err != nil {
 			if log != nil {
-				log.Warn("apply discount failed", "node_id", node.ID, "order_id", orderID, "percent", percent, "error", err)
+				log.Warn("Applying order discount failed",
+					"event", "order.discount.failed",
+					nodeGroup(node.ID, node.Type),
+					slog.Group("input", "order_id", orderID, "percent", percent),
+					errorGroup("DISCOUNT_FAILED", err.Error(), true),
+				)
 			}
 			return out, "", &ExecutionError{Code: "DISCOUNT_FAILED", Message: err.Error()}
 		}
 		out["percent"] = percent
 		if log != nil {
-			log.Info("discount applied successfully", "node_id", node.ID, "order_id", orderID, "percent", percent)
+			log.Info("Order discount applied",
+				"event", "order.discount.completed",
+				nodeGroup(node.ID, node.Type),
+				slog.Group("output", "order_id", orderID, "percent", percent),
+			)
 		}
 		return out, "", nil
 
 	case node.Type == "action_webhook":
 		url := stringValue(node.Config["url"])
 		if log != nil {
-			log.Info("triggering webhook action", "node_id", node.ID, "url", url)
+			log.Info("Calling webhook",
+				"event", "webhook.call.started",
+				nodeGroup(node.ID, node.Type),
+				slog.Group("input", "url", url),
+			)
 		}
 		if err := deps.CallWebhook(ctx, businessID, url, execCtx); err != nil {
 			if log != nil {
-				log.Warn("webhook call failed", "node_id", node.ID, "url", url, "error", err)
+				log.Warn("Calling webhook failed",
+					"event", "webhook.call.failed",
+					nodeGroup(node.ID, node.Type),
+					slog.Group("input", "url", url),
+					errorGroup("WEBHOOK_FAILED", err.Error(), true),
+				)
 			}
 			return out, "", &ExecutionError{Code: "WEBHOOK_FAILED", Message: err.Error()}
 		}
 		out["url"] = url
 		if log != nil {
-			log.Info("webhook called successfully", "node_id", node.ID, "url", url)
+			log.Info("Webhook called",
+				"event", "webhook.call.completed",
+				nodeGroup(node.ID, node.Type),
+				slog.Group("output", "url", url),
+			)
 		}
 		return out, "", nil
 
@@ -589,19 +727,32 @@ func executeNode(ctx context.Context, node GraphNode, execCtx map[string]any, de
 		}
 		var actionLog *slog.Logger
 		if log != nil {
-			actionLog = log.With("action_type", node.Type, "action_id", node.ID, "channel", channel)
-			actionLog.Info("action started")
+			actionLog = log.With(
+				actionGroup(node.ID, node.Type, channel),
+				nodeGroup(node.ID, node.Type),
+			)
+			actionLog.Info("Action started", "event", "action.started")
 		}
-		recipient := recipientFor(node, execCtx)
+		recipient := recipientFor(node, channel, execCtx)
+
 		if strings.TrimSpace(recipient) == "" {
+			message := recipientMissingMessage(node, channel)
 			if actionLog != nil {
-				actionLog.Error("action failed",
-					"error_type", "NO_RECIPIENT",
-					"retryable", false,
-					"error", "no recipient configured or available",
+				actionLog.Error("Action failed",
+					"event", "action.failed",
+					errorGroup("NO_RECIPIENT", message, false),
 				)
 			}
-			return out, "", &ExecutionError{Code: "NO_RECIPIENT", Message: fmt.Sprintf("%s has no recipient configured or available.", node.Label)}
+			return out, "", &ExecutionError{Code: "NO_RECIPIENT", Message: message}
+		}
+		if code, message := recipientProblem(node, channel, recipient); code != "" {
+			if actionLog != nil {
+				actionLog.Error("Action failed",
+					"event", "action.failed",
+					errorGroup(code, message, false),
+				)
+			}
+			return out, "", &ExecutionError{Code: code, Message: message}
 		}
 		message := renderTemplate(stringValue(node.Config["template"]), execCtx)
 		if message == "" {
@@ -613,24 +764,29 @@ func executeNode(ctx context.Context, node GraphNode, execCtx map[string]any, de
 			meta.IdempotencyKey = "notify:" + executionID + ":" + node.ID
 		}
 		if actionLog != nil {
-			actionLog.Info("action input",
-				"recipient", observability.MaskRecipient(recipient),
-				"template_configured", strings.TrimSpace(stringValue(node.Config["template"])) != "",
-				"message_length", len(message),
-				"data_references", templateReferences(stringValue(node.Config["template"]), execCtx),
-				"idempotency_key", meta.IdempotencyKey,
+			actionLog.Info("Action input resolved",
+				"event", "action.input",
+				slog.Group("input",
+					"recipient", observability.MaskRecipient(recipient),
+					"template_configured", strings.TrimSpace(stringValue(node.Config["template"])) != "",
+					"message_length", len(message),
+					slog.Any("references", templateReferences(stringValue(node.Config["template"]), execCtx)),
+					"idempotency_key", meta.IdempotencyKey,
+				),
 			)
-			actionLog.Debug("action processing", "provider", channel, "request_started", true)
+			actionLog.Debug("Action is being processed",
+				"event", "action.processing",
+				slog.Group("input", "provider", channel, "request_started", true),
+			)
 		}
 		id, err := deps.Notify(ctx, businessID, channel, recipient, message, meta)
 		if err != nil {
 			code, retryable := actionFailure(&ExecutionError{Code: "NOTIFICATION_FAILED", Message: err.Error()})
 			if actionLog != nil {
-				actionLog.Error("action failed",
-					"error_type", code,
-					"retryable", retryable,
-					"duration_ms", time.Since(actionStarted).Milliseconds(),
-					"error", err,
+				actionLog.Error("Action failed",
+					"event", "action.failed",
+					errorGroup(code, err.Error(), retryable),
+					timingGroup(time.Since(actionStarted)),
 				)
 			}
 			return out, "", &ExecutionError{Code: "NOTIFICATION_FAILED", Message: err.Error()}
@@ -641,17 +797,27 @@ func executeNode(ctx context.Context, node GraphNode, execCtx map[string]any, de
 		out["provider_message_id"] = id
 		out["delivery_status"] = "requested"
 		if actionLog != nil {
-			actionLog.Info("action output",
-				"provider_message_id", id,
-				"delivery_status", "requested",
+			actionLog.Info("Action produced a result",
+				"event", "action.output",
+				slog.Group("output",
+					"provider_message_id", id,
+					"delivery_status", "requested",
+				),
 			)
-			actionLog.Info("action completed", "duration_ms", time.Since(actionStarted).Milliseconds())
+			actionLog.Info("Action completed",
+				"event", "action.completed",
+				timingGroup(time.Since(actionStarted)),
+			)
 		}
 		return out, "", nil
 
 	default:
 		if log != nil {
-			log.Error("unsupported node type encountered", "node_id", node.ID, "node_type", node.Type)
+			log.Error("Workflow node failed",
+				"event", "workflow.node.failed",
+				nodeGroup(node.ID, node.Type),
+				errorGroup("UNSUPPORTED_NODE", fmt.Sprintf("No handler for node type %q.", node.Type), false),
+			)
 		}
 		return out, "", &ExecutionError{Code: "UNSUPPORTED_NODE", Message: fmt.Sprintf("No handler for node type %q.", node.Type)}
 	}
@@ -763,20 +929,84 @@ func ctxValue(execCtx map[string]any, key string) string {
 	return stringValue(orderFieldValue(execCtx, key))
 }
 
-func recipientFor(node GraphNode, execCtx map[string]any) string {
+// recipientFor resolves who receives a notification. The channel decides which
+// contact detail to use: an email node must send to an address, never the
+// phone number of the same party (a mail provider rejects that as an invalid
+// recipient).
+func recipientFor(node GraphNode, channel string, execCtx map[string]any) string {
 	if r := stringValue(node.Config["recipient"]); r != "" {
 		return r
 	}
+	emailChannel := strings.EqualFold(strings.TrimSpace(channel), "email")
 	switch node.Type {
 	case "action_notify_rider":
+		if emailChannel {
+			return ctxValue(execCtx, "assigned_rider_email")
+		}
 		return ctxValue(execCtx, "assigned_rider_phone")
-	case "action_notify_merchant", "action_notify_staff":
+	case "action_notify_merchant":
+		if emailChannel {
+			return ctxValue(execCtx, "merchant_email")
+		}
 		return ctxValue(execCtx, "merchant_phone")
+	case "action_notify_staff":
+		// Staff are not the merchant. A staff node must name its recipient,
+		// which the catalogue already requires; without it the step fails
+		// instead of quietly mailing the business owner.
+		return ""
 	case "action_send_email":
 		return ctxValue(execCtx, "customer_email")
 	default:
+		if emailChannel {
+			return ctxValue(execCtx, "customer_email")
+		}
 		return ctxValue(execCtx, "customer_phone")
 	}
+}
+
+// recipientMissingMessage explains which party a notification could not reach,
+// so a step without a usable recipient fails with an actionable reason instead
+// of quietly mailing somebody else.
+func recipientMissingMessage(node GraphNode, channel string) string {
+	emailChannel := strings.EqualFold(strings.TrimSpace(channel), "email")
+	switch node.Type {
+	case "action_notify_merchant":
+		if emailChannel {
+			return fmt.Sprintf("%s has no email recipient: the merchant account has no email address on file.", node.Label)
+		}
+		return fmt.Sprintf("%s has no recipient: the merchant account has no phone number on file.", node.Label)
+	case "action_notify_staff":
+		if emailChannel {
+			return fmt.Sprintf("%s has no staff recipient: set the node's recipient to a staff member's email address.", node.Label)
+		}
+		return fmt.Sprintf("%s has no staff recipient: set the node's recipient to a staff member's phone number.", node.Label)
+	case "action_notify_rider":
+		if emailChannel {
+			return fmt.Sprintf("%s has no rider recipient: the assigned rider has no email address on file.", node.Label)
+		}
+		return fmt.Sprintf("%s has no rider recipient: no rider has been assigned.", node.Label)
+	default:
+		if emailChannel {
+			return fmt.Sprintf("%s has no email recipient: the customer has no email address on file.", node.Label)
+		}
+		return fmt.Sprintf("%s has no recipient configured or available.", node.Label)
+	}
+}
+
+// recipientProblem rejects a recipient that cannot be delivered on the node's
+// channel. An email step addressed to a phone number must fail here, with a
+// clear code, rather than reaching the mail provider as an HTTP 400.
+func recipientProblem(node GraphNode, channel, recipient string) (code string, message string) {
+	if !strings.EqualFold(strings.TrimSpace(channel), "email") {
+		return "", ""
+	}
+	if _, err := mail.ParseAddress(strings.TrimSpace(recipient)); err == nil {
+		return "", ""
+	}
+	return "RECIPIENT_NOT_EMAIL", fmt.Sprintf(
+		"%s sends email but its recipient %s is not an email address. Set the node's recipient to an email address.",
+		node.Label, observability.MaskRecipient(recipient),
+	)
 }
 
 func renderTemplate(tpl string, execCtx map[string]any) string {
@@ -829,7 +1059,7 @@ func (SafeDeps) RequestQuote(_ context.Context, _ uuid.UUID, zone string, total 
 	}, nil
 }
 
-func (SafeDeps) BookDelivery(_ context.Context, _ uuid.UUID, quoteID string) (map[string]any, error) {
+func (SafeDeps) BookDelivery(_ context.Context, _ uuid.UUID, _, quoteID string) (map[string]any, error) {
 	return map[string]any{"simulated": true, "quote_id": quoteID, "status": "booked"}, nil
 }
 

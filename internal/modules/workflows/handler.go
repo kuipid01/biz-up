@@ -3,6 +3,7 @@ package workflows
 import (
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/google/uuid"
@@ -594,6 +595,21 @@ func (h *Handler) BookDelivery(c fiber.Ctx) error {
 		return mapError(err)
 	}
 	return c.JSON(booking)
+}
+
+// DeliveryWebhook receives carrier status callbacks. It is public because a
+// carrier cannot present a business session; the raw body is verified against
+// the booking's own carrier account before any shipment row changes.
+func (h *Handler) DeliveryWebhook(c fiber.Ctx) error {
+	provider := strings.ToLower(strings.TrimSpace(c.Params("provider")))
+	signature := c.Get("x-ship-signature")
+	if provider == ProviderTerminalAfrica {
+		signature = c.Get("X-Terminal-Signature")
+	}
+	if err := h.service.ApplyDeliveryWebhook(c.Context(), provider, c.Body(), signature); err != nil {
+		return mapError(err)
+	}
+	return c.JSON(fiber.Map{"status": "accepted"})
 }
 
 // ─── Catalogue and metrics ───────────────────────────────────────────────────

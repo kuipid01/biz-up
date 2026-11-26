@@ -152,7 +152,7 @@ func allCallerFixable(failures []error) bool {
 	return true
 }
 
-func (d *DBDeps) BookDelivery(ctx context.Context, businessID uuid.UUID, quoteID string) (map[string]any, error) {
+func (d *DBDeps) BookDelivery(ctx context.Context, businessID uuid.UUID, orderID, quoteID string) (map[string]any, error) {
 	if strings.TrimSpace(quoteID) == "" {
 		return nil, fmt.Errorf("no delivery quote has been selected")
 	}
@@ -220,6 +220,12 @@ func (d *DBDeps) BookDelivery(ctx context.Context, businessID uuid.UUID, quoteID
 			}
 		}
 		booking["wallet_charge_minor"] = charge
+	}
+
+	// Persist the booking so carrier status webhooks have a row to update. A
+	// failure here is reported rather than silently losing a paid for parcel.
+	if err := d.recordShipment(ctx, businessID, orderID, quote, booking, charge); err != nil {
+		return nil, fmt.Errorf("delivery was booked as %v but the shipment record failed: %w", booking["provider_order_id"], err)
 	}
 	return booking, nil
 }

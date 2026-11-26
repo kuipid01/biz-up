@@ -19,6 +19,7 @@ import (
 	"github.com/kuipid01/bizup/internal/modules/customers"
 	"github.com/kuipid01/bizup/internal/modules/deliveries"
 	"github.com/kuipid01/bizup/internal/modules/orders"
+	usersRepo "github.com/kuipid01/bizup/internal/modules/users/repository"
 	"github.com/kuipid01/bizup/internal/modules/workflows"
 )
 
@@ -136,7 +137,7 @@ func main() {
 	if err := db.WithContext(ctx).Model(&orders.Order{}).Where("id = ?", order.ID).Updates(map[string]any{"payment_status": "paid", "order_status": "processing"}).Error; err != nil {
 		log.Fatal(err)
 	}
-	workflowSvc := workflows.NewService(workflows.NewRepository(db), workflows.NewDBDeps(db, nil), slog.Default())
+	workflowSvc := workflows.NewService(workflows.NewRepository(db), usersRepo.New(db), workflows.NewDBDeps(db, nil), slog.Default())
 	rider, err := workflowSvc.CreateRider(ctx, business.ID, workflows.CreateRiderInput{
 		Name: "Tunde Bakare", Phone: "+2348133333333", Email: "tunde@example.com",
 		PhotoURL: "https://i.pravatar.cc/240?img=12", VehicleType: "motorcycle", VehiclePlate: "LAG-482-QR", VehicleDescription: "Blue Honda motorcycle", FeeMinor: 50000,

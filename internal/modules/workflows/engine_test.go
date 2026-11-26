@@ -41,7 +41,7 @@ func (f *fakeDeps) RequestQuote(context.Context, uuid.UUID, string, int64) ([]Qu
 	return []Quote{{ID: "q1", Partner: "Test Express", PriceMinor: 1000}}, nil
 }
 
-func (f *fakeDeps) BookDelivery(context.Context, uuid.UUID, string) (map[string]any, error) {
+func (f *fakeDeps) BookDelivery(context.Context, uuid.UUID, string, string) (map[string]any, error) {
 	return map[string]any{"status": "booked"}, nil
 }
 

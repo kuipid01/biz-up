@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
+	"log/slog"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestProductionLoggerWritesAggregationFields(t *testing.T) {
@@ -46,7 +49,7 @@ func TestProductionLoggerWritesAggregationFields(t *testing.T) {
 	}
 }
 
-func TestDevelopmentLoggerIsHumanReadableWithSource(t *testing.T) {
+func TestDevelopmentLoggerWritesIndentedJSONRecords(t *testing.T) {
 	var buffer bytes.Buffer
 	logger, err := New(Options{
 		Environment: "development",
@@ -58,13 +61,62 @@ func TestDevelopmentLoggerIsHumanReadableWithSource(t *testing.T) {
 		t.Fatalf("new logger: %v", err)
 	}
 
-	logger.With("module", "workflows").Info("event received", "event_id", "evt_123")
+	logger.With("service", "workflows").Info("Action failed",
+		"event", "action.failed",
+		slog.Group("action", "id", "action_1", "type", "action_notify_merchant"),
+		slog.Group("error", "code", "NO_RECIPIENT", "message", "No recipient configured or available", "retryable", false),
+	)
+
 	output := buffer.String()
-	// tint abbreviates the level to INF.
-	for _, want := range []string{"INF", "event received", "module=workflows", "event_id=evt_123", "observability_test.go"} {
+	if !strings.HasPrefix(output, "{\n") {
+		t.Fatalf("development record is not indented JSON:\n%s", output)
+	}
+	for _, want := range []string{
+		"\n  \"level\": \"INFO\"",
+		"\n  \"service\": \"workflows\"",
+		"\n  \"event\": \"action.failed\"",
+		"observability_test.go:",
+	} {
 		if !strings.Contains(output, want) {
 			t.Fatalf("development output missing %q:\n%s", want, output)
 		}
+	}
+
+	var record map[string]any
+	if err := json.Unmarshal([]byte(output), &record); err != nil {
+		t.Fatalf("decode pretty JSON %q: %v", output, err)
+	}
+	timeText, _ := record["time"].(string)
+	if _, err := time.Parse("15:04:05.000", timeText); err != nil {
+		t.Fatalf("time %q is not HH:MM:SS.mmm: %v", timeText, err)
+	}
+	if record["message"] != "Action failed" {
+		t.Fatalf("message = %v", record["message"])
+	}
+	action, ok := record["action"].(map[string]any)
+	if !ok || action["id"] != "action_1" {
+		t.Fatalf("action group missing: %v", record)
+	}
+	errorDetail, ok := record["error"].(map[string]any)
+	if !ok || errorDetail["code"] != "NO_RECIPIENT" {
+		t.Fatalf("error group missing: %v", record)
+	}
+
+	// A second record must be its own object, not appended to the first.
+	logger.Info("Automation batch completed", "event", "batch.completed")
+	decoder := json.NewDecoder(strings.NewReader(buffer.String()))
+	records := 0
+	for {
+		var next map[string]any
+		if err := decoder.Decode(&next); err == io.EOF {
+			break
+		} else if err != nil {
+			t.Fatalf("decode record %d: %v\n%s", records+1, err, buffer.String())
+		}
+		records++
+	}
+	if records != 2 {
+		t.Fatalf("expected two separate JSON records, got %d:\n%s", records, buffer.String())
 	}
 }
 

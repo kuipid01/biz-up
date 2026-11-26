@@ -19,8 +19,57 @@ type Message struct {
 	Text    string
 }
 
-type Sender interface {
+// Transport is one mail provider adapter. Brevo is the current delivery
+// platform; adding Mailtrap (or any other provider) means implementing this
+// interface and selecting it in newMailSender, without touching the modules.
+type Transport interface {
 	Send(context.Context, Message) error
+}
+
+// Sender is what the application depends on: a provider-agnostic mail entry
+// point. Callers never decide delivery; the mailer's live switch
+// (MAIL_SEND_LIVE) decides whether a message is delivered or only printed to
+// the console.
+type Sender interface {
+	Send(ctx context.Context, message Message) error
+}
+
+// Mailer is the single send path for transactional mail. live mirrors
+// MAIL_SEND_LIVE: false turns every send into a console dry run without
+// touching any module.
+type Mailer struct {
+	transport Transport
+	logger    *slog.Logger
+	live      bool
+}
+
+func NewMailer(transport Transport, logger *slog.Logger, live bool) *Mailer {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &Mailer{transport: transport, logger: logger, live: live}
+}
+
+// Send delivers message through the configured transport when the mailer is
+// live. When it is not (MAIL_SEND_LIVE=false) nothing leaves the process: the
+// full message is printed to the console and nil is returned, so a caller can
+// preview mail without a demo provider.
+func (mailer *Mailer) Send(ctx context.Context, message Message) error {
+	if err := ValidateMessage(message); err != nil {
+		return err
+	}
+	if !mailer.live {
+		mailer.logger.Info("email (MAIL_SEND_LIVE=false, not sent)",
+			"to", message.To,
+			"subject", message.Subject,
+			"text", message.Text,
+		)
+		return nil
+	}
+	if mailer.transport == nil {
+		return fmt.Errorf("no email transport is configured")
+	}
+	return mailer.transport.Send(ctx, message)
 }
 
 // DemoMessage is one captured message from the development mail sender. It is
@@ -153,10 +202,34 @@ func (sender *BrevoSender) Send(ctx context.Context, message Message) error {
 	}
 	defer response.Body.Close()
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
-		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
+		detail, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
+		if explanation := brevoErrorDetail(detail); explanation != "" {
+			return fmt.Errorf("send Brevo email: provider returned HTTP %d: %s", response.StatusCode, explanation)
+		}
 		return fmt.Errorf("send Brevo email: provider returned HTTP %d", response.StatusCode)
 	}
 	return nil
+}
+
+// brevoErrorDetail extracts the human-readable reason from a Brevo error body
+// so a failed send says why (invalid recipient, unverified sender, ...) instead
+// of only its status code.
+func brevoErrorDetail(body []byte) string {
+	var payload struct {
+		Message string `json:"message"`
+		Code    string `json:"code"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return ""
+	}
+	detail := strings.TrimSpace(payload.Message)
+	if detail == "" {
+		detail = strings.TrimSpace(payload.Code)
+	}
+	if len(detail) > 200 {
+		detail = detail[:200]
+	}
+	return detail
 }
 
 func ValidateMessage(message Message) error {

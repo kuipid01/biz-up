@@ -53,7 +53,7 @@ func TestRequestLoggerPropagatesRequestIDToHandlers(t *testing.T) {
 	if handlerTraceID != handlerRequestID {
 		t.Fatalf("trace id = %q, want request id %q", handlerTraceID, handlerRequestID)
 	}
-	if !strings.Contains(buffer.String(), "request_id="+header) {
+	if !strings.Contains(buffer.String(), `"request_id": "`+header+`"`) {
 		t.Fatalf("request log missing request id:\n%s", buffer.String())
 	}
 	if !strings.Contains(buffer.String(), "handler ran") {
