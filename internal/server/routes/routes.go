@@ -147,7 +147,7 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 	}
 	deliveryMediaStore := mediaStore
 	if deliveryMediaStore == nil {
-		deliveryMediaDir := filepath.Join(os.TempDir(), "bizup-delivery-media")
+		deliveryMediaDir := filepath.Join(os.TempDir(), "biztika-delivery-media")
 		deliveryMediaOrigin := strings.TrimRight(cfg.PublicAPIBaseURL, "/")
 		if deliveryMediaOrigin == "" {
 			deliveryMediaOrigin = fmt.Sprintf("http://localhost:%d", cfg.Port)
@@ -197,7 +197,7 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 	)
 	importDirectory := cfg.ImportStorageDir
 	if importDirectory == "" {
-		importDirectory = filepath.Join(os.TempDir(), "bizup-imports")
+		importDirectory = filepath.Join(os.TempDir(), "biztika-imports")
 	}
 	importFiles, err := importstorage.NewLocalFileStore(importDirectory)
 	if err != nil {
@@ -439,6 +439,11 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 	if cfg.MailProvider == "brevo" && strings.TrimSpace(cfg.BrevoAPIKey) != "" {
 		emailStudio.SetSenderDirectory(email.NewBrevoDirectory(cfg.BrevoAPIKey))
 	}
+	// AI import drafts ride the same provider as product drafts, so a deployment
+	// configures one AI vendor and both features follow it.
+	importDrafter := emailstudio.NewImportDrafter(draftProvider)
+	importDrafter.SetUsageMeter(billingService)
+	emailStudio.SetImportDrafter(importDrafter)
 	emailStudio.SetUserEmailResolver(func(ctx context.Context, userID uuid.UUID) (string, error) {
 		user, err := users.ByID(ctx, userID)
 		if err != nil {

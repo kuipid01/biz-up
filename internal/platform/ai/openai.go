@@ -74,6 +74,36 @@ type openAIRequest struct {
 	ResponseFormat openAIResponseFormat `json:"response_format"`
 }
 
+type openAITextPart struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
+type openAIImagePart struct {
+	Type     string `json:"type"`
+	ImageURL struct {
+		URL string `json:"url"`
+	} `json:"image_url"`
+}
+
+// userContent sends a plain string when there are no images, so existing
+// callers keep their request shape, and a part list when there are.
+func userContent(req Request) json.RawMessage {
+	if len(req.Images) == 0 {
+		content, _ := json.Marshal(req.Prompt)
+		return content
+	}
+	parts := make([]any, 0, len(req.Images)+1)
+	parts = append(parts, openAITextPart{Type: "text", Text: req.Prompt})
+	for _, image := range req.Images {
+		part := openAIImagePart{Type: "image_url"}
+		part.ImageURL.URL = "data:" + image.MIME + ";base64," + image.Data
+		parts = append(parts, part)
+	}
+	content, _ := json.Marshal(parts)
+	return content
+}
+
 type openAIResponse struct {
 	ID      string `json:"id"`
 	Model   string `json:"model"`
@@ -109,40 +139,55 @@ func (o *OpenAI) GenerateStructured(ctx context.Context, req Request) (Response,
 		content, _ := json.Marshal(req.SystemInstruction)
 		messages = append(messages, openAIMessage{Role: "system", Content: content})
 	}
-	prompt, _ := json.Marshal(req.Prompt)
-	messages = append(messages, openAIMessage{Role: "user", Content: prompt})
+	messages = append(messages, openAIMessage{Role: "user", Content: userContent(req)})
+	schema, _ := normalizeSchemaTypes(req.Schema, strings.ToLower).(map[string]any)
+	if len(schema) == 0 {
+		schema = req.Schema
+	}
 	payload := openAIRequest{
 		Model: o.model, Messages: messages, Temperature: req.Temperature,
 		ResponseFormat: openAIResponseFormat{Type: "json_schema", JSONSchema: map[string]any{
-			"name": "structured_response", "strict": false, "schema": req.Schema,
+			"name": "structured_response", "strict": false, "schema": schema,
 		}},
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return Response{}, fmt.Errorf("encode OpenAI request: %w", err)
 	}
-	httpRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, o.baseURL+"/chat/completions", bytes.NewReader(body))
-	if err != nil {
-		return Response{}, fmt.Errorf("build OpenAI request: %w", err)
-	}
-	httpRequest.Header.Set("Content-Type", "application/json")
-	httpRequest.Header.Set("Accept", "application/json")
-	httpRequest.Header.Set("Authorization", "Bearer "+o.apiKey)
-	httpResponse, err := o.client.Do(httpRequest)
-	if err != nil {
-		return Response{}, fmt.Errorf("call OpenAI: %w", err)
-	}
-	defer httpResponse.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(httpResponse.Body, maxOpenAIResponse+1))
-	if err != nil {
-		return Response{}, fmt.Errorf("read OpenAI response: %w", err)
+	var (
+		httpResponse *http.Response
+		data         []byte
+	)
+	for attempt := 1; ; attempt++ {
+		httpRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, o.baseURL+"/chat/completions", bytes.NewReader(body))
+		if err != nil {
+			return Response{}, fmt.Errorf("build OpenAI request: %w", err)
+		}
+		httpRequest.Header.Set("Content-Type", "application/json")
+		httpRequest.Header.Set("Accept", "application/json")
+		httpRequest.Header.Set("Authorization", "Bearer "+o.apiKey)
+		httpResponse, err = o.client.Do(httpRequest)
+		if err != nil {
+			return Response{}, fmt.Errorf("call OpenAI: %w", err)
+		}
+		data, err = io.ReadAll(io.LimitReader(httpResponse.Body, maxOpenAIResponse+1))
+		httpResponse.Body.Close()
+		if err != nil {
+			return Response{}, fmt.Errorf("read OpenAI response: %w", err)
+		}
+		if !retryableStatus(httpResponse.StatusCode) || attempt == aiMaxAttempts {
+			break
+		}
+		time.Sleep(retryDelay(attempt))
 	}
 	if len(data) > maxOpenAIResponse {
 		return Response{}, fmt.Errorf("OpenAI response exceeded the size limit")
 	}
 	if httpResponse.StatusCode < http.StatusOK || httpResponse.StatusCode >= http.StatusMultipleChoices {
 		var failure struct {
-			Error struct { Message string `json:"message"` } `json:"error"`
+			Error struct {
+				Message string `json:"message"`
+			} `json:"error"`
 		}
 		_ = json.Unmarshal(data, &failure)
 		message := strings.TrimSpace(failure.Error.Message)
@@ -174,7 +219,7 @@ func (o *OpenAI) GenerateStructured(ctx context.Context, req Request) (Response,
 		Usage: Usage{
 			InputTokens: decoded.Usage.PromptTokens, OutputTokens: decoded.Usage.CompletionTokens,
 			CachedInputTokens: decoded.Usage.PromptTokensDetails.CachedTokens,
-			ReasoningTokens: decoded.Usage.CompletionTokensDetails.ReasoningTokens,
+			ReasoningTokens:   decoded.Usage.CompletionTokensDetails.ReasoningTokens,
 		},
 	}, nil
 }

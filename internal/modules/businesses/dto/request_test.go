@@ -21,7 +21,7 @@ func TestCreateBusinessRequestValidateMetadata(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			request := CreateBusinessRequest{
-				Name:         "BizUp",
+				Name:         "Biztika",
 				BusinessType: "Retail",
 				Country:      "NG",
 				Currency:     "NGN",

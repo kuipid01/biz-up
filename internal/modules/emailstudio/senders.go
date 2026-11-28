@@ -20,7 +20,7 @@ import (
 const (
 	maxSendersPerBusiness = 5
 	maxDomainsPerBusiness = 3
-	challengeHost         = "_bizup-verify"
+	challengeHost         = "_biztika-verify"
 )
 
 // DNSResolver reads TXT records. It is an interface so the ownership check can
@@ -334,7 +334,7 @@ func (s *Service) AddSenderDomain(ctx context.Context, businessID uuid.UUID, use
 		return nil, apperrors.Invalid(fmt.Errorf("enter a domain like yourstore.com"))
 	}
 	if domain == s.platformDomain() || strings.HasSuffix(domain, "."+s.platformDomain()) {
-		return nil, apperrors.Invalid(fmt.Errorf("%s is Bizup's own domain — add an address on it instead", s.platformDomain()))
+		return nil, apperrors.Invalid(fmt.Errorf("%s is Biztika's own domain — add an address on it instead", s.platformDomain()))
 	}
 
 	// A claim on a domain is provisional until DNS proves it. Typing someone
@@ -366,7 +366,7 @@ func (s *Service) AddSenderDomain(ctx context.Context, businessID uuid.UUID, use
 	}
 
 	// The provider account is shared, so a domain anyone already claimed (or
-	// added outside Bizup) has records already; creating it again would fail.
+	// added outside Biztika) has records already; creating it again would fail.
 	var remote email.DirectoryDomain
 	if len(claims) > 0 {
 		remote, err = s.directory.Domain(ctx, domain)
@@ -584,7 +584,7 @@ func senderDomainDTO(row SenderDomain) SenderDomainDTO {
 	// controls the domain, not just that the provider authenticated it.
 	if row.ChallengeToken != "" {
 		out.Records = append(out.Records, DNSRecordDTO{
-			Key: "bizup_challenge", Host: challengeHost, Type: "TXT",
+			Key: "biztika_challenge", Host: challengeHost, Type: "TXT",
 			Value: row.ChallengeToken, Verified: row.ChallengeVerified,
 		})
 	}

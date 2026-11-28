@@ -14,7 +14,7 @@ import (
 	apperrors "github.com/kuipid01/bizup/internal/platform/errors"
 )
 
-// BizUp holds the carrier accounts, so a merchant never pastes an API key. The
+// Biztika holds the carrier accounts, so a merchant never pastes an API key. The
 // keys live in the server environment; SHIPPING_MODE selects the live or
 // sandbox pair, falling back to whichever is present.
 func shippingMode() string {
@@ -215,7 +215,7 @@ func (s *Service) ProviderSetupOptions(ctx context.Context, businessID uuid.UUID
 }
 
 // usesSharedCarrierAccount reports whether carrier calls for this business run
-// on BizUp's own platform account rather than one the merchant connected.
+// on Biztika's own platform account rather than one the merchant connected.
 func usesSharedCarrierAccount(provider Provider) bool {
 	if _, ok := platformProviderCredentials(provider.Slug); !ok {
 		return false
@@ -235,7 +235,7 @@ func usesSharedCarrierAccount(provider Provider) bool {
 // than this merchant. On a shared platform account that list holds every
 // business's pickups, so showing it would let one merchant see another's saved
 // addresses (and pick one). Merchants still pick from their own saved
-// addresses; BizUp creates the carrier-side copy on save.
+// addresses; Biztika creates the carrier-side copy on save.
 func scopeProviderSetup(provider Provider, setup ProviderSetup) ProviderSetup {
 	// Caches written before the field existed still need to say which preset
 	// kind the carrier uses, otherwise an empty parcel list reads as "this
@@ -287,7 +287,7 @@ func (s *Service) SaveProviderSetup(ctx context.Context, businessID uuid.UUID, s
 	}
 
 	stored := storedProviderConfig(*existing)
-	// Setup values may point at a BizUp saved address; the carrier id is created
+	// Setup values may point at a Biztika saved address; the carrier id is created
 	// on demand and cached, so one saved address serves every carrier.
 	resolve := s.storeRefResolver(ctx, businessID, adapter, stored)
 	pickup, err := resolve(input.Pickup)
@@ -355,7 +355,7 @@ func (s *Service) SaveProviderSetup(ctx context.Context, businessID uuid.UUID, s
 }
 
 // CreateProviderAddress registers a new address on the carrier account so the
-// merchant never has to leave BizUp to add a pickup point.
+// merchant never has to leave Biztika to add a pickup point.
 func (s *Service) CreateProviderAddress(ctx context.Context, businessID uuid.UUID, slug string, input AddressInput) (*ProviderAddress, error) {
 	slug = strings.ToLower(strings.TrimSpace(slug))
 	entry, ok := catalogueEntry(slug)

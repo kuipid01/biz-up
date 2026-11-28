@@ -180,7 +180,7 @@ func (d *DBDeps) BookDelivery(ctx context.Context, businessID uuid.UUID, orderID
 		if err != nil {
 			return nil, fmt.Errorf("load delivery wallet: %w", err)
 		}
-		// The carrier cost is the provider cost and BizUp adds its configured
+		// The carrier cost is the provider cost and Biztika adds its configured
 		// service fee. Use the billing engine's quote when available so the
 		// pre-check matches the price that will actually be charged.
 		required := quote.PriceMinor + (quote.PriceMinor*5+99)/100
@@ -425,7 +425,7 @@ func (d *DBDeps) CallWebhook(ctx context.Context, businessID uuid.UUID, rawURL s
 		return fmt.Errorf("build webhook request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-BizUp-Business", businessID.String())
+	req.Header.Set("X-Biztika-Business", businessID.String())
 	client := &http.Client{Timeout: 10 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {

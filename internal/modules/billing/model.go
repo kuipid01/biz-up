@@ -253,7 +253,7 @@ type CreditTransaction struct {
 }
 
 // WhatsAppBillingSetting controls whether Meta charges are merchant-direct or
-// managed by BizUp for one connected phone number.
+// managed by Biztika for one connected phone number.
 type WhatsAppBillingSetting struct {
 	ID               uuid.UUID `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
 	BusinessID       uuid.UUID `gorm:"type:uuid;not null;index" json:"business_id"`

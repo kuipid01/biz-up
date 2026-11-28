@@ -81,11 +81,11 @@ func TestDbConfigURLUsesTCPAndEscapesCredentials(t *testing.T) {
 		Port:     5432,
 		User:     "biz user",
 		Password: "p@ss:word",
-		Name:     "bizup",
+		Name:     "biztika",
 	}
 
 	got := cfg.URL()
-	want := "postgres://biz%20user:p%40ss%3Aword@localhost:5432/bizup?sslmode=disable"
+	want := "postgres://biz%20user:p%40ss%3Aword@localhost:5432/biztika?sslmode=disable"
 	if got != want {
 		t.Fatalf("DbConfig.URL() = %q, want %q", got, want)
 	}

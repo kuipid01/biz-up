@@ -88,7 +88,7 @@ func providerChargeMinor(providerNanos, fxRateNanos int64, providerCurrency, led
 }
 
 // quote applies a pricing rule to a provider cost. The merchant charge is
-// always the provider cost plus the BizUp fee, except for fixed pricing where
+// always the provider cost plus the Biztika fee, except for fixed pricing where
 // the fixed fee is the entire charge.
 func quote(providerCostMinor int64, rule *PricingRule) (chargeMinor, feeMinor int64) {
 	if rule == nil {

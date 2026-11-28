@@ -21,6 +21,8 @@ func RegisterRoutes(router fiber.Router, h *Handler) {
 	g.Post("/preview", h.PreviewBlocks)
 	g.Post("/html/validate", h.ValidateHTML)
 	g.Post("/html/import", h.ImportHTML)
+	g.Get("/html/prompt", h.ImportBrief)
+	g.Post("/html/generate", h.GenerateHTML)
 
 	g.Get("/variables", h.Variables)
 	g.Get("/library", h.Library)

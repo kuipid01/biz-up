@@ -1,4 +1,4 @@
-// Package meta implements the WhatsApp Cloud API (Meta Graph API) calls BizUp
+// Package meta implements the WhatsApp Cloud API (Meta Graph API) calls Biztika
 // needs: sending messages, reading a business phone number, and downloading
 // inbound media.
 package meta
@@ -529,7 +529,7 @@ func IsTokenError(err error) bool {
 	return apiErr.Type == "OAuthException"
 }
 
-// SubscribeApp subscribes BizUp's app to a customer's WhatsApp Business Account
+// SubscribeApp subscribes Biztika's app to a customer's WhatsApp Business Account
 // so Meta delivers that account's message webhooks to our callback.
 func (c *Client) SubscribeApp(ctx context.Context, wabaID, accessToken string) error {
 	if strings.TrimSpace(wabaID) == "" {

@@ -224,7 +224,7 @@ func (sender *BrevoSender) SendWithID(ctx context.Context, message Message) (str
 		HtmlContent: message.HTML,
 	}
 	if message.HTML != "" {
-		payload.Headers = map[string]string{"X-Mailin-custom": "bizup-email-studio"}
+		payload.Headers = map[string]string{"X-Mailin-custom": "biztika-email-studio"}
 	}
 	if replyTo := strings.TrimSpace(message.ReplyTo); replyTo != "" {
 		payload.ReplyTo = &struct {

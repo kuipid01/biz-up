@@ -1,6 +1,7 @@
 package emailstudio
 
 import (
+	"sort"
 	"strings"
 )
 
@@ -84,7 +85,102 @@ var allVariablePaths = func() map[string]bool {
 	return paths
 }()
 
+// allVariablePathList is the stable, sorted form of allVariablePaths, used when
+// suggesting the variable a merchant probably meant.
+var allVariablePathList = func() []string {
+	paths := make([]string, 0, len(allVariablePaths))
+	for path := range allVariablePaths {
+		paths = append(paths, path)
+	}
+	sort.Strings(paths)
+	return paths
+}()
+
+// urlVariables are the variables that hold an absolute web address. The
+// sanitiser keeps these in href and src so an imported design can point an
+// image or a button at "{{store.logo_url}}" and still resolve when it is sent.
+var urlVariables = map[string]bool{
+	"store.logo_url":        true,
+	"shipping.tracking_url": true,
+	"links.store_url":       true,
+	"links.order_url":       true,
+	"links.unsubscribe_url": true,
+}
+
+// linkHint is the short guidance appended when a variable is used as a link
+// but is not one.
+const linkHint = "Use a link variable for href and src: store.logo_url, links.order_url, links.store_url, links.unsubscribe_url or shipping.tracking_url."
+
 func VariablePathExists(path string) bool { return allVariablePaths[path] }
+
+// IsURLVariable reports whether path renders as a web address, and so may be
+// the whole value of an href or src.
+func IsURLVariable(path string) bool { return urlVariables[path] }
+
+// variablePathsFor returns the paths a given email type can render. Order and
+// shipping values are absent from welcome and campaign emails, so an import
+// must be checked against the same set the renderer uses.
+func variablePathsFor(emailType string) map[string]bool {
+	paths := map[string]bool{}
+	for _, variable := range VariablesFor(emailType) {
+		paths[variable.Path] = true
+	}
+	return paths
+}
+
+// SuggestVariable returns the registered path a merchant most likely meant, or
+// "" when nothing is close. It is what turns "store.logo" into "Did you mean
+// store.logo_url?".
+func SuggestVariable(path string) string {
+	needle := strings.ToLower(strings.TrimSpace(path))
+	if needle == "" {
+		return ""
+	}
+	best := ""
+	for _, candidate := range allVariablePathList {
+		// "store.logo" is a plain prefix of "store.logo_url", which is the
+		// commonest near miss; a candidate that prefixes the needle counts too.
+		if strings.HasPrefix(candidate, needle) || strings.HasPrefix(needle, candidate) {
+			if best == "" || len(candidate) < len(best) {
+				best = candidate
+			}
+		}
+	}
+	if best != "" {
+		return best
+	}
+	closest := ""
+	distance := 3
+	for _, candidate := range allVariablePathList {
+		if candidate == needle {
+			return candidate
+		}
+		if d := editDistance(needle, candidate); d < distance {
+			closest, distance = candidate, d
+		}
+	}
+	return closest
+}
+
+func editDistance(a, b string) int {
+	previous := make([]int, len(b)+1)
+	current := make([]int, len(b)+1)
+	for index := range previous {
+		previous[index] = index
+	}
+	for i := 1; i <= len(a); i++ {
+		current[0] = i
+		for j := 1; j <= len(b); j++ {
+			cost := 1
+			if a[i-1] == b[j-1] {
+				cost = 0
+			}
+			current[j] = min(previous[j]+1, current[j-1]+1, previous[j-1]+cost)
+		}
+		previous, current = current, previous
+	}
+	return previous[len(b)]
+}
 
 // EmptyData returns every registered path with an empty value, so a template
 // referencing an optional variable can never render "<no value>".

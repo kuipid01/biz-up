@@ -46,14 +46,55 @@ func RenderEmail(emailType string, blocks []Block, data map[string]any, settings
 	return RenderResult{HTML: out.String(), Used: used, Warnings: warnings}, nil
 }
 
+// VariableError lists every variable problem found in one pass, so the import
+// screen can show them together instead of one per attempt.
+type VariableError struct {
+	Problems []string
+}
+
+func (e *VariableError) Error() string { return strings.Join(e.Problems, " ") }
+
+// checkVariable returns a merchant-facing problem, or "" when the path is valid
+// for this email. A near miss gets a suggestion, because "store.logo" for
+// "store.logo_url" is the commonest import mistake.
+func checkVariable(path string, allowed map[string]bool) string {
+	if !variableToken.MatchString(path) {
+		return fmt.Sprintf("%q is not a variable name. Variables look like {{store.name}} or {{order.number}}.", path)
+	}
+	if allowed[path] {
+		return ""
+	}
+	if VariablePathExists(path) {
+		return fmt.Sprintf("%q exists, but this email type cannot use it. Pick the email type that matches this design, or remove it.", path)
+	}
+	if suggestion := SuggestVariable(path); suggestion != "" && suggestion != path {
+		return fmt.Sprintf("%q is not a known variable. Did you mean %q?", path, suggestion)
+	}
+	return fmt.Sprintf("%q is not a known variable. Use only the variables listed for this email type.", path)
+}
+
+// skipEachBlock jumps past an unsupported loop so its {{this.*}} body does not
+// report one error per field.
+func skipEachBlock(document string, cursor int) (closed bool, next int) {
+	index := strings.Index(document[cursor:], "{{/each}}")
+	if index < 0 {
+		return false, len(document)
+	}
+	return true, cursor + index + len("{{/each}}")
+}
+
 // compileVariables rewrites the merchant-facing token syntax into Go template
 // actions. The grammar is closed on purpose: anything other than a registered
-// path or an #if block is a compile error, so a template can never call a
-// built-in function or reach outside the data it was given.
+// path, an #if block or an {{else}} branch is a compile error, so a template
+// can never call a built-in function or reach outside the data it was given.
+// Problems are collected rather than returned on sight.
 func compileVariables(document string, allowed map[string]bool) (string, []string, []string, error) {
 	var out strings.Builder
-	var used []string
-	var warnings []string
+	// Non-nil slices: the render contract promises arrays, and encoding/json
+	// would otherwise send null for a template with no variables or findings.
+	used := []string{}
+	warnings := []string{}
+	problems := []string{}
 	seen := map[string]bool{}
 	depth := 0
 	cursor := 0
@@ -67,7 +108,8 @@ func compileVariables(document string, allowed map[string]bool) (string, []strin
 		out.WriteString(document[cursor:start])
 		end := strings.Index(document[start:], "}}")
 		if end < 0 {
-			return "", nil, nil, fmt.Errorf("unclosed variable near %q", snippet(document[start:]))
+			problems = append(problems, fmt.Sprintf("A variable near %q is never closed with }}.", snippet(document[start:])))
+			break
 		}
 		end += start
 		token := strings.TrimSpace(document[start+2 : end])
@@ -75,47 +117,62 @@ func compileVariables(document string, allowed map[string]bool) (string, []strin
 		switch {
 		case token == "/if":
 			if depth == 0 {
-				return "", nil, nil, fmt.Errorf("{{/if}} has no matching {{#if}}")
+				problems = append(problems, "{{/if}} has no matching {{#if}}.")
+				break
 			}
 			depth--
 			out.WriteString("{{end}}")
+		case token == "else":
+			if depth == 0 {
+				problems = append(problems, "{{else}} must sit inside a {{#if}} block.")
+				break
+			}
+			out.WriteString("{{else}}")
 		case strings.HasPrefix(token, "#if "):
 			path := strings.TrimSpace(strings.TrimPrefix(token, "#if "))
-			if !variableToken.MatchString(path) {
-				return "", nil, nil, fmt.Errorf("%q is not a valid variable", path)
-			}
-			if !allowed[path] {
-				return "", nil, nil, fmt.Errorf("%q is not available in this email", path)
-			}
-			if !seen[path] {
-				used = append(used, path)
-				seen[path] = true
+			if message := checkVariable(path, allowed); message != "" {
+				problems = append(problems, message)
+			} else {
+				if !seen[path] {
+					used = append(used, path)
+					seen[path] = true
+				}
+				out.WriteString("{{if ." + path + "}}")
 			}
 			depth++
-			out.WriteString("{{if ." + path + "}}")
-		case strings.HasPrefix(token, "#"):
-			return "", nil, nil, fmt.Errorf("%q is not supported; use the order items section for repeated content", token)
-		case token == "":
-			return "", nil, nil, fmt.Errorf("empty variable")
-		default:
-			if !variableToken.MatchString(token) {
-				return "", nil, nil, fmt.Errorf("%q is not a valid variable", token)
+		case token == "#each" || strings.HasPrefix(token, "#each "):
+			problems = append(problems, "{{#each}} loops are not supported in imported HTML. Use the Order items block in the editor for repeated order lines.")
+			closed, next := skipEachBlock(document, cursor)
+			if !closed {
+				problems = append(problems, "{{#each}} has no matching {{/each}}.")
 			}
-			if !allowed[token] {
-				return "", nil, nil, fmt.Errorf("%q is not available in this email", token)
+			cursor = next
+		case strings.HasPrefix(token, "#"):
+			problems = append(problems, fmt.Sprintf("%q is not supported. Only {{#if variable}}…{{else}}…{{/if}} blocks are available.", token))
+		case strings.HasPrefix(token, "/"):
+			problems = append(problems, fmt.Sprintf("%q has no matching opening tag.", token))
+		case token == "":
+			problems = append(problems, "There is an empty {{}} placeholder.")
+		default:
+			if message := checkVariable(token, allowed); message != "" {
+				problems = append(problems, message)
+				break
 			}
 			if !seen[token] {
 				used = append(used, token)
 				seen[token] = true
+				if strings.HasPrefix(token, "shipping.") || token == "order.number" {
+					warnings = append(warnings, "This email uses "+token+"; keep a fallback in mind for orders without shipping details.")
+				}
 			}
 			out.WriteString("{{." + token + "}}")
-			if strings.HasPrefix(token, "shipping.") || token == "order.number" {
-				warnings = append(warnings, "This email uses "+token+"; keep a fallback in mind for orders without shipping details.")
-			}
 		}
 	}
 	if depth != 0 {
-		return "", nil, nil, fmt.Errorf("%d {{#if}} block(s) are not closed with {{/if}}", depth)
+		problems = append(problems, fmt.Sprintf("%d {{#if}} block(s) are not closed with {{/if}}.", depth))
+	}
+	if len(problems) > 0 {
+		return "", nil, nil, &VariableError{Problems: dedupe(problems)}
 	}
 	return out.String(), used, dedupe(warnings), nil
 }

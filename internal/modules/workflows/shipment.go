@@ -215,7 +215,7 @@ func (s *Service) subscribeDeliveryWebhook(ctx context.Context, slug string, con
 	}
 }
 
-// subscribeTerminalAfricaWebhook registers BizUp's callback on the Terminal
+// subscribeTerminalAfricaWebhook registers Biztika's callback on the Terminal
 // Africa account. Terminal Africa has a subscription API, so activation can
 // finish the wiring; Shipbubble only exposes the URL in its dashboard.
 func (s *Service) subscribeTerminalAfricaWebhook(ctx context.Context, config map[string]any) (string, error) {

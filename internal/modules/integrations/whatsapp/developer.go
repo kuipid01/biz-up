@@ -11,7 +11,7 @@ import (
 	apperrors "github.com/kuipid01/bizup/internal/platform/errors"
 )
 
-// DeveloperAccountEmail is the only BizUp account allowed to use the manual
+// DeveloperAccountEmail is the only Biztika account allowed to use the manual
 // WhatsApp connection tool.
 const DeveloperAccountEmail = "kuipid01@gmail.com"
 
@@ -28,7 +28,7 @@ func (h *Handler) SetDeveloperAccess(lookup DeveloperUserLookup) {
 	h.developerLookup = lookup
 }
 
-// developerAccount reports whether the signed-in account is the BizUp
+// developerAccount reports whether the signed-in account is the Biztika
 // developer. A lookup failure fails closed: an outage never widens access.
 func (h *Handler) developerAccount(c fiber.Ctx) (bool, error) {
 	if h.developerLookup == nil {
@@ -55,7 +55,7 @@ func (h *Handler) requireDeveloper(c fiber.Ctx) error {
 		return apperrors.WithCode(
 			apperrors.Forbidden(nil),
 			"developer_only",
-			"The manual WhatsApp connection is limited to the BizUp developer account.",
+			"The manual WhatsApp connection is limited to the Biztika developer account.",
 		)
 	}
 	return nil

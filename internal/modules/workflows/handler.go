@@ -377,7 +377,7 @@ func (h *Handler) ShippingProviders(c fiber.Ctx) error {
 	return c.JSON(view)
 }
 
-// ActivateProvider switches on a carrier paid for by BizUp's own account.
+// ActivateProvider switches on a carrier paid for by Biztika's own account.
 func (h *Handler) ActivateProvider(c fiber.Ctx) error {
 	businessID, err := businessFrom(c)
 	if err != nil {
@@ -403,7 +403,7 @@ func (h *Handler) ProviderSetupOptions(c fiber.Ctx) error {
 	return c.JSON(setup)
 }
 
-// ShippingAddresses lists the addresses the merchant saved in BizUp.
+// ShippingAddresses lists the addresses the merchant saved in Biztika.
 func (h *Handler) ShippingAddresses(c fiber.Ctx) error {
 	businessID, err := businessFrom(c)
 	if err != nil {
@@ -416,7 +416,7 @@ func (h *Handler) ShippingAddresses(c fiber.Ctx) error {
 	return c.JSON(fiber.Map{"addresses": addresses})
 }
 
-// CreateShippingAddress saves an address in BizUp so every carrier can use it.
+// CreateShippingAddress saves an address in Biztika so every carrier can use it.
 func (h *Handler) CreateShippingAddress(c fiber.Ctx) error {
 	businessID, err := businessFrom(c)
 	if err != nil {
@@ -433,7 +433,7 @@ func (h *Handler) CreateShippingAddress(c fiber.Ctx) error {
 	return c.JSON(fiber.Map{"address": address})
 }
 
-// UpdateShippingAddress edits a saved address in BizUp.
+// UpdateShippingAddress edits a saved address in Biztika.
 func (h *Handler) UpdateShippingAddress(c fiber.Ctx) error {
 	businessID, err := businessFrom(c)
 	if err != nil {
@@ -450,7 +450,7 @@ func (h *Handler) UpdateShippingAddress(c fiber.Ctx) error {
 	return c.JSON(fiber.Map{"address": address, "notes": notes})
 }
 
-// DeleteShippingAddress removes a saved address from BizUp.
+// DeleteShippingAddress removes a saved address from Biztika.
 func (h *Handler) DeleteShippingAddress(c fiber.Ctx) error {
 	businessID, err := businessFrom(c)
 	if err != nil {

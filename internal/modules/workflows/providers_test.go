@@ -184,7 +184,7 @@ func TestUnknownProviderHasNoAdapter(t *testing.T) {
 	}
 }
 
-func TestBizUpRiderAdapterTest(t *testing.T) {
+func TestBiztikaRiderAdapterTest(t *testing.T) {
 	adapter, err := newDeliveryAdapter(ProviderBizUp, nil, nil)
 	if err != nil {
 		t.Fatalf("build rider adapter: %v", err)

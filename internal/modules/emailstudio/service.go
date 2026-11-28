@@ -53,6 +53,9 @@ type Service struct {
 	// directory manages provider senders and domains for the settings page. It
 	// is nil when the mail provider has no management API (the demo sender).
 	directory SenderDirectory
+	// importDrafter writes email HTML from a description. It is nil (or wraps an
+	// unavailable provider) when no AI credentials are configured.
+	importDrafter *ImportDrafter
 	// dns reads TXT records, used to check each domain claim's own challenge.
 	dns DNSResolver
 	// queue decouples sending from the workflow dispatcher.
@@ -521,28 +524,43 @@ func (s *Service) PreviewTemplate(ctx context.Context, businessID, templateID uu
 	return s.Preview(ctx, businessID, template.EmailType, blocks)
 }
 
-func (s *Service) ValidateHTML(ctx context.Context, raw string) SanitizeResult {
+func (s *Service) ValidateHTML(ctx context.Context, raw, emailType string) SanitizeResult {
 	result := Sanitize(raw)
-	if len(result.Errors) == 0 && result.HTML != "" {
-		// The imported markup must also compile against the variable grammar,
-		// using a permissive type so all variables are allowed at this stage.
-		if _, _, _, err := compileVariables(result.HTML, allVariablePaths); err != nil {
-			result.Errors = append(result.Errors, Issue{Message: err.Error()})
+	if result.HTML == "" {
+		return result
+	}
+	// Check the markup against the variables this email type can actually
+	// render. An unknown type is permissive so nothing is accepted that could
+	// not render later under a known type.
+	allowed := allVariablePaths
+	if isKnownEmailType(emailType) {
+		allowed = variablePathsFor(emailType)
+	}
+	if _, _, _, err := compileVariables(result.HTML, allowed); err != nil {
+		problems := []string{err.Error()}
+		var variableError *VariableError
+		if errors.As(err, &variableError) {
+			problems = variableError.Problems
+		}
+		for _, message := range problems {
+			result.Errors = append(result.Errors, Issue{Message: message})
 		}
 	}
 	return result
 }
 
 func (s *Service) ImportHTML(ctx context.Context, businessID uuid.UUID, userID *uuid.UUID, in CreateTemplateInput) (*TemplateDTO, error) {
-	result := s.ValidateHTML(ctx, in.HTML)
-	if len(result.Errors) > 0 {
-		return nil, apperrors.Invalid(fmt.Errorf("%s", result.Errors[0].Message))
-	}
+	// Normalise the type before validating: the template is saved with this
+	// type, so it has to be the type its variables were checked against.
 	if in.EmailType == "" {
 		in.EmailType = "campaign"
 	}
 	if !isKnownEmailType(in.EmailType) {
 		in.EmailType = "campaign"
+	}
+	result := s.ValidateHTML(ctx, in.HTML, in.EmailType)
+	if len(result.Errors) > 0 {
+		return nil, apperrors.Invalid(fmt.Errorf("%s", result.Errors[0].Message))
 	}
 	blocks := []Block{{
 		ID: "imported", Type: "html", Props: map[string]any{"html": result.HTML},

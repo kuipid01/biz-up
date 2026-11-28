@@ -42,7 +42,7 @@ func (h *Handler) MetaWebhook(c fiber.Ctx) error {
 }
 
 // ConnectMetaManual is the developer-only manual connection: an access token,
-// a WhatsApp Business Account ID and a phone number ID. BizUp checks the WABA
+// a WhatsApp Business Account ID and a phone number ID. Biztika checks the WABA
 // owns the number, subscribes it, and stores the encrypted connection.
 func (h *Handler) ConnectMetaManual(c fiber.Ctx) error {
 	if err := h.requireDeveloper(c); err != nil {

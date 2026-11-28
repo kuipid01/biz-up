@@ -1,7 +1,7 @@
 -- +goose Up
 
 -- One prepaid wallet per business, funded through Paystack. Carrier accounts are
--- prefunded by BizUp operations; delivery bookings debit this wallet.
+-- prefunded by Biztika operations; delivery bookings debit this wallet.
 CREATE TABLE IF NOT EXISTS business_wallets (
     id                          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     business_id                 UUID         NOT NULL UNIQUE,

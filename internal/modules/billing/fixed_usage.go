@@ -70,7 +70,7 @@ func (s *Service) QuoteShippingBooking(ctx context.Context, businessID uuid.UUID
 }
 
 // RecordShippingBooking prices a completed carrier booking. The carrier charge
-// is the provider cost; BizUp's configured percentage is the only revenue.
+// is the provider cost; Biztika's configured percentage is the only revenue.
 func (s *Service) RecordShippingBooking(ctx context.Context, businessID uuid.UUID, provider, bookingReference string, carrierCostMinor int64, occurredAt time.Time) error {
 	in, err := shippingUsageInput(businessID, provider, bookingReference, carrierCostMinor, s.cfg.Currency, occurredAt)
 	if err != nil {

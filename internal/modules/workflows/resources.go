@@ -105,7 +105,7 @@ var providerNames = map[string]string{
 	"shipbubble":      "Shipbubble",
 	"gig":             "GIG Logistics",
 	"kwik":            "Kwik",
-	"bizup":           "BizUp Riders",
+	"bizup":           "Biztika Riders",
 	"terminal_africa": "Terminal Africa",
 }
 

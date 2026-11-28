@@ -57,7 +57,7 @@ type PaymentConfig struct {
 	PayConnectKeyLast4  string       `gorm:"type:varchar(4)"                                json:"payconnect_key_last4,omitempty"`
 	PayConnectBaseURL   string       `gorm:"type:varchar(255)"                              json:"payconnect_base_url,omitempty"`
 	PayConnectConnected bool         `gorm:"not null;default:false"                         json:"payconnect_connected"`
-	// PayConnectPreferredProvider is the processor BizUp asks PayConnect to route
+	// PayConnectPreferredProvider is the processor Biztika asks PayConnect to route
 	// through by default. It is written through to PayConnect's routing config.
 	PayConnectPreferredProvider string       `gorm:"type:varchar(40);not null;default:''" json:"payconnect_preferred_provider,omitempty"`
 	CODEnabled                  bool         `gorm:"not null;default:false"                         json:"cod_enabled"`

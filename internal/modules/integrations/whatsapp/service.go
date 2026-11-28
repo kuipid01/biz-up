@@ -327,7 +327,7 @@ func (s *Service) TestTwilioConnection(ctx context.Context, businessID uuid.UUID
 	return s.SendMessage(ctx, SendMessageRequest{
 		ConnectionID: conn.ID,
 		Recipient:    recipient,
-		Text:         "Hello from BizUp! Your Twilio WhatsApp integration is verified and working.",
+		Text:         "Hello from Biztika! Your Twilio WhatsApp integration is verified and working.",
 	})
 }
 
@@ -370,7 +370,7 @@ func extractBusinessRef(text string) (uuid.UUID, bool) {
 	return uuid.Nil, false
 }
 
-// ProvisionManagedNumber assigns/activates a BizUp-managed WhatsApp number for the business (Option 2).
+// ProvisionManagedNumber assigns/activates a Biztika-managed WhatsApp number for the business (Option 2).
 func (s *Service) ProvisionManagedNumber(ctx context.Context, businessID uuid.UUID, displayName string) (*ProvisionManagedResponse, error) {
 	if businessID == uuid.Nil {
 		return nil, apperrors.Invalid(fmt.Errorf("business_id is required"))
@@ -378,13 +378,13 @@ func (s *Service) ProvisionManagedNumber(ctx context.Context, businessID uuid.UU
 
 	phone := s.managedWhatsAppNumber
 	if phone == "" {
-		phone = "+2348000BIZUP"
+		phone = "+2348000BIZTIKA"
 	}
 
 	cleanNumber := twilio.CleanWhatsAppNumber(phone)
 	name := strings.TrimSpace(displayName)
 	if name == "" {
-		name = "BizUp Store"
+		name = "Biztika Store"
 	}
 
 	welcomeText := fmt.Sprintf("Hi, I want to order from %s [ref:%s]", name, businessID.String())
@@ -438,7 +438,7 @@ func (s *Service) ProvisionManagedNumber(ctx context.Context, businessID uuid.UU
 	}, nil
 }
 
-// SendMessage sends an outbound WhatsApp text or media message through Twilio or BizUp Managed.
+// SendMessage sends an outbound WhatsApp text or media message through Twilio or Biztika Managed.
 func normalizeWhatsAppCategory(req SendMessageRequest) string {
 	category := strings.ToLower(strings.TrimSpace(req.MessageCategory))
 	switch category {

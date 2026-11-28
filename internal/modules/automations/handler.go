@@ -399,7 +399,7 @@ func (h *Handler) GenerateAIAutomation(c fiber.Ctx) error {
 	return c.JSON(resp)
 }
 
-// ─── Public webhook (PayConnect → BizUp) ─────────────────────────────────────
+// ─── Public webhook (PayConnect → Biztika) ─────────────────────────────────────
 
 func (h *Handler) HandlePayConnectWebhook(c fiber.Ctx) error {
 	businessID, err := uuid.Parse(c.Params("businessID"))

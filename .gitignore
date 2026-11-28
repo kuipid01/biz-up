@@ -2,3 +2,15 @@
 .env
 .env.local
 .env.*.local
+
+# air output: the compiled API binary and its build logs
+tmp/*
+!tmp/orderseed/
+
+# Runtime data: imported CSVs, dry-run mail captures
+var/
+
+# Binaries and logs
+*.log
+*.exe
+*.test

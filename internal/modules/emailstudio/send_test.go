@@ -220,8 +220,8 @@ func (f *fakeUsage) count() int {
 func testService(delivery DeliveryStore, sender Sender, usage UsageRecorder) *Service {
 	service := NewService(nil, sender, usage, slog.New(slog.NewTextHandler(io.Discard, nil)), Config{
 		Provider: "brevo", Live: true,
-		DefaultFrom: "orders@bizup.app", DefaultFromName: "Bizup",
-		StoreBaseURL: "https://app.bizup.app",
+		DefaultFrom: "orders@biztika.app", DefaultFromName: "Biztika",
+		StoreBaseURL: "https://app.biztika.app",
 	})
 	service.delivery = delivery
 	return service

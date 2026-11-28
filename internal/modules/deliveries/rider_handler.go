@@ -8,7 +8,7 @@ import (
 )
 
 const (
-	riderSessionCookie = "bizup_rider_session"
+	riderSessionCookie = "biztika_rider_session"
 	riderCookiePath    = "/api/v1/public/rider"
 )
 

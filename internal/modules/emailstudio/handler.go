@@ -180,12 +180,13 @@ func (h *Handler) PreviewBlocks(c fiber.Ctx) error {
 
 func (h *Handler) ValidateHTML(c fiber.Ctx) error {
 	var in struct {
-		HTML string `json:"html"`
+		HTML      string `json:"html"`
+		EmailType string `json:"email_type"`
 	}
 	if err := c.Bind().JSON(&in); err != nil {
 		return fiber.NewError(http.StatusBadRequest, "invalid request body")
 	}
-	return c.JSON(h.service.ValidateHTML(c.Context(), in.HTML))
+	return c.JSON(h.service.ValidateHTML(c.Context(), in.HTML, in.EmailType))
 }
 
 func (h *Handler) ImportHTML(c fiber.Ctx) error {
@@ -202,6 +203,34 @@ func (h *Handler) ImportHTML(c fiber.Ctx) error {
 		return mapError(err)
 	}
 	return c.Status(http.StatusCreated).JSON(template)
+}
+
+func (h *Handler) ImportBrief(c fiber.Ctx) error {
+	businessID, err := businessFrom(c)
+	if err != nil {
+		return err
+	}
+	brief, err := h.service.ImportBrief(c.Context(), businessID, c.Query("email_type"))
+	if err != nil {
+		return mapError(err)
+	}
+	return c.JSON(brief)
+}
+
+func (h *Handler) GenerateHTML(c fiber.Ctx) error {
+	businessID, err := businessFrom(c)
+	if err != nil {
+		return err
+	}
+	var in GenerateHTMLInput
+	if err := c.Bind().JSON(&in); err != nil {
+		return fiber.NewError(http.StatusBadRequest, "invalid request body")
+	}
+	result, err := h.service.GenerateHTML(c.Context(), businessID, in)
+	if err != nil {
+		return mapError(err)
+	}
+	return c.JSON(result)
 }
 
 func (h *Handler) Library(c fiber.Ctx) error {

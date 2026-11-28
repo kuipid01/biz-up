@@ -180,7 +180,7 @@ func (s *Service) Quote(ctx context.Context, in UsageInput) (*Quote, error) {
 	if in.ProviderCostNanos != nil {
 		providerNanos = *in.ProviderCostNanos
 	} else if rule.MarkupType == "fixed" && in.Provider == "bizup" {
-		// BizUp's own fixed-fee services (for example workflow executions) have
+		// Biztika's own fixed-fee services (for example workflow executions) have
 		// no third-party provider cost to rate.
 		providerNanos = 0
 	} else {

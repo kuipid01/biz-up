@@ -66,7 +66,7 @@ func emailSubject(text string) string {
 		line = strings.TrimSpace(line[:idx])
 	}
 	if line == "" {
-		return "BizUp notification"
+		return "Biztika notification"
 	}
 	if len(line) > 120 {
 		line = line[:120]

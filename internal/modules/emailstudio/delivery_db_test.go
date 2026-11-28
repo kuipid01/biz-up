@@ -180,7 +180,7 @@ func newStudioService(db *gorm.DB, sender Sender, live bool) *Service {
 		slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn})),
 		Config{
 			Provider: "brevo", Live: live,
-			DefaultFrom: "sender@example.com", DefaultFromName: "BizUp",
+			DefaultFrom: "sender@example.com", DefaultFromName: "Biztika",
 			StoreBaseURL: "http://localhost:3000",
 		},
 	)

@@ -102,7 +102,7 @@ func TestBrevoSenderSendsTransactionalEmail(t *testing.T) {
 			writer.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		if payload.Sender.Name != "BizUp" || payload.Sender.Email != "auth@example.com" {
+		if payload.Sender.Name != "Biztika" || payload.Sender.Email != "auth@example.com" {
 			t.Errorf("sender = (%q, %q)", payload.Sender.Name, payload.Sender.Email)
 		}
 		if len(payload.To) != 1 || payload.To[0].Email != "user@example.com" {
@@ -115,7 +115,7 @@ func TestBrevoSenderSendsTransactionalEmail(t *testing.T) {
 	}))
 	defer server.Close()
 
-	sender := NewBrevoSender("test-api-key", "auth@example.com", "BizUp")
+	sender := NewBrevoSender("test-api-key", "auth@example.com", "Biztika")
 	sender.apiURL = server.URL + "/v3/smtp/email"
 	if err := sender.Send(context.Background(), Message{
 		To:      "user@example.com",
@@ -133,7 +133,7 @@ func TestBrevoSenderReportsProviderFailureWithoutResponseBody(t *testing.T) {
 	}))
 	defer server.Close()
 
-	sender := NewBrevoSender("test-api-key", "auth@example.com", "BizUp")
+	sender := NewBrevoSender("test-api-key", "auth@example.com", "Biztika")
 	sender.apiURL = server.URL
 	err := sender.Send(context.Background(), Message{
 		To:      "user@example.com",

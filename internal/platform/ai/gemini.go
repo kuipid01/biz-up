@@ -62,15 +62,24 @@ func NewGemini(config GeminiConfig) (*Gemini, error) {
 
 	client := config.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: 60 * time.Second}
+		// A full email document is a long generation; 60s cut off healthy
+		// requests whenever the model was under load.
+		client = &http.Client{Timeout: 120 * time.Second}
 	}
 
 	return &Gemini{apiKey: apiKey, model: model, baseURL: baseURL, client: client}, nil
 }
 
 type geminiPart struct {
-	Text    string `json:"text"`
-	Thought bool   `json:"thought,omitempty"`
+	Text       string            `json:"text,omitempty"`
+	InlineData *geminiInlineData `json:"inline_data,omitempty"`
+	Thought    bool              `json:"thought,omitempty"`
+}
+
+// geminiInlineData is base64 image content attached to a part.
+type geminiInlineData struct {
+	MIMEType string `json:"mime_type"`
+	Data     string `json:"data"`
 }
 
 type geminiContent struct {
@@ -121,12 +130,21 @@ func (g *Gemini) GenerateStructured(ctx context.Context, req Request) (Response,
 		return Response{}, fmt.Errorf("response schema is required")
 	}
 
+	parts := make([]geminiPart, 0, len(req.Images)+1)
+	parts = append(parts, geminiPart{Text: req.Prompt})
+	for _, image := range req.Images {
+		parts = append(parts, geminiPart{InlineData: &geminiInlineData{MIMEType: image.MIME, Data: image.Data}})
+	}
+	schema, _ := normalizeSchemaTypes(req.Schema, strings.ToUpper).(map[string]any)
+	if len(schema) == 0 {
+		schema = req.Schema
+	}
 	payload := geminiRequest{
-		Contents: []geminiContent{{Role: "user", Parts: []geminiPart{{Text: req.Prompt}}}},
+		Contents: []geminiContent{{Role: "user", Parts: parts}},
 		GenerationConfig: geminiGenerationConfig{
 			Temperature:      req.Temperature,
 			ResponseMIMEType: "application/json",
-			ResponseSchema:   req.Schema,
+			ResponseSchema:   schema,
 			ThinkingConfig:   geminiThinkingConfigForModel(g.model),
 		},
 	}
@@ -139,23 +157,32 @@ func (g *Gemini) GenerateStructured(ctx context.Context, req Request) (Response,
 		return Response{}, fmt.Errorf("encode Gemini request: %w", err)
 	}
 	endpoint := g.baseURL + "/models/" + url.PathEscape(g.model) + ":generateContent"
-	httpRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
-	if err != nil {
-		return Response{}, fmt.Errorf("build Gemini request: %w", err)
-	}
-	httpRequest.Header.Set("Content-Type", "application/json")
-	httpRequest.Header.Set("Accept", "application/json")
-	httpRequest.Header.Set("x-goog-api-key", g.apiKey)
+	var (
+		httpResponse *http.Response
+		data         []byte
+	)
+	for attempt := 1; ; attempt++ {
+		httpRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+		if err != nil {
+			return Response{}, fmt.Errorf("build Gemini request: %w", err)
+		}
+		httpRequest.Header.Set("Content-Type", "application/json")
+		httpRequest.Header.Set("Accept", "application/json")
+		httpRequest.Header.Set("x-goog-api-key", g.apiKey)
 
-	httpResponse, err := g.client.Do(httpRequest)
-	if err != nil {
-		return Response{}, fmt.Errorf("call Gemini: %w", err)
-	}
-	defer httpResponse.Body.Close()
-
-	data, err := io.ReadAll(io.LimitReader(httpResponse.Body, maxGeminiResponse+1))
-	if err != nil {
-		return Response{}, fmt.Errorf("read Gemini response: %w", err)
+		httpResponse, err = g.client.Do(httpRequest)
+		if err != nil {
+			return Response{}, fmt.Errorf("call Gemini: %w", err)
+		}
+		data, err = io.ReadAll(io.LimitReader(httpResponse.Body, maxGeminiResponse+1))
+		httpResponse.Body.Close()
+		if err != nil {
+			return Response{}, fmt.Errorf("read Gemini response: %w", err)
+		}
+		if !retryableStatus(httpResponse.StatusCode) || attempt == aiMaxAttempts {
+			break
+		}
+		time.Sleep(retryDelay(attempt))
 	}
 	if len(data) > maxGeminiResponse {
 		return Response{}, fmt.Errorf("Gemini response exceeded the size limit")

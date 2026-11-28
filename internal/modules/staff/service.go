@@ -823,11 +823,11 @@ func (s *Service) sendInvitation(ctx context.Context, invitationID, businessID u
 	}
 	link := s.frontendURL + "/invite/" + token
 	text := fmt.Sprintf(
-		"%s invited you to join %s on BizUp as %s.\n\nOpen this link to accept:\n%s\n\nThis invitation expires in 7 days.",
+		"%s invited you to join %s on Biztika as %s.\n\nOpen this link to accept:\n%s\n\nThis invitation expires in 7 days.",
 		strings.TrimSpace(user.FirstName+" "+user.LastName), businessName, role, link,
 	)
 	if err := s.mailer.Send(ctx, email.Message{
-		To: user.Email, Subject: "You are invited to " + businessName + " on BizUp", Text: text,
+		To: user.Email, Subject: "You are invited to " + businessName + " on Biztika", Text: text,
 	}); err != nil {
 		return fmt.Errorf("send staff invitation: %w", err)
 	}

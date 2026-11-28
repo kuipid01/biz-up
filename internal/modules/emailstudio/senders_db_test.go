@@ -177,7 +177,7 @@ func (f *fakeDNS) unpublish(name string) {
 func publishChallenge(t *testing.T, domain SenderDomainDTO, dns *fakeDNS) {
 	t.Helper()
 	for _, record := range domain.Records {
-		if record.Key == "bizup_challenge" {
+		if record.Key == "biztika_challenge" {
 			dns.publish(record.Host+"."+domain.Domain, record.Value)
 			return
 		}
@@ -192,8 +192,8 @@ func newSenderService(t *testing.T, directory SenderDirectory, sender Sender) (*
 	service := NewService(NewRepository(db), sender, nil, slog.New(slog.NewTextHandler(io.Discard, nil)), Config{
 		Provider:        "brevo",
 		Live:            false,
-		DefaultFrom:     "bizup@itsplattest.com",
-		DefaultFromName: "Bizup",
+		DefaultFrom:     "biztika@itsplattest.com",
+		DefaultFromName: "Biztika",
 	})
 	service.SetSenderDirectory(directory)
 	service.dns = newFakeDNS()
@@ -314,7 +314,7 @@ func TestSenderDomainLifecycle(t *testing.T) {
 	if domain.Status != "pending" || len(domain.Records) != 4 {
 		t.Fatalf("a new domain is pending with Brevo's records plus the ownership record, got %+v", domain)
 	}
-	if domain.Records[0].Key != "bizup_challenge" || domain.ChallengeVerified {
+	if domain.Records[0].Key != "biztika_challenge" || domain.ChallengeVerified {
 		t.Fatalf("the ownership record should come first and start unverified: %+v", domain)
 	}
 	if _, err := service.AddSenderDomain(ctx, fixture.businessID, nil, CreateSenderDomainInput{Domain: "itsplattest.com"}); err == nil {
@@ -334,7 +334,7 @@ func TestSenderDomainLifecycle(t *testing.T) {
 
 	// An authenticated claim is never downgraded by a later check, even if the
 	// ownership record cannot be read at that moment.
-	service.dns.(*fakeDNS).unpublish("_bizup-verify.adastore.example")
+	service.dns.(*fakeDNS).unpublish("_biztika-verify.adastore.example")
 	again, err := service.CheckSenderDomain(ctx, fixture.businessID, "adastore.example")
 	if err != nil {
 		t.Fatalf("re-check: %v", err)

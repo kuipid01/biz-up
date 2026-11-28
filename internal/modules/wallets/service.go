@@ -394,7 +394,7 @@ func (s *Service) notifyFunding(ctx context.Context, businessID uuid.UUID, amoun
 	}
 	subject := fmt.Sprintf("Wallet funded: %s", formatMinor(amountMinor, currency))
 	text := fmt.Sprintf(
-		"%s funded their BizUp service wallet.\n\nAmount: %s\nNew balance: %s\nReference: %s\nBusiness: %s",
+		"%s funded their Biztika service wallet.\n\nAmount: %s\nNew balance: %s\nReference: %s\nBusiness: %s",
 		name, formatMinor(amountMinor, currency), formatMinor(balanceMinor, currency), reference, businessID,
 	)
 	alertCtx, cancel := context.WithTimeout(ctx, 10*time.Second)

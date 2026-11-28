@@ -19,7 +19,7 @@ const (
 	TerminalAfrica = "terminal_africa"
 )
 
-// Event is the part of a carrier callback BizUp acts on.
+// Event is the part of a carrier callback Biztika acts on.
 type Event struct {
 	ProviderOrderID string
 	Status          string
@@ -245,7 +245,7 @@ func encodeJSONString(value string) ([]byte, error) {
 	return bytes.TrimRight(buffer.Bytes(), "\n"), nil
 }
 
-// CanonicalStatus normalises a carrier status to the vocabulary BizUp stores.
+// CanonicalStatus normalises a carrier status to the vocabulary Biztika stores.
 // Unknown values are kept (lowercased, dashes folded) so nothing is silently
 // dropped.
 func CanonicalStatus(provider, status string) string {

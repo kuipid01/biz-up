@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	chatSessionCookie = "bizup_chat_session"
+	chatSessionCookie = "biztika_chat_session"
 	chatCookiePath    = "/api/v1/public/chat"
 	maxChatImageBytes = 5 << 20
 )

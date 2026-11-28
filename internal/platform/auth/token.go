@@ -15,7 +15,7 @@ import (
 const (
 	AccessTokenTTL  = 15 * time.Minute
 	RefreshTokenTTL = 30 * 24 * time.Hour
-	tokenIssuer     = "bizup"
+	tokenIssuer     = "biztika"
 )
 
 type AccessClaims struct {
@@ -44,7 +44,7 @@ func (t *Tokens) IssueAccess(userID, sessionID uuid.UUID) (string, error) {
 		RegisteredClaims: jwt.RegisteredClaims{
 			Issuer:    tokenIssuer,
 			Subject:   userID.String(),
-			Audience:  jwt.ClaimStrings{"bizup-api"},
+			Audience:  jwt.ClaimStrings{"biztika-api"},
 			IssuedAt:  jwt.NewNumericDate(now),
 			NotBefore: jwt.NewNumericDate(now),
 			ExpiresAt: jwt.NewNumericDate(now.Add(AccessTokenTTL)),
@@ -69,7 +69,7 @@ func (t *Tokens) ParseAccess(raw string) (*AccessClaims, error) {
 	},
 		jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
 		jwt.WithIssuer(tokenIssuer),
-		jwt.WithAudience("bizup-api"),
+		jwt.WithAudience("biztika-api"),
 		jwt.WithTimeFunc(t.now),
 	)
 	if err != nil {

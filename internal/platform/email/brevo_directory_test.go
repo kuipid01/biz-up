@@ -150,7 +150,7 @@ func TestBrevoSenderUsesMerchantFromAddress(t *testing.T) {
 	}))
 	defer server.Close()
 
-	sender := NewBrevoSender("test-api-key", "bizup@itsplattest.com", "Bizup")
+	sender := NewBrevoSender("test-api-key", "biztika@itsplattest.com", "Biztika")
 	sender.apiURL = server.URL
 	messageID, err := sender.SendWithID(context.Background(), Message{
 		To: "buyer@example.com", Subject: "Receipt", Text: "Thanks",

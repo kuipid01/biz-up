@@ -227,7 +227,7 @@ func TestConnectTwilio(t *testing.T) {
 		AuthToken:      "super_secret_auth_token",
 		PhoneNumber:    "+14155238886",
 		DisplayName:    "Support WhatsApp",
-		WebhookBaseURL: "https://api.bizup.app",
+		WebhookBaseURL: "https://api.biztika.app",
 	})
 	if err != nil {
 		t.Fatalf("expected successful connect, got: %v", err)
@@ -283,10 +283,10 @@ func TestProcessTwilioWebhook(t *testing.T) {
 		"MessageSid": "SM123456789",
 		"From":       "whatsapp:+2348012345678",
 		"To":         "whatsapp:+14155238886",
-		"Body":       "Hello BizUp!",
+		"Body":       "Hello Biztika!",
 	}
 
-	msg, err := svc.ProcessTwilioWebhook(context.Background(), connResp.ConnectionID, "https://api.bizup.app/webhook", formData, "")
+	msg, err := svc.ProcessTwilioWebhook(context.Background(), connResp.ConnectionID, "https://api.biztika.app/webhook", formData, "")
 	if err != nil {
 		t.Fatalf("unexpected webhook process error: %v", err)
 	}
@@ -297,12 +297,12 @@ func TestProcessTwilioWebhook(t *testing.T) {
 	if msg.From != "+2348012345678" {
 		t.Errorf("expected From +2348012345678, got %s", msg.From)
 	}
-	if msg.Text != "Hello BizUp!" {
-		t.Errorf("expected text 'Hello BizUp!', got %s", msg.Text)
+	if msg.Text != "Hello Biztika!" {
+		t.Errorf("expected text 'Hello Biztika!', got %s", msg.Text)
 	}
 
 	// Verify deduplication
-	secondMsg, err := svc.ProcessTwilioWebhook(context.Background(), connResp.ConnectionID, "https://api.bizup.app/webhook", formData, "")
+	secondMsg, err := svc.ProcessTwilioWebhook(context.Background(), connResp.ConnectionID, "https://api.biztika.app/webhook", formData, "")
 	if err != nil {
 		t.Fatalf("duplicate webhook should not error: %v", err)
 	}
@@ -379,7 +379,7 @@ func TestProcessTwilioWebhookInboundHook(t *testing.T) {
 	}
 
 	// Incoming via unauthenticated webhook routed by connection ID
-	msg, err := svc.ProcessTwilioWebhook(context.Background(), connResp.ConnectionID, "https://api.bizup.app/webhook", formData, "")
+	msg, err := svc.ProcessTwilioWebhook(context.Background(), connResp.ConnectionID, "https://api.biztika.app/webhook", formData, "")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -424,7 +424,7 @@ func TestProcessTwilioWebhook_RefRouting(t *testing.T) {
 	}
 
 	// Incoming on shared webhook URL (connectionID is uuid.Nil)
-	msg, err := svc.ProcessTwilioWebhook(context.Background(), uuid.Nil, "https://api.bizup.app/webhook", formData, "")
+	msg, err := svc.ProcessTwilioWebhook(context.Background(), uuid.Nil, "https://api.biztika.app/webhook", formData, "")
 	if err != nil {
 		t.Fatalf("webhook error: %v", err)
 	}

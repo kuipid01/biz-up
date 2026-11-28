@@ -42,7 +42,7 @@ func TestDPOGatewayInitializeAndVerify(t *testing.T) {
 
 	result, err := gateway.Initialize(context.Background(), InitializeRequest{
 		Email: "owner@example.com", AmountMinor: 125050, Currency: "ZAR",
-		Reference: "wal_zar_1", CallbackURL: "https://app.bizup.test/wallet/callback",
+		Reference: "wal_zar_1", CallbackURL: "https://app.biztika.test/wallet/callback",
 	})
 	if err != nil {
 		t.Fatalf("initialize: %v", err)

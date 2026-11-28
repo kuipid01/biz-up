@@ -486,7 +486,7 @@ func csvMappingSchema() map[string]any {
 	}
 }
 
-const csvMappingSystemPrompt = `You map CSV headers to BizUp product import fields.
+const csvMappingSystemPrompt = `You map CSV headers to Biztika product import fields.
 Return only one JSON object matching the provided schema.
 
 Rules:

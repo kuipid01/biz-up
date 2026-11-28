@@ -39,7 +39,7 @@ video URLs in `videos`.
 
 `MEDIA_PROVIDER` defaults to `cloudinary`. Configure `CLOUDINARY_CLOUD_NAME`,
 `CLOUDINARY_API_KEY`, and `CLOUDINARY_API_SECRET`; uploads are signed server-side
-with a timestamp and scoped under `CLOUDINARY_FOLDER` (default `bizup`). Image
+with a timestamp and scoped under `CLOUDINARY_FOLDER` (default `biztika`). Image
 and video assets use Cloudinary's corresponding resource type. DigitalOcean
 Spaces remains in the codebase as a legacy adapter but is never selected
 implicitly: set `MEDIA_PROVIDER=spaces` to use it. Without provider credentials,
@@ -188,14 +188,14 @@ Start sign-in at `GET /api/v1/auth/google`; Google returns to
 response as password sign-in, or, when started with an allowed `redirect`
 target, redirects to that app route with the session tokens in the fragment.
 Google accounts must have a verified email. On the first Google sign-in, a
-verified email that matches an existing BizUp account is automatically linked
+verified email that matches an existing Biztika account is automatically linked
 to that account; otherwise a Google-only user is created. A Google-only account
 can set a password through the verified-email password recovery flow.
 
 Apply the Google identity schema change with `make migrate` before enabling
 Google sign-in. It permits a null password hash for Google-only users and stores
-the unique Google subject; Google provider access tokens are not stored.# biz-up
-# biz-up
+the unique Google subject; Google provider access tokens are not stored.# biztika
+# biztika
 
 ## Workflow automation engine
 
@@ -216,7 +216,7 @@ and performs no external side effects.
 
 Delivery providers run through adapters: `shipbubble` uses the live rates and shipping
 label API (with a wallet-balance credential check and per-business credentials) and
-`bizup` quotes and books your own riders. Quote and booking remain separate operations.
+`biztika` quotes and books your own riders. Quote and booking remain separate operations.
 GIG and Kwik have no adapter and are rejected at connect time. Email notifications use
 the platform mail sender. See
 `docs/automation-architecture.md`, `docs/automation-api-contracts.md`, and

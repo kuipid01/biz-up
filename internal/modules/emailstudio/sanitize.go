@@ -49,6 +49,8 @@ var allowedAttributes = map[string]bool{
 	"charset": true, "name": true, "content": true, "http-equiv": true,
 	"style": true, "class": true, "colspan": true, "rowspan": true, "target": true,
 	"rel": true, "role": true, "border": true, "cellpadding": true, "cellspacing": true,
+	// lang is inert and lets a merchant keep the language of their document.
+	"lang": true,
 }
 
 var allowedCSS = map[string]bool{
@@ -62,14 +64,23 @@ var allowedCSS = map[string]bool{
 	"border-right": true, "border-bottom": true, "border-left": true,
 	"border-radius": true, "border-collapse": true, "border-color": true,
 	"border-width": true, "border-style": true, "width": true, "max-width": true,
-	"min-width": true, "height": true, "display": true, "vertical-align": true,
-	"white-space": true, "overflow": true,
+	"min-width": true, "height": true, "max-height": true, "min-height": true,
+	"display": true, "vertical-align": true, "white-space": true, "overflow": true,
+	// Hiding a preheader needs opacity/max-height; object-fit keeps thumbnails
+	// from stretching.
+	"opacity": true, "object-fit": true, "object-position": true,
 }
 
 // Sanitize rebuilds an imported document from an allowlist. It never returns
 // the original markup: what it returns is exactly what would be sent.
 func Sanitize(raw string) SanitizeResult {
-	result := SanitizeResult{Removed: map[string]int{}}
+	// Non-nil slices: the API contract promises arrays, and encoding/json
+	// would otherwise send null for a document with no findings.
+	result := SanitizeResult{
+		Errors:   []Issue{},
+		Warnings: []Issue{},
+		Removed:  map[string]int{},
+	}
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		result.Errors = append(result.Errors, Issue{Message: "The HTML is empty."})
@@ -136,7 +147,7 @@ func isSafeMeta(node *html.Node) bool {
 		if attribute.Key == "charset" {
 			return true
 		}
-		if attribute.Key == "name" && strings.EqualFold(attribute.Val, "viewport") {
+		if attribute.Key == "name" && (strings.EqualFold(attribute.Val, "viewport") || strings.EqualFold(attribute.Val, "color-scheme")) {
 			return true
 		}
 	}
@@ -160,8 +171,12 @@ func sanitizeAttributes(node *html.Node, result *SanitizeResult) {
 			continue
 		}
 		if key == "href" || key == "src" {
-			if !safeURL(attribute.Val) {
+			problem, ok := checkURLAttribute(attribute.Val)
+			if !ok {
 				result.Removed["unsafe links"]++
+				if problem != "" {
+					result.Errors = append(result.Errors, Issue{Message: problem})
+				}
 				continue
 			}
 		}
@@ -173,6 +188,47 @@ func sanitizeAttributes(node *html.Node, result *SanitizeResult) {
 		kept = append(kept, attribute)
 	}
 	node.Attr = kept
+}
+
+// templatePath reports whether value is exactly one variable placeholder, and
+// returns its path: "{{store.logo_url}}" gives "store.logo_url".
+func templatePath(value string) (string, bool) {
+	trimmed := strings.TrimSpace(value)
+	if !strings.HasPrefix(trimmed, "{{") || !strings.HasSuffix(trimmed, "}}") {
+		return "", false
+	}
+	path := strings.TrimSpace(trimmed[2 : len(trimmed)-2])
+	if variableToken.MatchString(path) {
+		return path, true
+	}
+	return "", false
+}
+
+// checkURLAttribute decides whether an href/src survives sanitising. A value is
+// kept when it is a literal URL, or exactly one URL variable; anything else is
+// dropped with a message that says what to use instead. The variable itself is
+// still checked against the email type by the template compiler.
+func checkURLAttribute(value string) (problem string, ok bool) {
+	if path, isTemplate := templatePath(value); isTemplate {
+		if IsURLVariable(path) {
+			return "", true
+		}
+		if VariablePathExists(path) {
+			return fmt.Sprintf("%q is not a web address, so it cannot fill this link or image. %s", path, linkHint), false
+		}
+		problem := fmt.Sprintf("%q is not a known variable.", path)
+		if suggestion := SuggestVariable(path); suggestion != "" {
+			problem = fmt.Sprintf("%q is not a known variable. Did you mean %q?", path, suggestion)
+		}
+		return problem, false
+	}
+	if safeURL(value) {
+		return "", true
+	}
+	if strings.Contains(value, "{{") {
+		return fmt.Sprintf("%q mixes text with a variable. Use one link variable on its own, e.g. href=\"{{links.order_url}}\".", value), false
+	}
+	return "", false
 }
 
 func safeURL(value string) bool {

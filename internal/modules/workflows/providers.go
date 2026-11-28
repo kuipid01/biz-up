@@ -227,7 +227,7 @@ func splitPersonName(name string) (string, string) {
 }
 
 // addressUpdater is implemented by adapters that can edit an address they
-// already hold, so a BizUp edit can reach the carrier's copy.
+// already hold, so a Biztika edit can reach the carrier's copy.
 type addressUpdater interface {
 	UpdateAddress(ctx context.Context, ref string, input AddressInput) error
 }
@@ -249,7 +249,7 @@ type AddressInput struct {
 }
 
 // addressCreator is implemented by adapters that can register a new address on
-// the carrier account, so merchants never have to leave BizUp to add one.
+// the carrier account, so merchants never have to leave Biztika to add one.
 type addressCreator interface {
 	CreateAddress(ctx context.Context, input AddressInput) (ProviderAddress, error)
 }
@@ -988,7 +988,7 @@ func (a *terminalAfricaAdapter) CreateWebhook(ctx context.Context, webhookURL st
 		return "", fmt.Errorf("at least one webhook event is required")
 	}
 	payload := map[string]any{
-		"name":   "BizUp shipment updates",
+		"name":   "Biztika shipment updates",
 		"active": true,
 		"events": events,
 		"live":   live,
@@ -1328,7 +1328,7 @@ func (a *terminalAfricaAdapter) Track(ctx context.Context, shipmentID string) (m
 	}, nil
 }
 
-// ─── BizUp riders ────────────────────────────────────────────────────────────
+// ─── Biztika riders ────────────────────────────────────────────────────────────
 
 type riderAdapter struct {
 	db *gorm.DB
@@ -1337,7 +1337,7 @@ type riderAdapter struct {
 func (a *riderAdapter) Slug() string { return ProviderBizUp }
 
 func (a *riderAdapter) Test(context.Context) (string, error) {
-	return "BizUp riders are managed in this business's rider list.", nil
+	return "Biztika riders are managed in this business's rider list.", nil
 }
 
 func (a *riderAdapter) Quote(ctx context.Context, businessID uuid.UUID, req DeliveryQuoteRequest) ([]Quote, error) {

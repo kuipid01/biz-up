@@ -222,7 +222,7 @@ func ParsePromptIntoAutomation(businessID uuid.UUID, prompt string) AIGenerateRe
 	// Developer Spec
 	devSpec := DeveloperSpec{
 		TriggerEvent: string(trigger),
-		WebhookURL:   fmt.Sprintf("https://api.bizup.app/api/v1/businesses/%s/automations/webhooks/trigger", businessID),
+		WebhookURL:   fmt.Sprintf("https://api.biztika.app/api/v1/businesses/%s/automations/webhooks/trigger", businessID),
 		PayloadSchema: map[string]any{
 			"event":       string(trigger),
 			"business_id": businessID.String(),
@@ -236,7 +236,7 @@ func ParsePromptIntoAutomation(businessID uuid.UUID, prompt string) AIGenerateRe
 			},
 		},
 		CurlExample: fmt.Sprintf(
-			"curl -X POST https://api.bizup.app/api/v1/businesses/%s/automations/webhooks/trigger \\\n  -H 'Content-Type: application/json' \\\n  -H 'Authorization: Bearer YOUR_API_KEY' \\\n  -d '{\"event\":\"%s\",\"data\":{\"order_id\":\"ord_123\"}}'",
+			"curl -X POST https://api.biztika.app/api/v1/businesses/%s/automations/webhooks/trigger \\\n  -H 'Content-Type: application/json' \\\n  -H 'Authorization: Bearer YOUR_API_KEY' \\\n  -d '{\"event\":\"%s\",\"data\":{\"order_id\":\"ord_123\"}}'",
 			businessID, trigger,
 		),
 		ImplementationTip: "You can connect this event directly to Zapier, Make, n8n, or your custom ERP webhook listener.",

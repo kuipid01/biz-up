@@ -85,7 +85,7 @@ func TestDirectSubscriptionCheckoutActivatesOnce(t *testing.T) {
 	paystack := &checkoutTestGateway{configured: true}
 	service.ConfigureSubscriptionCheckout(
 		wallets.NewGatewayRouter(paystack, dpo),
-		"https://app.bizup.test/billing/subscription",
+		"https://app.biztika.test/billing/subscription",
 	)
 
 	checkout, err := service.StartSubscriptionCheckout(context.Background(), businessID, planID)

@@ -101,7 +101,7 @@ func TestPhoneNumberReturnsDisplayDetails(t *testing.T) {
 	var path string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path = r.URL.RequestURI()
-		_, _ = w.Write([]byte(`{"id":"123","display_phone_number":"+1 555 010 0000","verified_name":"BizUp Test","quality_rating":"GREEN"}`))
+		_, _ = w.Write([]byte(`{"id":"123","display_phone_number":"+1 555 010 0000","verified_name":"Biztika Test","quality_rating":"GREEN"}`))
 	}))
 	defer server.Close()
 
@@ -113,7 +113,7 @@ func TestPhoneNumberReturnsDisplayDetails(t *testing.T) {
 	if details.DisplayPhoneNumber != "+1 555 010 0000" {
 		t.Errorf("unexpected display number %q", details.DisplayPhoneNumber)
 	}
-	if details.VerifiedName != "BizUp Test" {
+	if details.VerifiedName != "Biztika Test" {
 		t.Errorf("unexpected verified name %q", details.VerifiedName)
 	}
 	if !strings.Contains(path, "fields=display_phone_number") {

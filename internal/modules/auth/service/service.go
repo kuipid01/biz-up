@@ -490,10 +490,10 @@ func (service *Service) sendEmailChallenge(
 		)
 	}
 
-	subject := "Verify your BizUp email"
+	subject := "Verify your Biztika email"
 	action := "verify your email address"
 	if purpose == "reset_password" {
-		subject = "Reset your BizUp password"
+		subject = "Reset your Biztika password"
 		action = "reset your password"
 	}
 	message := email.Message{

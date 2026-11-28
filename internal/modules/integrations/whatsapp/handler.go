@@ -39,7 +39,7 @@ func parseBusinessID(c fiber.Ctx) (uuid.UUID, error) {
 	return id, nil
 }
 
-// ProvisionManaged provisions an instant BizUp-managed dedicated WhatsApp line for the business.
+// ProvisionManaged provisions an instant Biztika-managed dedicated WhatsApp line for the business.
 func (h *Handler) ProvisionManaged(c fiber.Ctx) error {
 	businessID, err := parseBusinessID(c)
 	if err != nil {

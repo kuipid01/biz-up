@@ -111,12 +111,12 @@ func TestConnectMetaStoresConnectionAndToken(t *testing.T) {
 		if r.URL.Path != "/v21.0/123456" {
 			t.Errorf("unexpected path %s", r.URL.Path)
 		}
-		_, _ = w.Write([]byte(`{"id":"123456","display_phone_number":"+1 555 010 0000","verified_name":"BizUp Test","quality_rating":"GREEN"}`))
+		_, _ = w.Write([]byte(`{"id":"123456","display_phone_number":"+1 555 010 0000","verified_name":"Biztika Test","quality_rating":"GREEN"}`))
 	})
 
 	repo := newMockRepository()
 	service := newTestService(repo, nil, client)
-	service.SetMetaConfig(testAppSecret, "verify-token", "v21.0", "", "https://api.bizup.test")
+	service.SetMetaConfig(testAppSecret, "verify-token", "v21.0", "", "https://api.biztika.test")
 
 	businessID := uuid.New()
 	response, err := service.ConnectMeta(context.Background(), ConnectMetaRequest{
@@ -131,10 +131,10 @@ func TestConnectMetaStoresConnectionAndToken(t *testing.T) {
 	if response.PhoneNumber != "+15550100000" {
 		t.Errorf("unexpected phone number %q", response.PhoneNumber)
 	}
-	if response.DisplayName != "BizUp Test" {
+	if response.DisplayName != "Biztika Test" {
 		t.Errorf("unexpected display name %q", response.DisplayName)
 	}
-	if response.WebhookURL != "https://api.bizup.test/api/v1/integrations/whatsapp/webhook/meta" {
+	if response.WebhookURL != "https://api.biztika.test/api/v1/integrations/whatsapp/webhook/meta" {
 		t.Errorf("unexpected webhook url %q", response.WebhookURL)
 	}
 
@@ -358,7 +358,7 @@ func TestConnectMetaEmbeddedRegistersStandardNumber(t *testing.T) {
 
 	repo := newMockRepository()
 	service := newTestService(repo, nil, client)
-	service.SetMetaConfig(testAppSecret, "verify-token", "v21.0", "", "https://api.bizup.test")
+	service.SetMetaConfig(testAppSecret, "verify-token", "v21.0", "", "https://api.biztika.test")
 	service.SetMetaApp("app-id", "config-id")
 
 	businessID := uuid.New()
@@ -426,7 +426,7 @@ func TestConnectMetaEmbeddedCoexistenceSkipsRegistration(t *testing.T) {
 
 	repo := newMockRepository()
 	service := newTestService(repo, nil, client)
-	service.SetMetaConfig(testAppSecret, "verify-token", "v21.0", "", "https://api.bizup.test")
+	service.SetMetaConfig(testAppSecret, "verify-token", "v21.0", "", "https://api.biztika.test")
 	service.SetMetaApp("app-id", "config-id")
 
 	response, err := service.ConnectMetaEmbedded(context.Background(), ConnectMetaEmbeddedRequest{

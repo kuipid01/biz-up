@@ -18,7 +18,7 @@ type AdminOverview struct {
 	SubscriptionRevenueMinor int64            `json:"subscription_revenue_minor"`
 	UsageChargesMinor        int64            `json:"usage_charges_minor"`
 	ProviderExpensesMinor    int64            `json:"provider_expenses_minor"`
-	BizUpUsageFeesMinor      int64            `json:"bizup_usage_fees_minor"`
+	BiztikaUsageFeesMinor      int64            `json:"biztika_usage_fees_minor"`
 	GrossContributionMinor   int64            `json:"gross_contribution_minor"`
 	OutstandingPostpaidMinor int64            `json:"outstanding_postpaid_minor"`
 	UnpaidInvoicesMinor      int64            `json:"unpaid_invoices_minor"`
@@ -54,7 +54,7 @@ func (s *Service) AdminOverview(ctx context.Context) (*AdminOverview, error) {
 	}
 	out.UsageChargesMinor = totals.Charge
 	out.ProviderExpensesMinor = totals.Provider
-	out.BizUpUsageFeesMinor = totals.Fee
+	out.BiztikaUsageFeesMinor = totals.Fee
 	out.GrossContributionMinor = out.SubscriptionRevenueMinor + totals.Fee
 	_ = s.repo.DB().WithContext(ctx).Model(&CreditAccount{}).
 		Select("COALESCE(SUM(outstanding_minor),0)").Where("status IN ?", []string{CreditActive, CreditSuspended}).Scan(&out.OutstandingPostpaidMinor).Error

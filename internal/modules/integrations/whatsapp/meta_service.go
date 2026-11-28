@@ -119,7 +119,7 @@ func (s *Service) SetMetaApp(appID, embeddedSignupConfigID string) {
 	s.metaEmbeddedSignupConfigID = strings.TrimSpace(embeddedSignupConfigID)
 }
 
-// SetMediaStore lets inbound WhatsApp images and videos be copied into BizUp's
+// SetMediaStore lets inbound WhatsApp images and videos be copied into Biztika's
 // own storage instead of linking to Meta's short-lived media URLs.
 func (s *Service) SetMediaStore(store media.Store) {
 	s.mediaStore = store
@@ -204,7 +204,7 @@ func (s *Service) ConnectMeta(ctx context.Context, req ConnectMetaRequest) (*Con
 }
 
 // ConnectMetaManual is the developer-only manual connection. It checks the
-// WABA owns the supplied phone number, subscribes BizUp's Meta app to that
+// WABA owns the supplied phone number, subscribes Biztika's Meta app to that
 // account so webhooks reach this server, then stores the connection using the
 // same encrypted credential path as every other Meta connection.
 func (s *Service) ConnectMetaManual(ctx context.Context, req ConnectMetaManualRequest) (*ConnectMetaResponse, error) {
@@ -245,11 +245,11 @@ func (s *Service) ConnectMetaManual(ctx context.Context, req ConnectMetaManualRe
 		return nil, apperrors.Invalid(fmt.Errorf("phone number ID %s does not belong to WhatsApp Business Account %s", phoneNumberID, wabaID))
 	}
 
-	// Subscribing the WABA is what makes Meta deliver webhooks to BizUp. It is
+	// Subscribing the WABA is what makes Meta deliver webhooks to Biztika. It is
 	// done before saving so a connection that cannot receive messages is never
 	// stored as working.
 	if err := s.metaClient.SubscribeApp(ctx, wabaID, accessToken); err != nil {
-		return nil, apperrors.Invalid(fmt.Errorf("subscribe BizUp to WhatsApp Business Account %s: %w", wabaID, err))
+		return nil, apperrors.Invalid(fmt.Errorf("subscribe Biztika to WhatsApp Business Account %s: %w", wabaID, err))
 	}
 
 	phoneNumber := meta.NormalizePhone(number.DisplayPhoneNumber)
@@ -690,7 +690,7 @@ func (s *Service) TestMetaConnection(ctx context.Context, businessID uuid.UUID, 
 	return s.SendMessage(ctx, SendMessageRequest{
 		ConnectionID: conn.ID,
 		Recipient:    recipient,
-		Text:         "Hello from BizUp! Your WhatsApp Cloud API connection is verified and working.",
+		Text:         "Hello from Biztika! Your WhatsApp Cloud API connection is verified and working.",
 	})
 }
 
@@ -990,7 +990,7 @@ func (s *Service) handleMetaStatus(ctx context.Context, connection *models.Chann
 	}
 }
 
-// storeMetaMedia copies inbound media into BizUp storage so the inbox keeps
+// storeMetaMedia copies inbound media into Biztika storage so the inbox keeps
 // working after Meta's temporary media URL expires. Falls back to the Meta URL
 // when no store is configured or the media kind can't be stored.
 func (s *Service) storeMetaMedia(

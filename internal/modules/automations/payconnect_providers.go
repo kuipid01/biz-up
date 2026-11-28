@@ -162,7 +162,7 @@ func (p payconnectAccountPayload) verification() payconnectVerification {
 
 // verifyPayConnectAccount proves the key works and that PayConnect has verified
 // the account behind it. An unverified merchant would only fail at checkout, so
-// BizUp refuses to store the link instead of accepting it and charging later.
+// Biztika refuses to store the link instead of accepting it and charging later.
 func verifyPayConnectAccount(ctx context.Context, baseURL, apiKey string) error {
 	if _, err := fetchPayConnectProviders(ctx, baseURL, apiKey); err != nil {
 		return payConnectKeyError(err)
@@ -172,7 +172,7 @@ func verifyPayConnectAccount(ctx context.Context, baseURL, apiKey string) error 
 	if err := payConnectRequest(ctx, baseURL, apiKey, http.MethodGet, "/account", nil, &account); err != nil {
 		var apiErr *payconnectAPIError
 		if errors.As(err, &apiErr) && (apiErr.Status == http.StatusNotFound || apiErr.Status == http.StatusMethodNotAllowed) {
-			return apperrors.Invalid(fmt.Errorf("PayConnect did not report an account status for this key, so BizUp cannot confirm the account is verified. Finish verification in PayConnect, then reconnect."))
+			return apperrors.Invalid(fmt.Errorf("PayConnect did not report an account status for this key, so Biztika cannot confirm the account is verified. Finish verification in PayConnect, then reconnect."))
 		}
 		return payConnectKeyError(err)
 	}
@@ -246,7 +246,7 @@ func (s *Service) ListPayConnectProviders(ctx context.Context, businessID uuid.U
 
 // SetPayConnectPreferredProvider validates the processor against the connected
 // PayConnect account, writes it through to PayConnect's routing config, and
-// stores it locally so BizUp can display and reuse it.
+// stores it locally so Biztika can display and reuse it.
 func (s *Service) SetPayConnectPreferredProvider(ctx context.Context, businessID uuid.UUID, provider string) (*PayConnectProvidersResponse, error) {
 	provider = strings.ToLower(strings.TrimSpace(provider))
 	if provider == "" {

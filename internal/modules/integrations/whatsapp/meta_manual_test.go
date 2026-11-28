@@ -15,7 +15,7 @@ import (
 const testWABAID = "102290129340398"
 
 func wabaPhoneNumbersPayload(id string) string {
-	return `{"data":[{"id":"` + id + `","display_phone_number":"+234 801 234 5678","verified_name":"BizUp Dev"}]}`
+	return `{"data":[{"id":"` + id + `","display_phone_number":"+234 801 234 5678","verified_name":"Biztika Dev"}]}`
 }
 
 func TestConnectMetaManualChecksWABAMembershipAndSubscribes(t *testing.T) {
@@ -43,7 +43,7 @@ func TestConnectMetaManualChecksWABAMembershipAndSubscribes(t *testing.T) {
 
 	repo := newMockRepository()
 	service := newTestService(repo, nil, client)
-	service.SetMetaConfig(testAppSecret, "verify-token", "v21.0", "", "https://api.bizup.test")
+	service.SetMetaConfig(testAppSecret, "verify-token", "v21.0", "", "https://api.biztika.test")
 
 	businessID := uuid.New()
 	response, err := service.ConnectMetaManual(context.Background(), ConnectMetaManualRequest{
@@ -68,7 +68,7 @@ func TestConnectMetaManualChecksWABAMembershipAndSubscribes(t *testing.T) {
 	if response.PhoneNumber != "+2348012345678" {
 		t.Errorf("unexpected phone number %q", response.PhoneNumber)
 	}
-	if response.DisplayName != "BizUp Dev" {
+	if response.DisplayName != "Biztika Dev" {
 		t.Errorf("unexpected display name %q", response.DisplayName)
 	}
 	if response.WABAID != testWABAID {

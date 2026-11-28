@@ -185,8 +185,8 @@ func (s *Service) ResolveBankAccount(ctx context.Context, input ResolveBankAccou
 }
 
 func (s *Service) ConnectPayConnect(ctx context.Context, userID, businessID uuid.UUID, input ConnectPayConnectInput) (*PaymentConfigResponse, error) {
-	// Linking PayConnect hands BizUp the ability to route money, so only a
-	// verified BizUp identity may start it. The email check happens here rather
+	// Linking PayConnect hands Biztika the ability to route money, so only a
+	// verified Biztika identity may start it. The email check happens here rather
 	// than in the handler so no future caller can skip it.
 	if err := s.requireVerifiedUser(ctx, userID); err != nil {
 		return nil, err
@@ -232,7 +232,7 @@ func (s *Service) TestPayConnectConnection(ctx context.Context, businessID uuid.
 }
 
 // requireVerifiedUser rejects identities that have not confirmed their email.
-// PayConnect issues a key for whatever address it is handed, so BizUp must not
+// PayConnect issues a key for whatever address it is handed, so Biztika must not
 // rely on the handshake alone to prove the person linking is verified.
 func (s *Service) requireVerifiedUser(ctx context.Context, userID uuid.UUID) error {
 	if userID == uuid.Nil {

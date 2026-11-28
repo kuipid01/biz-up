@@ -94,7 +94,7 @@ func TestWalletFundingAndLedger(t *testing.T) {
 	sender := &captureSender{}
 	service := NewService(repo, &stubGateway{payment: &Payment{
 		Status: "success", Reference: "ignored", Amount: 2000000, Currency: "NGN", ID: 42,
-	}}, sender, Config{Currency: "NGN", MinFundingMinor: 1000000, AlertEmail: "ops@bizup.test"}, slog.Default())
+	}}, sender, Config{Currency: "NGN", MinFundingMinor: 1000000, AlertEmail: "ops@biztika.test"}, slog.Default())
 
 	if _, err := service.StartFunding(ctx, businessID, 500000, ""); err == nil {
 		t.Fatal("expected funding below the minimum to be rejected")

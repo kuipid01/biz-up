@@ -4,7 +4,7 @@ import "github.com/gofiber/fiber/v3"
 
 // RegisterProtectedRoutes registers endpoints that require authentication and business tenant context.
 func RegisterProtectedRoutes(router fiber.Router, handler *Handler) {
-	// Option 2: BizUp Managed Dedicated WhatsApp Number
+	// Option 2: Biztika Managed Dedicated WhatsApp Number
 	router.Post("/managed", handler.ProvisionManaged)
 	router.Post("/provision-managed", handler.ProvisionManaged) // alias
 

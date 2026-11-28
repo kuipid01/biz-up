@@ -39,7 +39,7 @@ func TestNormalizeWhatsAppNumber(t *testing.T) {
 }
 
 func TestValidateSignature(t *testing.T) {
-	fullURL := "https://api.bizup.app/api/v1/integrations/whatsapp/webhook"
+	fullURL := "https://api.biztika.app/api/v1/integrations/whatsapp/webhook"
 	authToken := "test_secret_auth_token_123"
 	params := map[string]string{
 		"Body":    "Hello World",
@@ -95,7 +95,7 @@ func TestSendWhatsAppMessage(t *testing.T) {
 		if !strings.Contains(bodyStr, "To=whatsapp%3A%2B2348012345678") {
 			t.Errorf("expected To parameter, got %s", bodyStr)
 		}
-		if !strings.Contains(bodyStr, "Body=Hello+from+BizUp") {
+		if !strings.Contains(bodyStr, "Body=Hello+from+Biztika") {
 			t.Errorf("expected Body parameter, got %s", bodyStr)
 		}
 
@@ -104,7 +104,7 @@ func TestSendWhatsAppMessage(t *testing.T) {
 			"status": "queued",
 			"to": "whatsapp:+2348012345678",
 			"from": "whatsapp:+14155238886",
-			"body": "Hello from BizUp"
+			"body": "Hello from Biztika"
 		}`
 
 		return &http.Response{
@@ -122,7 +122,7 @@ func TestSendWhatsAppMessage(t *testing.T) {
 		AuthToken:  "secret_token",
 		From:       "+14155238886",
 		To:         "+2348012345678",
-		Body:       "Hello from BizUp",
+		Body:       "Hello from Biztika",
 	})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)

@@ -149,7 +149,7 @@ func (g *DPOGateway) Initialize(ctx context.Context, req InitializeRequest) (*In
 			CustomerEmail:    req.Email,
 		},
 		Services: dpoServices{Service: []dpoService{{
-			ServiceType: g.serviceType, ServiceDescription: "BizUp service wallet funding", ServiceDate: serviceDate,
+			ServiceType: g.serviceType, ServiceDescription: "Biztika service wallet funding", ServiceDate: serviceDate,
 		}}},
 	}
 	var out dpoResponse

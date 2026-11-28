@@ -12,7 +12,7 @@ import (
 	apperrors "github.com/kuipid01/bizup/internal/platform/errors"
 )
 
-// StoreAddress is an address the merchant saved in BizUp once, usable with any
+// StoreAddress is an address the merchant saved in Biztika once, usable with any
 // carrier. Carriers keep their own address ids, so a saved address is pushed to
 // the selected carrier the first time a setup refers to it and the resulting id
 // is remembered per provider.
@@ -293,7 +293,7 @@ func (s *Service) UpdateShippingAddress(ctx context.Context, businessID uuid.UUI
 
 // pushAddressToCarriers refreshes the carrier copy of a saved address. Only
 // carriers that already hold a copy are touched, and a carrier failure never
-// blocks the BizUp edit — it is reported as a note instead.
+// blocks the Biztika edit — it is reported as a note instead.
 func (s *Service) pushAddressToCarriers(ctx context.Context, businessID uuid.UUID, address StoreAddress) []string {
 	providers, err := s.repo.ListProviders(ctx, businessID)
 	if err != nil {

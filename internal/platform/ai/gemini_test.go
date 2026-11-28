@@ -110,6 +110,38 @@ func TestGeminiUsesLowThinkingForGemini3(t *testing.T) {
 	}
 }
 
+func TestGeminiRetriesTransientFailure(t *testing.T) {
+	attempts := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		attempts++
+		if attempts == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":{"message":"high demand"}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"{\"title\":\"Shirt\"}"}]},"finishReason":"STOP"}]}`))
+	}))
+	defer server.Close()
+
+	provider, err := NewGemini(GeminiConfig{APIKey: "test-key", BaseURL: server.URL})
+	if err != nil {
+		t.Fatalf("NewGemini() error = %v", err)
+	}
+	response, err := provider.GenerateStructured(context.Background(), Request{
+		Prompt: "shirt",
+		Schema: map[string]any{"type": "OBJECT"},
+	})
+	if err != nil {
+		t.Fatalf("GenerateStructured() error = %v", err)
+	}
+	if attempts != 2 {
+		t.Fatalf("attempts = %d, want the 503 retried once", attempts)
+	}
+	if string(response.JSON) != `{"title":"Shirt"}` {
+		t.Fatalf("JSON = %s", response.JSON)
+	}
+}
+
 func TestGeminiGenerateStructuredReturnsAPIError(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
