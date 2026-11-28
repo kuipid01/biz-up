@@ -27,10 +27,10 @@ import (
 const (
 	googleIssuer         = "https://accounts.google.com"
 	googleCallbackPath   = "/api/v1/auth/google/callback"
-	googleStateCookie    = "bizup_google_state"
-	googleVerifierCookie = "bizup_google_pkce"
-	googleNonceCookie    = "bizup_google_nonce"
-	googleRedirectCookie = "bizup_google_redirect"
+	googleStateCookie    = "biztika_google_state"
+	googleVerifierCookie = "biztika_google_pkce"
+	googleNonceCookie    = "biztika_google_nonce"
+	googleRedirectCookie = "biztika_google_redirect"
 	googleFlowMaxAge     = 5 * time.Minute
 )
 
