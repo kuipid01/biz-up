@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/kuipid01/bizup/internal/database/models"
 	"github.com/kuipid01/bizup/internal/modules/customers"
 )
 
@@ -109,6 +110,8 @@ type ConversationListItem struct {
 	ChannelConnectionID *uuid.UUID          `json:"channel_connection_id,omitempty"`
 	Status              ConversationStatus  `json:"status"`
 	HandoverReason      string              `json:"handover_reason,omitempty"`
+	DraftOrder          models.JSONB        `json:"draft_order,omitempty"`
+	ActiveOrderID       *uuid.UUID          `json:"active_order_id,omitempty"`
 	LastMessageText     string              `json:"last_message_text"`
 	LastMessageAt       time.Time           `json:"last_message_at"`
 	UnreadCount         int                 `json:"unread_count"`

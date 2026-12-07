@@ -34,6 +34,45 @@ func (r *Repository) CreateOrder(ctx context.Context, order *Order) error {
 	return nil
 }
 
+// ReplaceOrderItems swaps every line item on an order and persists the
+// recomputed amounts in one transaction.
+func (r *Repository) ReplaceOrderItems(ctx context.Context, order *Order) error {
+	if order == nil || order.ID == uuid.Nil {
+		return fmt.Errorf("replace order items: order is required")
+	}
+	for i := range order.Items {
+		if order.Items[i].ID == uuid.Nil {
+			order.Items[i].ID = uuid.New()
+		}
+		order.Items[i].OrderID = order.ID
+	}
+
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Where("order_id = ?", order.ID).Delete(&OrderItem{}).Error; err != nil {
+			return fmt.Errorf("clear order items: %w", err)
+		}
+		if len(order.Items) > 0 {
+			if err := tx.Create(&order.Items).Error; err != nil {
+				return fmt.Errorf("create order items: %w", err)
+			}
+		}
+		updates := map[string]any{
+			"currency":     order.Currency,
+			"subtotal":     order.Subtotal,
+			"discount":     order.Discount,
+			"delivery_fee": order.DeliveryFee,
+			"tax":          order.Tax,
+			"total":        order.Total,
+		}
+		if err := tx.Model(&Order{}).
+			Where("id = ? AND business_id = ?", order.ID, order.BusinessID).
+			Updates(updates).Error; err != nil {
+			return fmt.Errorf("update order totals: %w", err)
+		}
+		return nil
+	})
+}
+
 func (r *Repository) ListOrders(ctx context.Context, businessID uuid.UUID, filter OrderListFilter) ([]Order, int64, error) {
 	var orders []Order
 	var total int64

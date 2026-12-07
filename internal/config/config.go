@@ -469,6 +469,7 @@ func parseCORSOrigins(value string) ([]string, error) {
 	if strings.TrimSpace(value) == "" {
 		return []string{
 			"http://localhost:3000",
+			"http://localhost:3001",
 			"http://localhost:5173",
 		}, nil
 	}

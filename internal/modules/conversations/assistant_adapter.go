@@ -1,0 +1,351 @@
+package conversations
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/google/uuid"
+	"gorm.io/gorm"
+
+	"github.com/kuipid01/bizup/internal/database/models"
+	"github.com/kuipid01/bizup/internal/modules/conversations/assistant"
+	"github.com/kuipid01/bizup/internal/modules/integrations/whatsapp"
+)
+
+// AssistantStore exposes the subset of conversations + store data needed by the
+// asynchronous AI assistant package, keeping GORM and WhatsApp dispatch inside
+// the conversations module.
+func (s *Service) AssistantStore() assistant.Store {
+	return &assistantStoreAdapter{svc: s}
+}
+
+type assistantStoreAdapter struct {
+	svc *Service
+}
+
+func (a *assistantStoreAdapter) GetConversation(ctx context.Context, businessID, conversationID uuid.UUID) (*assistant.ConversationInfo, error) {
+	conv, err := a.svc.repo.GetConversationByID(ctx, businessID, conversationID)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if conv == nil {
+		return nil, nil
+	}
+
+	info := &assistant.ConversationInfo{
+		ID:                  conv.ID,
+		BusinessID:          conv.BusinessID,
+		Channel:             conv.Channel,
+		Status:              string(conv.Status),
+		ChannelConnectionID: conv.ChannelConnectionID,
+		LastMessageAt:       conv.LastMessageAt,
+	}
+	if conv.Customer != nil {
+		info.CustomerName = strings.TrimSpace(conv.Customer.FirstName + " " + conv.Customer.LastName)
+		if conv.Customer.Phone != nil {
+			info.CustomerPhone = strings.TrimSpace(*conv.Customer.Phone)
+		}
+	}
+	return info, nil
+}
+
+func (a *assistantStoreAdapter) HasMessageByClientID(ctx context.Context, conversationID uuid.UUID, clientID string) (bool, error) {
+	existing, err := a.svc.repo.FindMessageByClientID(ctx, conversationID, clientID)
+	if err != nil {
+		return false, err
+	}
+	return existing != nil, nil
+}
+
+func (a *assistantStoreAdapter) ListRecentMessages(ctx context.Context, conversationID uuid.UUID, limit int) ([]assistant.ChatMessage, error) {
+	rows, err := a.svc.repo.ListMessagesBefore(ctx, conversationID, nil, limit)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]assistant.ChatMessage, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, assistant.ChatMessage{
+			ID:                row.ID,
+			SenderRole:        string(row.SenderRole),
+			Text:              row.Text,
+			MediaType:         row.MediaType,
+			ProviderMessageID: row.ProviderMessageID,
+			CreatedAt:         row.CreatedAt,
+		})
+	}
+	return out, nil
+}
+
+func (a *assistantStoreAdapter) GetBusiness(ctx context.Context, businessID uuid.UUID) (*assistant.BusinessInfo, error) {
+	biz, err := a.svc.repo.GetBusiness(ctx, businessID)
+	if err != nil || biz == nil {
+		return nil, err
+	}
+	return &assistant.BusinessInfo{
+		ID:           biz.ID,
+		Name:         biz.Name,
+		Description:  biz.Description,
+		BusinessType: biz.BusinessType,
+		Country:      biz.Country,
+		Currency:     biz.Currency,
+	}, nil
+}
+
+func (a *assistantStoreAdapter) CountActiveProducts(ctx context.Context, businessID uuid.UUID) (int64, error) {
+	if searcher, ok := a.svc.repo.(interface {
+		CountActiveProducts(context.Context, uuid.UUID) (int64, error)
+	}); ok {
+		return searcher.CountActiveProducts(ctx, businessID)
+	}
+	return 0, nil
+}
+
+func (a *assistantStoreAdapter) SearchActiveProducts(ctx context.Context, businessID uuid.UUID, terms []string, limit int) ([]assistant.StoreProduct, error) {
+	searcher, ok := a.svc.repo.(interface {
+		SearchActiveProducts(context.Context, uuid.UUID, []string, int) ([]models.Product, map[uuid.UUID]string, error)
+	})
+	if !ok {
+		return nil, nil
+	}
+	products, categories, err := searcher.SearchActiveProducts(ctx, businessID, terms, limit)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]assistant.StoreProduct, 0, len(products))
+	for _, product := range products {
+		attrs := map[string]any{}
+		_ = json.Unmarshal(product.Attributes, &attrs)
+
+		variants := make([]assistant.StoreVariant, 0, len(product.Variants))
+		for _, v := range product.Variants {
+			if v.Status != models.ProductStatusActive {
+				continue
+			}
+			opts := map[string]any{}
+			_ = json.Unmarshal(v.Options, &opts)
+			vAttrs := map[string]any{}
+			_ = json.Unmarshal(v.Attributes, &vAttrs)
+			variants = append(variants, assistant.StoreVariant{
+				ID:         v.ID,
+				SKU:        v.SKU,
+				PriceMinor: v.NormalPriceMinor,
+				Options:    opts,
+				Attributes: vAttrs,
+			})
+		}
+
+		out = append(out, assistant.StoreProduct{
+			ID:          product.ID,
+			Title:       product.Title,
+			Description: product.Description,
+			Category:    categories[product.CategoryID],
+			Attributes:  attrs,
+			URL:         a.svc.productURL(businessID, product.ID),
+			Variants:    variants,
+		})
+	}
+	return out, nil
+}
+
+func (a *assistantStoreAdapter) LoadOrderContext(ctx context.Context, businessID, conversationID uuid.UUID) (*assistant.OrderContext, error) {
+	return a.svc.loadOrderContext(ctx, businessID, conversationID)
+}
+
+func (a *assistantStoreAdapter) ApplyCart(ctx context.Context, req assistant.CartUpdateRequest) (*assistant.OrderContext, error) {
+	return a.svc.applyCart(ctx, req)
+}
+
+func (a *assistantStoreAdapter) NegotiatePrice(ctx context.Context, req assistant.NegotiateRequest) (*assistant.NegotiateResult, error) {
+	return a.svc.negotiate(ctx, req)
+}
+
+func (a *assistantStoreAdapter) Checkout(ctx context.Context, req assistant.CheckoutRequest) (*assistant.CheckoutResult, error) {
+	return a.svc.checkout(ctx, req)
+}
+
+func (a *assistantStoreAdapter) ConfirmPaidOrder(ctx context.Context, businessID, orderID uuid.UUID) error {
+	return a.svc.confirmPaidOrder(ctx, businessID, orderID)
+}
+
+func (a *assistantStoreAdapter) SendAssistantReply(ctx context.Context, req assistant.ReplyRequest) (*assistant.ReplyResult, error) {
+	conv, err := a.svc.repo.GetConversationByID(ctx, req.BusinessID, req.ConversationID)
+	if err != nil {
+		return nil, err
+	}
+	if conv == nil {
+		return nil, fmt.Errorf("conversation not found")
+	}
+
+	// Idempotency guard: if this inbound message was already answered, return
+	// the existing record instead of sending a duplicate WhatsApp reply.
+	if strings.TrimSpace(req.ClientID) != "" {
+		if existing, err := a.svc.repo.FindMessageByClientID(ctx, conv.ID, req.ClientID); err == nil && existing != nil {
+			return &assistant.ReplyResult{
+				MessageID:         existing.ID,
+				ProviderMessageID: existing.ProviderMessageID,
+			}, nil
+		}
+	}
+
+	replyText := strings.TrimSpace(req.Text)
+	if replyText == "" {
+		return nil, fmt.Errorf("assistant reply text is empty")
+	}
+
+	msg := &ConversationMessage{
+		ConversationID: conv.ID,
+		BusinessID:     conv.BusinessID,
+		SenderRole:     SenderRoleAssistant,
+		SenderID:       "assistant",
+		Text:           replyText,
+		MessageType:    MessageTypeText,
+		Metadata:       models.JSONB(`{}`),
+		ClientID:       strings.TrimSpace(req.ClientID),
+		Status:         "sent",
+	}
+	if err := a.svc.repo.CreateMessage(ctx, msg); err != nil {
+		return nil, fmt.Errorf("save assistant reply: %w", err)
+	}
+
+	// Dispatch the text reply over WhatsApp when the conversation is bound to a
+	// connected WhatsApp channel and customer phone.
+	a.sendWhatsAppText(ctx, conv, msg, replyText)
+
+	// Persist recommended product cards in the inbox and deliver their links on
+	// WhatsApp. Using a deterministic client_id per card prevents duplicates.
+	cardsSent := 0
+	for index, productID := range req.ProductIDs {
+		card, cardErr := a.svc.repo.ProductCard(ctx, conv.BusinessID, productID)
+		if cardErr != nil || card == nil {
+			continue
+		}
+		card["url"] = a.svc.productURL(conv.BusinessID, productID)
+		rawMeta, _ := json.Marshal(card)
+		title, _ := card["title"].(string)
+		cardText := strings.TrimSpace(title)
+		if cardText == "" {
+			cardText = "Recommended product"
+		}
+		cardClientID := ""
+		if strings.TrimSpace(req.ClientID) != "" {
+			cardClientID = fmt.Sprintf("%s:card:%d", req.ClientID, index)
+		}
+		cardMsg := &ConversationMessage{
+			ConversationID: conv.ID,
+			BusinessID:     conv.BusinessID,
+			SenderRole:     SenderRoleAssistant,
+			SenderID:       "assistant",
+			Text:           cardText,
+			MessageType:    MessageTypeProduct,
+			Metadata:       models.JSONB(rawMeta),
+			ClientID:       cardClientID,
+			Status:         "sent",
+		}
+		if err := a.svc.repo.CreateMessage(ctx, cardMsg); err != nil {
+			continue
+		}
+		a.svc.dispatchWhatsApp(ctx, conv, cardMsg)
+		a.svc.hub.Publish(Event{Type: "message.created", ConversationID: conv.ID, Data: map[string]any{"message_id": cardMsg.ID.String()}})
+		cardsSent++
+	}
+
+	// Keep the conversation status as "assistant" so the AI continues handling
+	// follow-up turns unless a merchant or handover changes it.
+	conv.Status = ConversationStatusAssistant
+	conv.LastMessageText = messageSummary(msg)
+	conv.LastMessageAt = a.svc.now().UTC()
+	_ = a.svc.repo.UpdateConversation(ctx, conv)
+
+	a.svc.hub.Publish(Event{Type: "message.created", ConversationID: conv.ID, Data: map[string]any{"message_id": msg.ID.String()}})
+	a.svc.hub.Publish(Event{Type: "conversation.updated", ConversationID: conv.ID, Data: map[string]any{
+		"last_message_text": msg.Text,
+		"last_message_at":   conv.LastMessageAt,
+		"unread_count":      conv.UnreadCount,
+		"status":            conv.Status,
+	}})
+
+	return &assistant.ReplyResult{
+		MessageID:         msg.ID,
+		ProviderMessageID: msg.ProviderMessageID,
+		ProductCardsSent:  cardsSent,
+	}, nil
+}
+
+func (a *assistantStoreAdapter) HandoverToHuman(ctx context.Context, req assistant.HandoverRequest) (*assistant.ReplyResult, error) {
+	conv, err := a.svc.repo.GetConversationByID(ctx, req.BusinessID, req.ConversationID)
+	if err != nil {
+		return nil, err
+	}
+	if conv == nil {
+		return nil, fmt.Errorf("conversation not found")
+	}
+
+	replyText := strings.TrimSpace(req.ReplyText)
+	if replyText == "" {
+		replyText = "Let me connect you with someone from our team. A human agent will reply shortly."
+	}
+
+	msg := &ConversationMessage{
+		ConversationID: conv.ID,
+		BusinessID:     conv.BusinessID,
+		SenderRole:     SenderRoleAssistant,
+		SenderID:       "assistant",
+		Text:           replyText,
+		MessageType:    MessageTypeText,
+		Metadata:       models.JSONB(`{}`),
+		ClientID:       strings.TrimSpace(req.ClientID),
+		Status:         "sent",
+	}
+	if err := a.svc.repo.CreateMessage(ctx, msg); err != nil {
+		return nil, fmt.Errorf("save handover message: %w", err)
+	}
+	a.sendWhatsAppText(ctx, conv, msg, replyText)
+
+	conv.Status = ConversationStatusNeedsHuman
+	conv.HandoverReason = strings.TrimSpace(req.Reason)
+	conv.LastMessageText = messageSummary(msg)
+	conv.LastMessageAt = a.svc.now().UTC()
+	_ = a.svc.repo.UpdateConversation(ctx, conv)
+
+	a.svc.hub.Publish(Event{Type: "message.created", ConversationID: conv.ID, Data: map[string]any{"message_id": msg.ID.String()}})
+	a.svc.hub.Publish(Event{Type: "conversation.updated", ConversationID: conv.ID, Data: map[string]any{
+		"last_message_text": msg.Text,
+		"last_message_at":   conv.LastMessageAt,
+		"unread_count":      conv.UnreadCount,
+		"status":            conv.Status,
+		"handover_reason":   conv.HandoverReason,
+	}})
+
+	return &assistant.ReplyResult{
+		MessageID:         msg.ID,
+		ProviderMessageID: msg.ProviderMessageID,
+	}, nil
+}
+
+func (a *assistantStoreAdapter) sendWhatsAppText(ctx context.Context, conv *Conversation, msg *ConversationMessage, text string) {
+	if conv.Channel != "whatsapp" || a.svc.whatsappSender == nil || conv.ChannelConnectionID == nil {
+		return
+	}
+	recipient := ""
+	if conv.Customer != nil && conv.Customer.Phone != nil {
+		recipient = strings.TrimSpace(*conv.Customer.Phone)
+	}
+	if recipient == "" {
+		return
+	}
+	delivery, err := a.svc.whatsappSender.SendMessage(ctx, whatsapp.SendMessageRequest{
+		ConnectionID: *conv.ChannelConnectionID,
+		Recipient:    recipient,
+		Text:         text,
+	})
+	if err == nil && delivery != nil {
+		msg.ProviderMessageID = delivery.ProviderMessageID
+		msg.Status = string(delivery.Status)
+	}
+}

@@ -356,6 +356,73 @@ func (h *Handler) PublicStore(c fiber.Ctx) error {
 	return c.JSON(store)
 }
 
+// DeliveryCheckoutView returns the cart, fee and saved addresses for the
+// secure delivery page.
+func (h *Handler) DeliveryCheckoutView(c fiber.Ctx) error {
+	_, _, conv, err := h.service.AuthenticateSession(c.Context(), c.Cookies(chatSessionCookie))
+	if err != nil {
+		return err
+	}
+	view, err := h.service.CheckoutView(c.Context(), conv)
+	if err != nil {
+		return err
+	}
+	return c.JSON(view)
+}
+
+// DeliveryQuote prices a destination while the customer moves the map pin.
+func (h *Handler) DeliveryQuote(c fiber.Ctx) error {
+	_, _, conv, err := h.service.AuthenticateSession(c.Context(), c.Cookies(chatSessionCookie))
+	if err != nil {
+		return err
+	}
+	var dto QuoteDeliveryInput
+	if err := c.Bind().JSON(&dto); err != nil {
+		return apperrors.Invalid(fmt.Errorf("invalid delivery quote request"))
+	}
+	quote, err := h.service.QuoteDelivery(c.Context(), conv, dto)
+	if err != nil {
+		return err
+	}
+	return c.JSON(quote)
+}
+
+// SaveDeliveryAddress stores the pinned address and returns the new totals.
+func (h *Handler) SaveDeliveryAddress(c fiber.Ctx) error {
+	_, _, conv, err := h.service.AuthenticateSession(c.Context(), c.Cookies(chatSessionCookie))
+	if err != nil {
+		return err
+	}
+	var dto SaveDeliveryAddressInput
+	if err := c.Bind().JSON(&dto); err != nil {
+		return apperrors.Invalid(fmt.Errorf("invalid delivery address"))
+	}
+	view, err := h.service.SaveDeliveryAddress(c.Context(), conv, dto)
+	if err != nil {
+		return err
+	}
+	return c.JSON(view)
+}
+
+// DeliveryCheckout runs the same checkout as the assistant from the secure page.
+func (h *Handler) DeliveryCheckout(c fiber.Ctx) error {
+	_, _, conv, err := h.service.AuthenticateSession(c.Context(), c.Cookies(chatSessionCookie))
+	if err != nil {
+		return err
+	}
+	var dto struct {
+		Method string `json:"method"`
+	}
+	if err := c.Bind().JSON(&dto); err != nil {
+		return apperrors.Invalid(fmt.Errorf("invalid checkout request"))
+	}
+	message, handover, err := h.service.RunWebCheckout(c.Context(), conv, dto.Method)
+	if err != nil {
+		return err
+	}
+	return c.JSON(fiber.Map{"message": message, "handover": handover})
+}
+
 func (h *Handler) PublicProduct(c fiber.Ctx) error {
 	businessID, err := uuid.Parse(c.Params("businessId"))
 	if err != nil {

@@ -134,29 +134,9 @@ func (s *Service) CreateOrder(ctx context.Context, businessID uuid.UUID, dto Cre
 		currency = "NGN"
 	}
 
-	var subtotal int64
-	items := make([]OrderItem, 0, len(dto.Items))
-	for _, it := range dto.Items {
-		if strings.TrimSpace(it.ProductName) == "" {
-			return nil, apperrors.Invalid(fmt.Errorf("product_name is required for each item"))
-		}
-		qty := it.Quantity
-		if qty <= 0 {
-			qty = 1
-		}
-		itemTotal := int64(qty) * it.UnitPrice
-		subtotal += itemTotal
-
-		items = append(items, OrderItem{
-			ProductID:   it.ProductID,
-			VariantID:   it.VariantID,
-			ProductName: strings.TrimSpace(it.ProductName),
-			SKU:         it.SKU,
-			VariantName: it.VariantName,
-			Quantity:    qty,
-			UnitPrice:   it.UnitPrice,
-			Total:       itemTotal,
-		})
+	items, subtotal, err := buildOrderItems(dto.Items)
+	if err != nil {
+		return nil, err
 	}
 
 	total := subtotal - dto.Discount + dto.DeliveryFee + dto.Tax
@@ -193,6 +173,73 @@ func (s *Service) CreateOrder(ctx context.Context, businessID uuid.UUID, dto Cre
 	// Emitted only after the order transaction has committed.
 	s.emit(ctx, businessID, "order.created", order)
 	return order, nil
+}
+
+// UpdatePendingOrderItems replaces the items of an unpaid order and recomputes
+// its totals. It is used when a WhatsApp customer changes the cart after an
+// order was created but before paying.
+func (s *Service) UpdatePendingOrderItems(ctx context.Context, businessID, orderID uuid.UUID, items []CreateOrderItemDTO, discount, deliveryFee, tax int64) (*Order, error) {
+	if len(items) == 0 {
+		return nil, apperrors.Invalid(fmt.Errorf("order must have at least one item"))
+	}
+	order, err := s.GetOrder(ctx, businessID, orderID)
+	if err != nil {
+		return nil, err
+	}
+	if order.PaymentStatus != PaymentStatusPending {
+		return nil, apperrors.Invalid(fmt.Errorf("only unpaid orders can be updated"))
+	}
+	if order.OrderStatus == OrderStatusCancelled {
+		return nil, apperrors.Invalid(fmt.Errorf("cancelled orders cannot be updated"))
+	}
+
+	built, subtotal, err := buildOrderItems(items)
+	if err != nil {
+		return nil, err
+	}
+	order.Items = built
+	order.Subtotal = subtotal
+	order.Discount = discount
+	order.DeliveryFee = deliveryFee
+	order.Tax = tax
+	total := subtotal - discount + deliveryFee + tax
+	if total < 0 {
+		total = 0
+	}
+	order.Total = total
+
+	if err := s.repo.ReplaceOrderItems(ctx, order); err != nil {
+		return nil, err
+	}
+	return order, nil
+}
+
+func buildOrderItems(items []CreateOrderItemDTO) ([]OrderItem, int64, error) {
+	built := make([]OrderItem, 0, len(items))
+	var subtotal int64
+	for _, it := range items {
+		if strings.TrimSpace(it.ProductName) == "" {
+			return nil, 0, apperrors.Invalid(fmt.Errorf("product_name is required for each item"))
+		}
+		qty := it.Quantity
+		if qty <= 0 {
+			qty = 1
+		}
+		itemTotal := int64(qty) * it.UnitPrice
+		subtotal += itemTotal
+
+		built = append(built, OrderItem{
+			ProductID:   it.ProductID,
+			VariantID:   it.VariantID,
+			ProductName: strings.TrimSpace(it.ProductName),
+			SKU:         it.SKU,
+			VariantName: it.VariantName,
+			Quantity:    qty,
+			UnitPrice:   it.UnitPrice,
+			Total:       itemTotal,
+		})
+	}
+	return built, subtotal, nil
 }
 
 func (s *Service) ListOrders(ctx context.Context, businessID uuid.UUID, filter OrderListFilter) ([]Order, int64, error) {

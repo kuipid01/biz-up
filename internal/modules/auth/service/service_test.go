@@ -520,3 +520,94 @@ func codeFromMessage(t *testing.T, message email.Message) string {
 	}
 	return match[1]
 }
+
+func TestGoogleOnlyAccountPasswordLoginExplainsGoogle(t *testing.T) {
+	ctx := context.Background()
+	users := newFakeUsers()
+	subject := "google-subject-1"
+	verified := time.Now()
+	user := &models.User{
+		ID: uuid.New(), Email: "google@example.com", GoogleSubject: &subject,
+		EmailVerifiedAt: &verified,
+	}
+	users.byEmail[user.Email] = user
+	users.byID[user.ID] = user
+	service := newTestService(t, users, newFakeSessions())
+
+	_, _, err := service.Login(ctx, "google@example.com", "AnyPassword123")
+	if status, ok := apperrors.HTTPStatus(err); !ok || status != 401 {
+		t.Fatalf("google-only login status = (%d, %v), want 401", status, ok)
+	}
+	var appErr *apperrors.Error
+	if !errors.As(err, &appErr) || appErr.PublicCode != "google_sign_in_required" {
+		t.Fatalf("google-only login error = %+v, want code google_sign_in_required", appErr)
+	}
+
+	// The reset flow adds a password to the same identity, so both channels work.
+	sender := service.emailSender.(*fakeEmailSender)
+	if err := service.RequestPasswordReset(ctx, user.Email); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.ResetPassword(
+		ctx, user.Email, codeFromMessage(t, sender.messages[0]), "AddedPassword123",
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := service.Login(ctx, user.Email, "AddedPassword123"); err != nil {
+		t.Fatalf("password login after reset on a Google account: %v", err)
+	}
+}
+
+func TestRegisterOnGoogleAccountPointsToGoogle(t *testing.T) {
+	ctx := context.Background()
+	users := newFakeUsers()
+	subject := "google-subject-2"
+	user := &models.User{
+		ID: uuid.New(), Email: "google@example.com", GoogleSubject: &subject,
+	}
+	users.byEmail[user.Email] = user
+	users.byID[user.ID] = user
+	service := newTestService(t, users, newFakeSessions())
+
+	_, _, err := service.Register(ctx, "Jane", "Doe", "google@example.com", "StrongPassword123")
+	if status, ok := apperrors.HTTPStatus(err); !ok || status != 409 {
+		t.Fatalf("register over Google account status = (%d, %v), want 409", status, ok)
+	}
+	var appErr *apperrors.Error
+	if !errors.As(err, &appErr) || appErr.PublicCode != "google_account_exists" {
+		t.Fatalf("register over Google account error = %+v, want code google_account_exists", appErr)
+	}
+	if len(users.byID) != 1 {
+		t.Fatalf("register over Google account created %d identities, want 1", len(users.byID))
+	}
+}
+
+func TestGoogleLoginLinksExistingPasswordAccount(t *testing.T) {
+	ctx := context.Background()
+	users := newFakeUsers()
+	service := newTestService(t, users, newFakeSessions())
+	registered, _, err := service.Register(
+		ctx, "Jane", "Doe", "jane@example.com", "StrongPassword123",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sender := service.emailSender.(*fakeEmailSender)
+	if _, err := service.VerifyEmail(ctx, registered.Email, codeFromMessage(t, sender.messages[0])); err != nil {
+		t.Fatal(err)
+	}
+
+	linked, _, err := service.GoogleLogin(ctx, "jane@example.com", "google-subject-3", "Jane", "Doe")
+	if err != nil {
+		t.Fatalf("Google login on a password account: %v", err)
+	}
+	if linked.ID != registered.ID {
+		t.Fatal("Google login created a second identity instead of linking the existing account")
+	}
+	if linked.GoogleSubject == nil || *linked.GoogleSubject != "google-subject-3" {
+		t.Fatal("Google login did not attach the Google subject")
+	}
+	if _, _, err := service.Login(ctx, "jane@example.com", "StrongPassword123"); err != nil {
+		t.Fatalf("password login after linking Google: %v", err)
+	}
+}

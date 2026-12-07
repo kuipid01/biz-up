@@ -276,8 +276,14 @@ func (s *Service) ProcessPayConnectWebhook(ctx context.Context, businessID uuid.
 	}
 	_ = s.repo.CreateAutomationLog(ctx, log)
 
-	// If payment succeeded, automatically reconcile and mark order as paid
-	if event.Type == "payment.success" || strings.EqualFold(event.Data.Status, "paid") || strings.EqualFold(event.Data.Status, "success") {
+	// PayConnect emits `payment.succeeded` with the canonical payment in `data`.
+	// Only a payment event may settle an order; a refund or chargeback that
+	// happens to carry a "succeeded" status must not.
+	status := strings.ToLower(strings.TrimSpace(event.Data.Status))
+	paymentEvent := strings.HasPrefix(event.Type, "payment.")
+	succeeded := event.Type == "payment.succeeded" || event.Type == "payment.success" ||
+		(paymentEvent && status == "succeeded") || status == "paid"
+	if succeeded {
 		if s.orderPaidHook != nil && event.Data.Reference != "" {
 			_ = s.orderPaidHook(ctx, businessID, event.Data.Reference)
 		}

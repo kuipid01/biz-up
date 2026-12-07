@@ -22,6 +22,25 @@ func NewRepository(db *gorm.DB) *Repository {
 	return &Repository{db: db}
 }
 
+// BusinessOwnerEmail returns the business owner's account email. It is the
+// receipt address when the chat customer has none of their own: PayConnect
+// requires an email on every payment.
+func (r *Repository) BusinessOwnerEmail(ctx context.Context, businessID uuid.UUID) (string, error) {
+	var email string
+	err := r.db.WithContext(ctx).
+		Table("business_members").
+		Select("users.email").
+		Joins("JOIN users ON users.id = business_members.user_id").
+		Where("business_members.business_id = ?", businessID).
+		Where("business_members.role = ?", models.BusinessRoleOwner).
+		Where("business_members.status = ?", models.MembershipStatusActive).
+		Where("users.deleted_at IS NULL").
+		Order("business_members.created_at ASC").
+		Limit(1).
+		Pluck("users.email", &email).Error
+	return strings.TrimSpace(email), err
+}
+
 func (r *Repository) CreateConversation(ctx context.Context, conv *Conversation) error {
 	if conv.ID == uuid.Nil {
 		conv.ID = uuid.New()
@@ -125,6 +144,8 @@ func (r *Repository) ListConversations(ctx context.Context, businessID uuid.UUID
 			ChannelConnectionID: c.ChannelConnectionID,
 			Status:              c.Status,
 			HandoverReason:      c.HandoverReason,
+			DraftOrder:          c.DraftOrder,
+			ActiveOrderID:       c.ActiveOrderID,
 			LastMessageText:     c.LastMessageText,
 			LastMessageAt:       c.LastMessageAt,
 			UnreadCount:         c.UnreadCount,
@@ -596,4 +617,237 @@ func publicProductFromModel(product models.Product, currency string) PublicProdu
 		Images: images, Status: string(product.Status), PriceMinor: price,
 		Currency: currency, Available: available, CreatedAt: product.CreatedAt,
 	}
+}
+
+// CountActiveProducts returns how many active products belong to the business.
+// The assistant uses this to decide whether to scan the whole catalogue or run
+// targeted keyword search first.
+func (r *Repository) CountActiveProducts(ctx context.Context, businessID uuid.UUID) (int64, error) {
+	var total int64
+	if err := r.db.WithContext(ctx).
+		Model(&models.Product{}).
+		Where("business_id = ? AND status = ?", businessID, models.ProductStatusActive).
+		Count(&total).Error; err != nil {
+		return 0, fmt.Errorf("count active products: %w", err)
+	}
+	return total, nil
+}
+
+// SearchActiveProducts finds active products (with active variants and category
+// names) matching the given search terms across title, description, attributes,
+// category name, and variant options/SKU.
+func (r *Repository) SearchActiveProducts(ctx context.Context, businessID uuid.UUID, terms []string, limit int) ([]models.Product, map[uuid.UUID]string, error) {
+	if limit <= 0 || limit > 60 {
+		limit = 15
+	}
+
+	cleaned := make([]string, 0, len(terms))
+	seen := make(map[string]bool, len(terms))
+	for _, raw := range terms {
+		term := strings.TrimSpace(raw)
+		if term == "" || seen[strings.ToLower(term)] {
+			continue
+		}
+		seen[strings.ToLower(term)] = true
+		cleaned = append(cleaned, term)
+	}
+
+	var products []models.Product
+	var err error
+	if len(cleaned) == 0 {
+		products, err = r.queryActiveProducts(ctx, businessID, nil, false, limit)
+	} else {
+		// Require all terms first (e.g. "black" AND "shirt"), then widen to any
+		// term if strict matching finds nothing.
+		products, err = r.queryActiveProducts(ctx, businessID, cleaned, true, limit)
+		if err == nil && len(products) == 0 && len(cleaned) > 1 {
+			products, err = r.queryActiveProducts(ctx, businessID, cleaned, false, limit)
+		}
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+
+	categoryNames, err := r.categoryNamesForProducts(ctx, products)
+	if err != nil {
+		return nil, nil, err
+	}
+	return products, categoryNames, nil
+}
+
+func (r *Repository) queryActiveProducts(ctx context.Context, businessID uuid.UUID, terms []string, requireAll bool, limit int) ([]models.Product, error) {
+	query := r.db.WithContext(ctx).Model(&models.Product{}).
+		Preload("Variants", "status = ?", models.ProductStatusActive).
+		Joins("LEFT JOIN categories ON categories.id = products.category_id AND categories.deleted_at IS NULL").
+		Where("products.business_id = ? AND products.status = ?", businessID, models.ProductStatusActive)
+
+	if len(terms) > 0 {
+		const termSQL = `(
+			products.title ILIKE ? OR
+			products.description ILIKE ? OR
+			products.attributes::text ILIKE ? OR
+			COALESCE(categories.name, '') ILIKE ? OR
+			EXISTS (
+				SELECT 1 FROM product_variants pv
+				WHERE pv.product_id = products.id
+				  AND pv.deleted_at IS NULL
+				  AND pv.status = ?
+				  AND (pv.sku ILIKE ? OR pv.options::text ILIKE ? OR pv.attributes::text ILIKE ?)
+			)
+		)`
+		if requireAll {
+			for _, term := range terms {
+				like := "%" + term + "%"
+				query = query.Where(termSQL, like, like, like, like, models.ProductStatusActive, like, like, like)
+			}
+		} else {
+			clauses := make([]string, 0, len(terms))
+			args := make([]any, 0, len(terms)*8)
+			for _, term := range terms {
+				like := "%" + term + "%"
+				clauses = append(clauses, termSQL)
+				args = append(args, like, like, like, like, models.ProductStatusActive, like, like, like)
+			}
+			query = query.Where("("+strings.Join(clauses, " OR ")+")", args...)
+		}
+	}
+
+	var products []models.Product
+	if err := query.Order("products.updated_at DESC").Limit(limit).Find(&products).Error; err != nil {
+		return nil, fmt.Errorf("search active products: %w", err)
+	}
+	return products, nil
+}
+
+func (r *Repository) categoryNamesForProducts(ctx context.Context, products []models.Product) (map[uuid.UUID]string, error) {
+	names := make(map[uuid.UUID]string)
+	if len(products) == 0 {
+		return names, nil
+	}
+	catIDs := make([]uuid.UUID, 0, len(products))
+	seen := make(map[uuid.UUID]bool, len(products))
+	for _, p := range products {
+		if p.CategoryID != uuid.Nil && !seen[p.CategoryID] {
+			seen[p.CategoryID] = true
+			catIDs = append(catIDs, p.CategoryID)
+		}
+	}
+	if len(catIDs) == 0 {
+		return names, nil
+	}
+	var categories []models.Category
+	if err := r.db.WithContext(ctx).Where("id IN ?", catIDs).Find(&categories).Error; err != nil {
+		return nil, fmt.Errorf("load product categories: %w", err)
+	}
+	for _, c := range categories {
+		names[c.ID] = c.Name
+	}
+	return names, nil
+}
+
+// SaveDraftOrder updates the persisted conversational cart JSON and optional
+// linked active order ID without overwriting unrelated conversation columns.
+func (r *Repository) SaveDraftOrder(ctx context.Context, businessID, conversationID uuid.UUID, draftOrder models.JSONB, activeOrderID *uuid.UUID) error {
+	if len(draftOrder) == 0 {
+		draftOrder = models.JSONB(`{}`)
+	}
+	updates := map[string]any{
+		"draft_order":     draftOrder,
+		"active_order_id": activeOrderID,
+		"updated_at":      time.Now().UTC(),
+	}
+	if err := r.db.WithContext(ctx).
+		Model(&Conversation{}).
+		Where("id = ? AND business_id = ?", conversationID, businessID).
+		Updates(updates).Error; err != nil {
+		return fmt.Errorf("save conversation draft order: %w", err)
+	}
+	return nil
+}
+
+// FindConversationByActiveOrder locates the conversation whose checkout created
+// an order, so payment confirmations can be posted back into the chat.
+func (r *Repository) FindConversationByActiveOrder(ctx context.Context, businessID, orderID uuid.UUID) (*Conversation, error) {
+	var conv Conversation
+	err := r.db.WithContext(ctx).
+		Preload("Customer").
+		Where("business_id = ? AND active_order_id = ?", businessID, orderID).
+		Order("updated_at DESC").
+		First(&conv).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("find conversation by active order: %w", err)
+	}
+	return &conv, nil
+}
+
+// ShipmentForOrder returns the latest carrier booking linked to an order, if any.
+func (r *Repository) ShipmentForOrder(ctx context.Context, businessID, orderID uuid.UUID) (*ShipmentSummary, error) {
+	var row struct {
+		ProviderSlug   string
+		Courier        string
+		TrackingNumber string
+		TrackingURL    string
+		Status         string
+	}
+	err := r.db.WithContext(ctx).
+		Table("shipments").
+		Select("provider_slug, courier, tracking_number, tracking_url, status").
+		Where("business_id = ? AND order_id = ?", businessID, orderID).
+		Order("created_at DESC").
+		Limit(1).
+		Scan(&row).Error
+	if err != nil {
+		return nil, fmt.Errorf("load shipment for conversation: %w", err)
+	}
+	if row.ProviderSlug == "" && row.TrackingNumber == "" && row.Status == "" {
+		return nil, nil
+	}
+	return &ShipmentSummary{
+		Provider: row.ProviderSlug, Courier: row.Courier,
+		TrackingNumber: row.TrackingNumber, TrackingURL: row.TrackingURL, Status: row.Status,
+	}, nil
+}
+
+// ActiveVariantRow is a lightweight projection of an active product + variant
+// fetched by exact SKU for authoritative cart pricing.
+type ActiveVariantRow struct {
+	ProductID        uuid.UUID
+	VariantID        uuid.UUID
+	ProductTitle     string
+	SKU              string
+	NormalPriceMinor int64
+	Options          models.JSONB
+}
+
+// FindActiveVariantsBySKUs resolves live DB prices and IDs for the given SKUs.
+func (r *Repository) FindActiveVariantsBySKUs(ctx context.Context, businessID uuid.UUID, skus []string) ([]ActiveVariantRow, error) {
+	cleaned := make([]string, 0, len(skus))
+	seen := make(map[string]bool, len(skus))
+	for _, raw := range skus {
+		trimmed := strings.ToLower(strings.TrimSpace(raw))
+		if trimmed == "" || seen[trimmed] {
+			continue
+		}
+		seen[trimmed] = true
+		cleaned = append(cleaned, trimmed)
+	}
+	if len(cleaned) == 0 {
+		return nil, nil
+	}
+
+	var rows []ActiveVariantRow
+	err := r.db.WithContext(ctx).
+		Table("product_variants pv").
+		Select("p.id AS product_id, pv.id AS variant_id, p.title AS product_title, pv.sku AS sku, pv.normal_price_minor, pv.options").
+		Joins("JOIN products p ON p.id = pv.product_id AND p.deleted_at IS NULL").
+		Where("pv.business_id = ? AND pv.deleted_at IS NULL AND pv.status = ? AND p.status = ? AND lower(pv.sku) IN ?",
+			businessID, models.ProductStatusActive, models.ProductStatusActive, cleaned).
+		Scan(&rows).Error
+	if err != nil {
+		return nil, fmt.Errorf("resolve active variants by SKU: %w", err)
+	}
+	return rows, nil
 }

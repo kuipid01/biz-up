@@ -46,6 +46,8 @@ type Conversation struct {
 	ChannelConnectionID *uuid.UUID         `gorm:"type:uuid;index" json:"channel_connection_id,omitempty"`
 	Status              ConversationStatus `gorm:"type:varchar(32);not null;default:'assistant'" json:"status"`
 	HandoverReason      string             `gorm:"type:text;not null;default:''" json:"handover_reason,omitempty"`
+	DraftOrder          models.JSONB       `gorm:"type:jsonb;not null;default:'{}'" json:"draft_order,omitempty"`
+	ActiveOrderID       *uuid.UUID         `gorm:"type:uuid;index" json:"active_order_id,omitempty"`
 	LastMessageText     string             `gorm:"type:text;not null;default:''" json:"last_message_text"`
 	LastMessageAt       time.Time          `gorm:"not null;default:now()" json:"last_message_at"`
 	UnreadCount         int                `gorm:"not null;default:0" json:"unread_count"`

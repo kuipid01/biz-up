@@ -1,0 +1,483 @@
+// Package assistant implements the asynchronous AI responder for WhatsApp
+// conversations whose status is "assistant". It subscribes to workflow outbox
+// events, checks conversation ownership and idempotency, scans the merchant's
+// active catalogue for relevant items, and sends grounded replies back through
+// the conversation inbox and WhatsApp channel.
+package assistant
+
+import (
+	"context"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/kuipid01/bizup/internal/platform/ai"
+)
+
+// Store is the persistence and messaging boundary the AI assistant needs.
+// Keeping it as a narrow interface lets the worker package remain independent
+// of GORM and testable with an in-memory stub.
+type Store interface {
+	GetConversation(ctx context.Context, businessID, conversationID uuid.UUID) (*ConversationInfo, error)
+	HasMessageByClientID(ctx context.Context, conversationID uuid.UUID, clientID string) (bool, error)
+	ListRecentMessages(ctx context.Context, conversationID uuid.UUID, limit int) ([]ChatMessage, error)
+	GetBusiness(ctx context.Context, businessID uuid.UUID) (*BusinessInfo, error)
+	CountActiveProducts(ctx context.Context, businessID uuid.UUID) (int64, error)
+	SearchActiveProducts(ctx context.Context, businessID uuid.UUID, terms []string, limit int) ([]StoreProduct, error)
+	LoadOrderContext(ctx context.Context, businessID, conversationID uuid.UUID) (*OrderContext, error)
+	ApplyCart(ctx context.Context, req CartUpdateRequest) (*OrderContext, error)
+	NegotiatePrice(ctx context.Context, req NegotiateRequest) (*NegotiateResult, error)
+	Checkout(ctx context.Context, req CheckoutRequest) (*CheckoutResult, error)
+	ConfirmPaidOrder(ctx context.Context, businessID, orderID uuid.UUID) error
+	SendAssistantReply(ctx context.Context, req ReplyRequest) (*ReplyResult, error)
+	HandoverToHuman(ctx context.Context, req HandoverRequest) (*ReplyResult, error)
+}
+
+// UsageMeter records AI token consumption for billing. Optional so tests and
+// environments without billing continue to run cleanly.
+type UsageMeter interface {
+	RecordAIUsage(ctx context.Context, businessID uuid.UUID, response ai.Response, occurredAt time.Time) error
+}
+
+// Config bounds queue capacity, worker concurrency, and AI context sizes.
+type Config struct {
+	QueueDepth              int
+	Workers                 int
+	EnqueueBudget           time.Duration
+	RecentMessageLimit      int
+	SmallCatalogueThreshold int64
+	SearchResultLimit       int
+	RequestTimeout          time.Duration
+}
+
+func (c Config) withDefaults() Config {
+	if c.QueueDepth <= 0 {
+		c.QueueDepth = 256
+	}
+	if c.Workers <= 0 {
+		c.Workers = 4
+	}
+	if c.EnqueueBudget <= 0 {
+		c.EnqueueBudget = 2 * time.Second
+	}
+	if c.RecentMessageLimit <= 0 {
+		c.RecentMessageLimit = 12
+	}
+	if c.SmallCatalogueThreshold <= 0 {
+		c.SmallCatalogueThreshold = 40
+	}
+	if c.SearchResultLimit <= 0 {
+		c.SearchResultLimit = 15
+	}
+	if c.RequestTimeout <= 0 {
+		c.RequestTimeout = 45 * time.Second
+	}
+	return c
+}
+
+// ConversationInfo describes the conversation state needed before generating
+// an automated reply.
+type ConversationInfo struct {
+	ID                  uuid.UUID
+	BusinessID          uuid.UUID
+	Channel             string
+	Status              string
+	ChannelConnectionID *uuid.UUID
+	CustomerName        string
+	CustomerPhone       string
+	LastMessageAt       time.Time
+}
+
+// ChatMessage is a single turn in the conversation history passed as context.
+type ChatMessage struct {
+	ID                uuid.UUID
+	SenderRole        string
+	Text              string
+	MediaType         string
+	ProviderMessageID string
+	CreatedAt         time.Time
+}
+
+// BusinessInfo provides store identity and currency formatting to the model.
+type BusinessInfo struct {
+	ID           uuid.UUID
+	Name         string
+	Description  string
+	BusinessType string
+	Country      string
+	Currency     string
+}
+
+// StoreProduct is an active product snapshot enriched with variants and URL.
+type StoreProduct struct {
+	ID          uuid.UUID
+	Title       string
+	Description string
+	Category    string
+	Attributes  map[string]any
+	URL         string
+	Variants    []StoreVariant
+}
+
+// StoreVariant represents one purchasable SKU/option combination on a product.
+type StoreVariant struct {
+	ID         uuid.UUID
+	SKU        string
+	PriceMinor int64
+	Options    map[string]any
+	Attributes map[string]any
+}
+
+// ─── Conversational cart and checkout ────────────────────────────────────────
+
+// DraftItem is one line of the conversation's living cart. Prices are always
+// copied from the database when the cart is written, never from the model.
+type DraftItem struct {
+	ProductID      uuid.UUID `json:"product_id"`
+	VariantID      uuid.UUID `json:"variant_id"`
+	SKU            string    `json:"sku"`
+	Title          string    `json:"title"`
+	VariantName    string    `json:"variant_name,omitempty"`
+	Quantity       int       `json:"quantity"`
+	UnitPriceMinor int64     `json:"unit_price_minor"`
+	// NegotiatedUnitMinor is the validated concession price for this line. It
+	// is never taken from the model: the pricing module writes it after checking
+	// the offer against the store's policy bounds.
+	NegotiatedUnitMinor int64      `json:"negotiated_unit_minor,omitempty"`
+	OfferID             string     `json:"offer_id,omitempty"`
+	OfferExpiresAt      *time.Time `json:"offer_expires_at,omitempty"`
+}
+
+// DraftOrder is the structured cart persisted on conversations.draft_order. All
+// money fields are computed in Go from live variant prices.
+type DraftOrder struct {
+	Items            []DraftItem      `json:"items"`
+	Currency         string           `json:"currency,omitempty"`
+	ShippingFeeMinor int64            `json:"shipping_fee_minor,omitempty"`
+	DiscountMinor    int64            `json:"discount_minor,omitempty"`
+	SubtotalMinor    int64            `json:"subtotal_minor,omitempty"`
+	TotalMinor       int64            `json:"total_minor,omitempty"`
+	CheckoutMethod   string           `json:"checkout_method,omitempty"`
+	PaymentLink      string           `json:"payment_link,omitempty"`
+	OrderNumber      string           `json:"order_number,omitempty"`
+	AwaitingReceipt  bool             `json:"awaiting_receipt,omitempty"`
+	Delivery         *DeliveryAddress `json:"delivery,omitempty"`
+}
+
+// DeliveryAddress is the delivery destination captured before payment. It is a
+// snapshot: the customer_addresses row keeps the reusable copy.
+type DeliveryAddress struct {
+	AddressID  uuid.UUID `json:"address_id,omitempty"`
+	Label      string    `json:"label,omitempty"`
+	Recipient  string    `json:"recipient,omitempty"`
+	Phone      string    `json:"phone,omitempty"`
+	Line1      string    `json:"line1"`
+	Line2      string    `json:"line2,omitempty"`
+	City       string    `json:"city,omitempty"`
+	State      string    `json:"state,omitempty"`
+	Country    string    `json:"country,omitempty"`
+	PostalCode string    `json:"postal_code,omitempty"`
+	Latitude   float64   `json:"latitude,omitempty"`
+	Longitude  float64   `json:"longitude,omitempty"`
+	Confirmed  bool      `json:"confirmed,omitempty"`
+}
+
+// OneLine renders the address for chat messages.
+func (a DeliveryAddress) OneLine() string {
+	parts := make([]string, 0, 4)
+	for _, value := range []string{a.Line1, a.Line2, a.City, a.State, a.Country} {
+		if trimmed := strings.TrimSpace(value); trimmed != "" {
+			parts = append(parts, trimmed)
+		}
+	}
+	return strings.Join(parts, ", ")
+}
+
+// DeliveryQuote is the shipping fee for one destination and cart subtotal.
+type DeliveryQuote struct {
+	Required bool   `json:"required"`
+	FeeMinor int64  `json:"fee_minor"`
+	ZoneName string `json:"zone_name,omitempty"`
+}
+
+// ShipmentContext describes a carrier booking linked to the order.
+type ShipmentContext struct {
+	Provider       string
+	Courier        string
+	TrackingNumber string
+	TrackingURL    string
+	Status         string
+}
+
+// DeliveryContext is the fulfilment state shown to the model every turn.
+type DeliveryContext struct {
+	Required   bool
+	Address    *DeliveryAddress
+	FeeMinor   int64
+	ZoneName   string
+	State      string
+	RiderName  string
+	RiderPhone string
+	ETAMinutes *int
+	Shipment   *ShipmentContext
+}
+
+// IsEmpty reports whether the customer has nothing in the cart yet.
+func (d DraftOrder) IsEmpty() bool { return len(d.Items) == 0 }
+
+// ItemCount is the total quantity across cart lines.
+func (d DraftOrder) ItemCount() int {
+	total := 0
+	for _, item := range d.Items {
+		total += item.Quantity
+	}
+	return total
+}
+
+// Recalculate recomputes subtotal, negotiated discount and total from item
+// unit prices. The discount is derived from validated negotiated prices only,
+// so no caller can widen it by editing a total.
+func (d *DraftOrder) Recalculate(currency string) {
+	var subtotal, discount int64
+	for _, item := range d.Items {
+		subtotal += int64(item.Quantity) * item.UnitPriceMinor
+		if item.NegotiatedUnitMinor > 0 && item.NegotiatedUnitMinor < item.UnitPriceMinor {
+			discount += int64(item.Quantity) * (item.UnitPriceMinor - item.NegotiatedUnitMinor)
+		}
+	}
+	d.SubtotalMinor = subtotal
+	d.DiscountMinor = discount
+	total := subtotal - discount + d.ShippingFeeMinor
+	if total < 0 {
+		total = 0
+	}
+	d.TotalMinor = total
+	if currency != "" {
+		d.Currency = currency
+	}
+}
+
+// BankDetails is the merchant's bank transfer destination.
+type BankDetails struct {
+	BankName      string
+	AccountNumber string
+	AccountName   string
+}
+
+// Complete reports whether the details are usable for payment instructions.
+func (b BankDetails) Complete() bool {
+	return b.BankName != "" && b.AccountNumber != "" && b.AccountName != ""
+}
+
+// PaymentOptions is the subset of payment_configs the assistant may offer.
+type PaymentOptions struct {
+	BankTransfer bool
+	Bank         BankDetails
+	PayConnect   bool
+	COD          bool
+}
+
+// HasAny reports whether the store can accept payment through the assistant.
+func (p PaymentOptions) HasAny() bool {
+	return p.BankTransfer || p.PayConnect || p.COD
+}
+
+// AvailableMethods returns the checkout methods in customer-facing order.
+func (p PaymentOptions) AvailableMethods() []string {
+	methods := make([]string, 0, 3)
+	if p.BankTransfer {
+		methods = append(methods, "bank_transfer")
+	}
+	if p.PayConnect {
+		methods = append(methods, "payconnect")
+	}
+	if p.COD {
+		methods = append(methods, "cod")
+	}
+	return methods
+}
+
+// Supports reports whether one normalized method can be used right now.
+func (p PaymentOptions) Supports(method string) bool {
+	switch method {
+	case "bank_transfer":
+		return p.BankTransfer
+	case "payconnect":
+		return p.PayConnect
+	case "cod":
+		return p.COD
+	}
+	return false
+}
+
+// OrderSummary is the live state of the order linked to a conversation.
+type OrderSummary struct {
+	ID            uuid.UUID
+	OrderNumber   string
+	PaymentStatus string
+	OrderStatus   string
+	TotalMinor    int64
+}
+
+// PricingLine is the server-resolved concession room for one cart line. The
+// floor is the lowest amount the store allows; the model may propose anything
+// in [floor, reference] and the server still validates it.
+type PricingLine struct {
+	SKU                string `json:"sku"`
+	ReferenceMinor     int64  `json:"reference_price_minor"`
+	FloorMinor         int64  `json:"floor_minor"`
+	MaxDiscountBPS     int    `json:"max_discount_bps"`
+	NegotiationEnabled bool   `json:"negotiation_enabled"`
+	RequiresReview     bool   `json:"requires_review,omitempty"`
+}
+
+// PricingContext is the negotiation state the assistant may talk about.
+type PricingContext struct {
+	Lines []PricingLine `json:"lines"`
+}
+
+// OrderContext is the authoritative cart, payment and fulfilment state shown to
+// the model on every turn.
+type OrderContext struct {
+	Draft       DraftOrder
+	Payment     PaymentOptions
+	ActiveOrder *OrderSummary
+	Delivery    DeliveryContext
+	Pricing     PricingContext
+}
+
+// CartItemInput is one requested cart line. The SKU must exist in the active
+// catalogue; the server resolves the price and product identifiers.
+type CartItemInput struct {
+	SKU      string
+	Quantity int
+}
+
+// CartUpdateRequest applies a structured cart edit. SetItems, when present, is
+// the complete desired cart; RemoveSKUs filters lines by SKU; Clear empties it.
+type CartUpdateRequest struct {
+	BusinessID     uuid.UUID
+	ConversationID uuid.UUID
+	SetItems       *[]CartItemInput
+	RemoveSKUs     []string
+	Clear          bool
+}
+
+// CheckoutRequest asks the server to create or refresh the pending order and
+// produce payment instructions for one method (empty means "ask the customer").
+type CheckoutRequest struct {
+	BusinessID     uuid.UUID
+	ConversationID uuid.UUID
+	Method         string
+	CustomerName   string
+	CustomerPhone  string
+}
+
+// NegotiateRequest asks the server to price one cart line at a suggested amount.
+// The suggestion is untrusted: the pricing module clamps it to policy.
+type NegotiateRequest struct {
+	BusinessID     uuid.UUID
+	ConversationID uuid.UUID
+	SKU            string
+	AmountMinor    *int64
+}
+
+// NegotiateResult carries the server-composed price message. Handover is set
+// when policy forbids the server from making an offer at all.
+type NegotiateResult struct {
+	Context        *OrderContext
+	Message        string
+	Handover       bool
+	HandoverReason string
+}
+
+// CheckoutResult carries the composed customer message. Handover is set when
+// the store cannot safely complete checkout without a human.
+type CheckoutResult struct {
+	Context        *OrderContext
+	Message        string
+	Handover       bool
+	HandoverReason string
+}
+
+// PaymentLinkRequest creates a hosted checkout link for one order.
+type PaymentLinkRequest struct {
+	AmountMinor   int64
+	Currency      string
+	Reference     string
+	Description   string
+	CustomerName  string
+	CustomerPhone string
+	// CustomerEmail is required by PayConnect for the payment receipt.
+	CustomerEmail string
+}
+
+// ReplyRequest asks the Store to save an assistant message (and optional
+// product cards) to the inbox, broadcast SSE updates, and send on WhatsApp.
+type ReplyRequest struct {
+	BusinessID     uuid.UUID
+	ConversationID uuid.UUID
+	ClientID       string
+	Text           string
+	ProductIDs     []uuid.UUID
+}
+
+// HandoverRequest escalates a conversation from "assistant" to "needs_human"
+// while optionally sending a closing handoff message to the customer.
+type HandoverRequest struct {
+	BusinessID     uuid.UUID
+	ConversationID uuid.UUID
+	ClientID       string
+	Reason         string
+	ReplyText      string
+}
+
+// ReplyResult summarizes the persisted and dispatched message identifiers.
+type ReplyResult struct {
+	MessageID         uuid.UUID
+	ProviderMessageID string
+	ProductCardsSent  int
+}
+
+// intentPlan is the structured output of Stage 1 (query planning / store scan).
+type intentPlan struct {
+	Intent      string   `json:"intent"`
+	SearchTerms []string `json:"search_terms"`
+	NeedsStore  bool     `json:"needs_store"`
+}
+
+// assistantDecision is the structured output of Stage 2 (grounded reply).
+type assistantDecision struct {
+	Action         string           `json:"action"`
+	ReplyText      string           `json:"reply_text"`
+	ProductIDs     []string         `json:"product_ids"`
+	HandoverReason string           `json:"handover_reason"`
+	CartEdit       *cartEdit        `json:"cart_edit,omitempty"`
+	Checkout       *checkoutIntent  `json:"checkout,omitempty"`
+	Negotiate      *negotiateIntent `json:"negotiate,omitempty"`
+}
+
+// cartEdit is the model's requested change to the living cart.
+type cartEdit struct {
+	SetItems   *[]cartItemInput `json:"set_items,omitempty"`
+	RemoveSKUs []string         `json:"remove_skus,omitempty"`
+	Clear      bool             `json:"clear,omitempty"`
+}
+
+type cartItemInput struct {
+	SKU      string `json:"sku"`
+	Quantity int    `json:"quantity"`
+}
+
+// checkoutIntent names the payment method the customer chose, if any.
+type checkoutIntent struct {
+	Method string `json:"method,omitempty"`
+}
+
+// negotiateIntent names the cart line the customer wants a better price on and
+// the model's proposed amount, in minor units.
+type negotiateIntent struct {
+	SKU         string `json:"sku"`
+	AmountMinor *int64 `json:"amount_minor,omitempty"`
+}

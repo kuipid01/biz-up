@@ -1,0 +1,769 @@
+package conversations
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/kuipid01/bizup/internal/database/models"
+	"github.com/kuipid01/bizup/internal/modules/conversations/assistant"
+	"github.com/kuipid01/bizup/internal/modules/deliveries"
+	"github.com/kuipid01/bizup/internal/modules/orders"
+)
+
+// OrderGateway is the subset of orders.Service used for conversational
+// checkout. It is an interface so the cart logic stays testable and the
+// conversations module never reaches into the orders repository.
+type OrderGateway interface {
+	CreateOrder(ctx context.Context, businessID uuid.UUID, dto orders.CreateOrderDTO) (*orders.Order, error)
+	GetOrder(ctx context.Context, businessID, orderID uuid.UUID) (*orders.Order, error)
+	UpdatePendingOrderItems(ctx context.Context, businessID, orderID uuid.UUID, items []orders.CreateOrderItemDTO, discount, deliveryFee, tax int64) (*orders.Order, error)
+}
+
+// AssistantPaymentGateway is implemented by automations.Service. It exposes the
+// store's enabled payment methods (from payment_configs) and PayConnect hosted
+// checkout links without leaking PayConnect credentials to the AI package.
+type AssistantPaymentGateway interface {
+	GetPaymentOptions(ctx context.Context, businessID uuid.UUID) (*assistant.PaymentOptions, error)
+	CreateStorePaymentLink(ctx context.Context, businessID uuid.UUID, req assistant.PaymentLinkRequest) (string, error)
+	ResolveDeliveryQuote(ctx context.Context, businessID uuid.UUID, country, state string, subtotalMinor int64) (*assistant.DeliveryQuote, error)
+}
+
+// DeliveryGateway is the subset of deliveries.Service needed to read a linked
+// delivery and to create one once an order is paid.
+type DeliveryGateway interface {
+	OrderDelivery(ctx context.Context, businessID, orderID uuid.UUID) (*deliveries.Delivery, error)
+	Create(ctx context.Context, businessID uuid.UUID, actor *uuid.UUID, in deliveries.CreateDeliveryInput) (*deliveries.Delivery, error)
+}
+
+// ShipmentSummary is the carrier booking shown in delivery context.
+type ShipmentSummary struct {
+	Provider       string
+	Courier        string
+	TrackingNumber string
+	TrackingURL    string
+	Status         string
+}
+
+// assistantDeliveryRepo is the read path for shipments linked to an order.
+type assistantDeliveryRepo interface {
+	ShipmentForOrder(ctx context.Context, businessID, orderID uuid.UUID) (*ShipmentSummary, error)
+}
+
+// assistantCheckoutRepo is the slice of the conversation repository the cart
+// needs. It is satisfied by *Repository.
+type assistantCheckoutRepo interface {
+	FindActiveVariantsBySKUs(ctx context.Context, businessID uuid.UUID, skus []string) ([]ActiveVariantRow, error)
+	SaveDraftOrder(ctx context.Context, businessID, conversationID uuid.UUID, draftOrder models.JSONB, activeOrderID *uuid.UUID) error
+}
+
+const (
+	checkoutMethodBankTransfer = "bank_transfer"
+	checkoutMethodPayConnect   = "payconnect"
+	checkoutMethodCOD          = "cod"
+)
+
+func (s *Service) checkoutRepository() (assistantCheckoutRepo, bool) {
+	repo, ok := s.repo.(assistantCheckoutRepo)
+	return repo, ok
+}
+
+func decodeDraftOrder(raw models.JSONB) assistant.DraftOrder {
+	var draft assistant.DraftOrder
+	if len(raw) > 0 {
+		_ = json.Unmarshal(raw, &draft)
+	}
+	return draft
+}
+
+func encodeDraftOrder(draft assistant.DraftOrder) models.JSONB {
+	raw, err := json.Marshal(draft)
+	if err != nil {
+		return models.JSONB(`{}`)
+	}
+	return models.JSONB(raw)
+}
+
+// loadOrderContext returns the living cart, enabled payment methods and linked
+// order for a conversation.
+func (s *Service) loadOrderContext(ctx context.Context, businessID, conversationID uuid.UUID) (*assistant.OrderContext, error) {
+	conv, err := s.repo.GetConversationByID(ctx, businessID, conversationID)
+	if err != nil {
+		return nil, err
+	}
+	if conv == nil {
+		return nil, fmt.Errorf("conversation not found")
+	}
+	draft := decodeDraftOrder(conv.DraftOrder)
+	if draft.Currency == "" {
+		draft.Currency = s.businessCurrency(ctx, businessID)
+	}
+	return s.buildOrderContext(ctx, conv, draft), nil
+}
+
+func (s *Service) buildOrderContext(ctx context.Context, conv *Conversation, draft assistant.DraftOrder) *assistant.OrderContext {
+	out := &assistant.OrderContext{
+		Draft:    draft,
+		Payment:  s.paymentOptions(ctx, conv.BusinessID),
+		Delivery: assistant.DeliveryContext{},
+	}
+	if conv.ActiveOrderID != nil && s.orderGateway != nil {
+		if order, err := s.orderGateway.GetOrder(ctx, conv.BusinessID, *conv.ActiveOrderID); err == nil && order != nil {
+			out.ActiveOrder = orderSummary(order)
+		}
+	}
+	out.Delivery = s.deliveryContext(ctx, conv, draft)
+	out.Pricing = s.pricingContext(ctx, conv, draft)
+	return out
+}
+
+// deliveryContext derives the fulfilment state the assistant is allowed to talk
+// about. It reads the cart, the linked delivery and any carrier shipment.
+func (s *Service) deliveryContext(ctx context.Context, conv *Conversation, draft assistant.DraftOrder) assistant.DeliveryContext {
+	quote := s.deliveryQuote(ctx, conv.BusinessID, draft)
+	out := assistant.DeliveryContext{
+		Required: quote.Required,
+		FeeMinor: draft.ShippingFeeMinor,
+		ZoneName: quote.ZoneName,
+	}
+	if out.FeeMinor == 0 {
+		out.FeeMinor = quote.FeeMinor
+	}
+	if draft.Delivery != nil {
+		out.Address = draft.Delivery
+	}
+
+	if conv.ActiveOrderID != nil && s.deliveryGateway != nil {
+		if delivery, err := s.deliveryGateway.OrderDelivery(ctx, conv.BusinessID, *conv.ActiveOrderID); err == nil && delivery != nil {
+			out.State = delivery.Status
+			out.RiderName = delivery.RiderName
+			out.RiderPhone = delivery.RiderPhone
+			out.ETAMinutes = delivery.ETAMinutes
+			if out.Address == nil && strings.TrimSpace(delivery.AddressLine1) != "" {
+				out.Address = &assistant.DeliveryAddress{
+					Recipient: delivery.Recipient, Phone: delivery.Phone,
+					Line1: delivery.AddressLine1, Line2: delivery.AddressLine2,
+					City: delivery.City, State: delivery.State, Country: delivery.Country,
+					PostalCode: delivery.PostalCode, Confirmed: true,
+				}
+			}
+		}
+	}
+
+	if quote.Required && out.State == "" {
+		switch {
+		case out.Address == nil:
+			out.State = "awaiting_address"
+		case !out.Address.Confirmed:
+			out.State = "address_confirmation_pending"
+		default:
+			out.State = "address_confirmed"
+		}
+	}
+
+	if conv.ActiveOrderID != nil {
+		if repo, ok := s.repo.(assistantDeliveryRepo); ok {
+			if shipment, err := repo.ShipmentForOrder(ctx, conv.BusinessID, *conv.ActiveOrderID); err == nil && shipment != nil {
+				out.Shipment = &assistant.ShipmentContext{
+					Provider: shipment.Provider, Courier: shipment.Courier,
+					TrackingNumber: shipment.TrackingNumber, TrackingURL: shipment.TrackingURL,
+					Status: shipment.Status,
+				}
+			}
+		}
+	}
+	return out
+}
+
+func (s *Service) deliveryQuote(ctx context.Context, businessID uuid.UUID, draft assistant.DraftOrder) assistant.DeliveryQuote {
+	if s.paymentGateway == nil {
+		return assistant.DeliveryQuote{}
+	}
+	country, state := "", ""
+	if draft.Delivery != nil {
+		country, state = draft.Delivery.Country, draft.Delivery.State
+	}
+	quote, err := s.paymentGateway.ResolveDeliveryQuote(ctx, businessID, country, state, draft.SubtotalMinor)
+	if err != nil || quote == nil {
+		if err != nil {
+			slog.Default().Warn("could not quote delivery for the AI assistant",
+				"business_id", businessID.String(), "error", err)
+		}
+		return assistant.DeliveryQuote{}
+	}
+	return *quote
+}
+
+// assistantCheckoutLink issues a 24h secure link that opens the Mapbox address
+// page for this conversation. It is created without a user because the
+// assistant sends it, not a merchant.
+func (s *Service) assistantCheckoutLink(ctx context.Context, conv *Conversation) (string, error) {
+	if strings.TrimSpace(s.publicWebURL) == "" {
+		return "", fmt.Errorf("public web URL is not configured")
+	}
+	token, err := randomToken(32)
+	if err != nil {
+		return "", err
+	}
+	grant := &ConversationAccessGrant{
+		BusinessID:     conv.BusinessID,
+		ConversationID: conv.ID,
+		TokenHash:      hashToken(token),
+		ExpiresAt:      s.now().UTC().Add(24 * time.Hour),
+		AllowReplies:   true,
+		AllowUploads:   true,
+	}
+	if err := s.repo.CreateAccessGrant(ctx, grant); err != nil {
+		return "", err
+	}
+	return s.chatURL(token) + "?intent=delivery", nil
+}
+
+// savedDeliveryAddresses returns the customer's reusable addresses, default
+// first. The assistant may only offer these; it never invents one.
+func (s *Service) savedDeliveryAddresses(ctx context.Context, conv *Conversation) []assistant.DeliveryAddress {
+	if s.customerAddresses == nil || conv.CustomerID == nil {
+		return nil
+	}
+	rows, err := s.customerAddresses.ListAddresses(ctx, conv.BusinessID, *conv.CustomerID)
+	if err != nil {
+		return nil
+	}
+	out := make([]assistant.DeliveryAddress, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, assistant.DeliveryAddress{
+			AddressID: row.ID, Label: row.Label, Recipient: row.Recipient,
+			Phone: trimmedStringPtr(row.Phone),
+			Line1: row.AddressLine1, Line2: trimmedStringPtr(row.AddressLine2),
+			City: row.City, State: row.State, Country: row.Country,
+			PostalCode: trimmedStringPtr(row.PostalCode), Confirmed: true,
+		})
+	}
+	return out
+}
+
+func (s *Service) defaultSavedAddress(ctx context.Context, conv *Conversation) *assistant.DeliveryAddress {
+	if s.customerAddresses == nil || conv.CustomerID == nil {
+		return nil
+	}
+	rows, err := s.customerAddresses.ListAddresses(ctx, conv.BusinessID, *conv.CustomerID)
+	if err != nil || len(rows) == 0 {
+		return nil
+	}
+	chosen := rows[0]
+	for _, row := range rows {
+		if row.IsDefault {
+			chosen = row
+			break
+		}
+	}
+	return &assistant.DeliveryAddress{
+		AddressID: chosen.ID, Label: chosen.Label, Recipient: chosen.Recipient,
+		Phone: trimmedStringPtr(chosen.Phone),
+		Line1: chosen.AddressLine1, Line2: trimmedStringPtr(chosen.AddressLine2),
+		City: chosen.City, State: chosen.State, Country: chosen.Country,
+		PostalCode: trimmedStringPtr(chosen.PostalCode), Confirmed: true,
+	}
+}
+
+func trimmedStringPtr(value *string) string {
+	if value == nil {
+		return ""
+	}
+	return strings.TrimSpace(*value)
+}
+
+func (s *Service) paymentOptions(ctx context.Context, businessID uuid.UUID) assistant.PaymentOptions {
+	if s.paymentGateway == nil {
+		return assistant.PaymentOptions{}
+	}
+	options, err := s.paymentGateway.GetPaymentOptions(ctx, businessID)
+	if err != nil || options == nil {
+		slog.Default().Warn("could not load payment methods for the AI assistant",
+			"business_id", businessID.String(),
+			"error", err,
+		)
+		return assistant.PaymentOptions{}
+	}
+	return *options
+}
+
+func (s *Service) businessCurrency(ctx context.Context, businessID uuid.UUID) string {
+	business, err := s.repo.GetBusiness(ctx, businessID)
+	if err != nil || business == nil {
+		return ""
+	}
+	return strings.ToUpper(strings.TrimSpace(business.Currency))
+}
+
+// paymentReceiptEmail picks the address PayConnect sends the receipt to. The
+// customer's own email wins; the store owner's account email is the fallback so
+// a WhatsApp customer without an email can still pay.
+func (s *Service) paymentReceiptEmail(ctx context.Context, conv *Conversation) string {
+	if conv.Customer != nil && conv.Customer.Email != nil {
+		if email := strings.TrimSpace(*conv.Customer.Email); email != "" {
+			return email
+		}
+	}
+	ownerRepo, ok := s.repo.(interface {
+		BusinessOwnerEmail(context.Context, uuid.UUID) (string, error)
+	})
+	if !ok {
+		return ""
+	}
+	email, err := ownerRepo.BusinessOwnerEmail(ctx, conv.BusinessID)
+	if err != nil {
+		return ""
+	}
+	return email
+}
+
+// applyCart applies a structured cart edit. Every SKU is resolved against the
+// active catalogue and every price is taken from the database, never from the
+// model. A changed cart invalidates the previous link and receipt expectation;
+// the linked pending order is repriced the next time checkout runs.
+func (s *Service) applyCart(ctx context.Context, req assistant.CartUpdateRequest) (*assistant.OrderContext, error) {
+	conv, err := s.repo.GetConversationByID(ctx, req.BusinessID, req.ConversationID)
+	if err != nil {
+		return nil, err
+	}
+	if conv == nil {
+		return nil, fmt.Errorf("conversation not found")
+	}
+	repo, ok := s.checkoutRepository()
+	if !ok {
+		return nil, fmt.Errorf("conversation repository does not support draft orders")
+	}
+
+	draft := decodeDraftOrder(conv.DraftOrder)
+	if req.Clear {
+		draft.Items = nil
+	}
+	if req.SetItems != nil {
+		items, err := s.resolveCartItems(ctx, req.BusinessID, *req.SetItems)
+		if err != nil {
+			return nil, err
+		}
+		// A still-valid negotiated price survives an "add two more" edit; an
+		// expired one does not, and the total falls back to the list price.
+		draft.Items = carryNegotiation(draft.Items, items, s.now().UTC())
+	}
+	if len(req.RemoveSKUs) > 0 {
+		removed := make(map[string]bool, len(req.RemoveSKUs))
+		for _, sku := range req.RemoveSKUs {
+			removed[strings.ToLower(strings.TrimSpace(sku))] = true
+		}
+		kept := make([]assistant.DraftItem, 0, len(draft.Items))
+		for _, item := range draft.Items {
+			if removed[strings.ToLower(strings.TrimSpace(item.SKU))] {
+				continue
+			}
+			kept = append(kept, item)
+		}
+		draft.Items = kept
+	}
+
+	currency := s.businessCurrency(ctx, req.BusinessID)
+	if currency == "" {
+		currency = draft.Currency
+	}
+	draft.Recalculate(currency)
+	draft.CheckoutMethod = ""
+	draft.PaymentLink = ""
+	draft.AwaitingReceipt = false
+
+	if err := repo.SaveDraftOrder(ctx, req.BusinessID, conv.ID, encodeDraftOrder(draft), conv.ActiveOrderID); err != nil {
+		return nil, err
+	}
+	return s.buildOrderContext(ctx, conv, draft), nil
+}
+
+func (s *Service) resolveCartItems(ctx context.Context, businessID uuid.UUID, inputs []assistant.CartItemInput) ([]assistant.DraftItem, error) {
+	order := make([]string, 0, len(inputs))
+	quantities := make(map[string]int, len(inputs))
+	for _, input := range inputs {
+		sku := strings.ToLower(strings.TrimSpace(input.SKU))
+		if sku == "" || input.Quantity <= 0 {
+			continue
+		}
+		if _, seen := quantities[sku]; !seen {
+			order = append(order, sku)
+		}
+		quantities[sku] += input.Quantity
+		if quantities[sku] > 99 {
+			quantities[sku] = 99
+		}
+	}
+	if len(order) == 0 {
+		return nil, nil
+	}
+
+	repo, ok := s.checkoutRepository()
+	if !ok {
+		return nil, fmt.Errorf("conversation repository does not support draft orders")
+	}
+	rows, err := repo.FindActiveVariantsBySKUs(ctx, businessID, order)
+	if err != nil {
+		return nil, err
+	}
+	bySKU := make(map[string]ActiveVariantRow, len(rows))
+	for _, row := range rows {
+		bySKU[strings.ToLower(row.SKU)] = row
+	}
+
+	missing := make([]string, 0)
+	items := make([]assistant.DraftItem, 0, len(order))
+	for _, sku := range order {
+		row, found := bySKU[sku]
+		if !found {
+			missing = append(missing, sku)
+			continue
+		}
+		items = append(items, assistant.DraftItem{
+			ProductID:      row.ProductID,
+			VariantID:      row.VariantID,
+			SKU:            row.SKU,
+			Title:          row.ProductTitle,
+			VariantName:    variantNameFromOptions(row.Options),
+			Quantity:       quantities[sku],
+			UnitPriceMinor: row.NormalPriceMinor,
+		})
+	}
+	if len(missing) > 0 {
+		return nil, fmt.Errorf("items are no longer available: %s", strings.Join(missing, ", "))
+	}
+	return items, nil
+}
+
+// checkout creates or refreshes the pending order for the current cart and
+// returns the payment instructions for one enabled method.
+func (s *Service) checkout(ctx context.Context, req assistant.CheckoutRequest) (*assistant.CheckoutResult, error) {
+	conv, err := s.repo.GetConversationByID(ctx, req.BusinessID, req.ConversationID)
+	if err != nil {
+		return nil, err
+	}
+	if conv == nil {
+		return nil, fmt.Errorf("conversation not found")
+	}
+	repo, ok := s.checkoutRepository()
+	if !ok {
+		return nil, fmt.Errorf("conversation repository does not support draft orders")
+	}
+
+	draft := decodeDraftOrder(conv.DraftOrder)
+	if currency := s.businessCurrency(ctx, req.BusinessID); currency != "" {
+		draft.Currency = currency
+	}
+	options := s.paymentOptions(ctx, req.BusinessID)
+	current := s.buildOrderContext(ctx, conv, draft)
+
+	// A negotiated price is held for a short window. Once it lapses the order
+	// must be priced at the list price again, and the customer has to confirm
+	// the new total before any payment instructions are produced.
+	draft.Recalculate(draft.Currency)
+	// Never create a second payable order for one that is already settled. This
+	// is the post-payment address fallback: the address is all we still need.
+	if conv.ActiveOrderID != nil && s.orderGateway != nil {
+		if existing, err := s.orderGateway.GetOrder(ctx, req.BusinessID, *conv.ActiveOrderID); err == nil && existing != nil &&
+			existing.PaymentStatus == orders.PaymentStatusPaid {
+			return &assistant.CheckoutResult{
+				Context: current,
+				Message: fmt.Sprintf("Order %s is already paid, so there is nothing to charge again. Tell me if you would like to order something new.", existing.OrderNumber),
+			}, nil
+		}
+	}
+
+	// A negotiated price is held for a short window. Once it lapses the order
+	// must be priced at the list price again, and the customer has to confirm
+	// the new total before any payment instructions are produced.
+	draft.Recalculate(draft.Currency)
+	if expired := expireNegotiatedOffers(&draft, s.now().UTC()); len(expired) > 0 {
+		draft.Recalculate(draft.Currency)
+		if err := repo.SaveDraftOrder(ctx, req.BusinessID, conv.ID, encodeDraftOrder(draft), conv.ActiveOrderID); err != nil {
+			return nil, err
+		}
+		return &assistant.CheckoutResult{
+			Context: s.buildOrderContext(ctx, conv, draft),
+			Message: fmt.Sprintf("The negotiated price on %s has expired, so the total is now %s. Reply YES to continue at this price.",
+				strings.Join(expired, ", "), assistant.FormatMoney(draft.TotalMinor, draft.Currency)),
+		}, nil
+	}
+
+	if draft.IsEmpty() {
+		return &assistant.CheckoutResult{
+			Context: current,
+			Message: "Your cart is empty right now. Tell me what you'd like to add and I'll set it up.",
+		}, nil
+	}
+	if !options.HasAny() {
+		return &assistant.CheckoutResult{
+			Context:        current,
+			Message:        "I can't take payment in this chat right now. Let me connect you with the store owner so they can complete your order.",
+			Handover:       true,
+			HandoverReason: "No payment method is configured for this store.",
+		}, nil
+	}
+
+	// Delivery is captured before payment so the fee is part of the amount the
+	// customer pays. A store with no shipping zones does not ask for an address.
+	if quote := s.deliveryQuote(ctx, req.BusinessID, draft); quote.Required {
+		if draft.Delivery == nil {
+			link, linkErr := s.assistantCheckoutLink(ctx, conv)
+			if linkErr != nil {
+				return nil, linkErr
+			}
+
+			if saved := s.defaultSavedAddress(ctx, conv); saved != nil {
+				saved.Confirmed = false
+				draft.Delivery = saved
+				quote = s.deliveryQuote(ctx, req.BusinessID, draft)
+				draft.ShippingFeeMinor = quote.FeeMinor
+				draft.Recalculate(draft.Currency)
+				if err := repo.SaveDraftOrder(ctx, req.BusinessID, conv.ID, encodeDraftOrder(draft), conv.ActiveOrderID); err != nil {
+					return nil, err
+				}
+				return &assistant.CheckoutResult{
+					Context: s.buildOrderContext(ctx, conv, draft),
+					Message: fmt.Sprintf("I have your delivery address as %s. Is that correct?\n\nReply YES and I'll set up payment, or choose a different address here: %s",
+						saved.OneLine(), link),
+				}, nil
+			}
+
+			return &assistant.CheckoutResult{
+				Context: current,
+				Message: "Before I can take payment I need your delivery address. Pick your exact spot on the map here: " + link,
+			}, nil
+		}
+
+		if !draft.Delivery.Confirmed {
+			draft.Delivery.Confirmed = true
+		}
+		quote = s.deliveryQuote(ctx, req.BusinessID, draft)
+		draft.ShippingFeeMinor = quote.FeeMinor
+		draft.Recalculate(draft.Currency)
+	}
+
+	method := assistant.NormalizeCheckoutMethod(req.Method)
+	if method == "" {
+		available := options.AvailableMethods()
+		if len(available) > 1 {
+			// Keep the address and its fee on the draft even while the customer
+			// is still choosing a payment method.
+			if err := repo.SaveDraftOrder(ctx, req.BusinessID, conv.ID, encodeDraftOrder(draft), conv.ActiveOrderID); err != nil {
+				return nil, err
+			}
+			return &assistant.CheckoutResult{
+				Context: s.buildOrderContext(ctx, conv, draft),
+				Message: assistant.CheckoutChoiceText(draft, options),
+			}, nil
+		}
+		method = available[0]
+	}
+	if !options.Supports(method) {
+		return &assistant.CheckoutResult{
+			Context: current,
+			Message: "That payment method isn't available right now.\n\n" + assistant.CheckoutChoiceText(draft, options),
+		}, nil
+	}
+
+	// PayConnect rejects a payment without a payer email, so settle it before an
+	// order (and a payable link) exists.
+	receiptEmail := ""
+	if method == checkoutMethodPayConnect {
+		receiptEmail = s.paymentReceiptEmail(ctx, conv)
+		if receiptEmail == "" {
+			return &assistant.CheckoutResult{
+				Context:        current,
+				Message:        "I need an email address to create the secure payment link. Let me connect you with the store owner so they can add one.",
+				Handover:       true,
+				HandoverReason: "No customer or store email is available for the PayConnect receipt.",
+			}, nil
+		}
+	}
+
+	order, err := s.ensurePendingOrder(ctx, conv, draft)
+	if err != nil {
+		return nil, err
+	}
+
+	// The order owns the money. Copy its authoritative amounts back onto the
+	// draft so the next turn shows the same numbers the customer was charged.
+	draft.OrderNumber = order.OrderNumber
+	draft.Currency = order.Currency
+	draft.SubtotalMinor = order.Subtotal
+	draft.DiscountMinor = order.Discount
+	draft.ShippingFeeMinor = order.DeliveryFee
+	draft.TotalMinor = order.Total
+	draft.CheckoutMethod = method
+	draft.PaymentLink = ""
+	draft.AwaitingReceipt = false
+
+	var message string
+	switch method {
+	case checkoutMethodBankTransfer:
+		draft.AwaitingReceipt = true
+		message = bankTransferInstructions(order, options.Bank)
+	case checkoutMethodPayConnect:
+		if s.paymentGateway == nil {
+			return nil, fmt.Errorf("payment gateway is not configured")
+		}
+		link, err := s.paymentGateway.CreateStorePaymentLink(ctx, req.BusinessID, assistant.PaymentLinkRequest{
+			AmountMinor:   order.Total,
+			Currency:      order.Currency,
+			Reference:     order.OrderNumber,
+			Description:   "Order " + order.OrderNumber,
+			CustomerName:  req.CustomerName,
+			CustomerPhone: req.CustomerPhone,
+			CustomerEmail: receiptEmail,
+		})
+		if err != nil {
+			// Never fall back to an unverified payment destination. A human takes
+			// over and can retry or offer bank transfer.
+			return &assistant.CheckoutResult{
+				Context:        current,
+				Message:        "I couldn't create a secure payment link for this order. Let me connect you with the store owner to finish payment.",
+				Handover:       true,
+				HandoverReason: "Could not create a PayConnect payment link for order " + order.OrderNumber,
+			}, nil
+		}
+		draft.PaymentLink = link
+		message = payConnectInstructions(order, link)
+	case checkoutMethodCOD:
+		message = cashOnDeliveryInstructions(order)
+	default:
+		return nil, fmt.Errorf("unsupported checkout method: %s", method)
+	}
+
+	if err := repo.SaveDraftOrder(ctx, req.BusinessID, conv.ID, encodeDraftOrder(draft), &order.ID); err != nil {
+		return nil, err
+	}
+	return &assistant.CheckoutResult{
+		Context: &assistant.OrderContext{
+			Draft:       draft,
+			Payment:     options,
+			ActiveOrder: orderSummary(order),
+		},
+		Message: message,
+	}, nil
+}
+
+// ensurePendingOrder reuses the conversation's pending order (repricing its
+// items) or creates a new WhatsApp order.
+func (s *Service) ensurePendingOrder(ctx context.Context, conv *Conversation, draft assistant.DraftOrder) (*orders.Order, error) {
+	if s.orderGateway == nil {
+		return nil, fmt.Errorf("order service is not configured")
+	}
+	items := orderItemDTOs(draft.Items)
+
+	if conv.ActiveOrderID != nil {
+		existing, err := s.orderGateway.GetOrder(ctx, conv.BusinessID, *conv.ActiveOrderID)
+		if err == nil && existing != nil &&
+			existing.PaymentStatus == orders.PaymentStatusPending &&
+			existing.OrderStatus != orders.OrderStatusCancelled {
+			return s.orderGateway.UpdatePendingOrderItems(
+				ctx, conv.BusinessID, existing.ID, items,
+				draft.DiscountMinor, draft.ShippingFeeMinor, 0,
+			)
+		}
+	}
+
+	return s.orderGateway.CreateOrder(ctx, conv.BusinessID, orders.CreateOrderDTO{
+		CustomerID:     conv.CustomerID,
+		Currency:       draft.Currency,
+		Discount:       draft.DiscountMinor,
+		DeliveryFee:    draft.ShippingFeeMinor,
+		Source:         "whatsapp",
+		ConversationID: &conv.ID,
+		Items:          items,
+	})
+}
+
+func orderItemDTOs(items []assistant.DraftItem) []orders.CreateOrderItemDTO {
+	out := make([]orders.CreateOrderItemDTO, 0, len(items))
+	for _, item := range items {
+		productID := item.ProductID
+		variantID := item.VariantID
+		sku := item.SKU
+		variantName := item.VariantName
+		out = append(out, orders.CreateOrderItemDTO{
+			ProductID:   &productID,
+			VariantID:   &variantID,
+			ProductName: item.Title,
+			SKU:         &sku,
+			VariantName: &variantName,
+			Quantity:    item.Quantity,
+			UnitPrice:   item.UnitPriceMinor,
+		})
+	}
+	return out
+}
+
+func orderSummary(order *orders.Order) *assistant.OrderSummary {
+	if order == nil {
+		return nil
+	}
+	return &assistant.OrderSummary{
+		ID:            order.ID,
+		OrderNumber:   order.OrderNumber,
+		PaymentStatus: string(order.PaymentStatus),
+		OrderStatus:   string(order.OrderStatus),
+		TotalMinor:    order.Total,
+	}
+}
+
+func bankTransferInstructions(order *orders.Order, bank assistant.BankDetails) string {
+	money := assistant.FormatMoney(order.Total, order.Currency)
+	var b strings.Builder
+	fmt.Fprintf(&b, "Order %s is ready. Total: %s.\n\n", order.OrderNumber, money)
+	b.WriteString("Please transfer to:\n")
+	if bank.BankName != "" {
+		fmt.Fprintf(&b, "Bank: %s\n", bank.BankName)
+	}
+	fmt.Fprintf(&b, "Account number: %s\n", bank.AccountNumber)
+	fmt.Fprintf(&b, "Account name: %s\n", bank.AccountName)
+	fmt.Fprintf(&b, "\nUse %s as the transfer reference, then send your payment receipt here so we can confirm it.", order.OrderNumber)
+	return b.String()
+}
+
+func payConnectInstructions(order *orders.Order, link string) string {
+	money := assistant.FormatMoney(order.Total, order.Currency)
+	return fmt.Sprintf("Order %s is ready. Total: %s.\n\nPay securely here: %s\n\nYour order is confirmed as paid automatically once the payment completes.",
+		order.OrderNumber, money, link)
+}
+
+func cashOnDeliveryInstructions(order *orders.Order) string {
+	money := assistant.FormatMoney(order.Total, order.Currency)
+	return fmt.Sprintf("Order %s is ready. Total: %s.\n\nYou'll pay on delivery. We'll message you when it's on the way.",
+		order.OrderNumber, money)
+}
+
+func variantNameFromOptions(raw models.JSONB) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var options map[string]any
+	if err := json.Unmarshal(raw, &options); err != nil || len(options) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(options))
+	for key := range options {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+
+	parts := make([]string, 0, len(keys))
+	for _, key := range keys {
+		value := strings.TrimSpace(fmt.Sprint(options[key]))
+		if value == "" {
+			continue
+		}
+		parts = append(parts, value)
+	}
+	return strings.Join(parts, " / ")
+}

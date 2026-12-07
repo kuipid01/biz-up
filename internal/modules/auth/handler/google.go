@@ -2,10 +2,10 @@ package handler
 
 import (
 	"context"
-	"encoding/json"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -54,11 +54,11 @@ type GoogleTokenVerifier interface {
 }
 
 type GoogleHandler struct {
-	auth            GoogleAuthenticator
-	oauth           oauth2.Config
-	verifier        GoogleTokenVerifier
-	secure          bool
-	allowedOrigins  []string
+	auth           GoogleAuthenticator
+	oauth          oauth2.Config
+	verifier       GoogleTokenVerifier
+	secure         bool
+	allowedOrigins []string
 }
 
 func NewGoogleHandler(auth GoogleAuthenticator, cfg *config.Config, allowedOrigins []string) *GoogleHandler {

@@ -55,17 +55,29 @@ type CustomerFinder interface {
 	FindOrCreateByPhone(ctx context.Context, businessID uuid.UUID, phone string) (*customers.Customer, error)
 }
 
+// CustomerAddressGateway is the customer-address surface used by conversational
+// checkout. It is implemented by customers.Service.
+type CustomerAddressGateway interface {
+	ListAddresses(ctx context.Context, businessID, customerID uuid.UUID) ([]customers.CustomerAddress, error)
+	CreateAddress(ctx context.Context, businessID, customerID uuid.UUID, dto customers.CreateAddressDTO) (*customers.CustomerAddress, error)
+}
+
 type WhatsAppMessageSender interface {
 	SendMessage(ctx context.Context, req whatsapp.SendMessageRequest) (*models.ChannelMessageDelivery, error)
 }
 
 type Service struct {
-	repo           ConversationRepository
-	customerFinder CustomerFinder
-	whatsappSender WhatsAppMessageSender
-	now            func() time.Time
-	hub            *Hub
-	publicWebURL   string
+	repo              ConversationRepository
+	customerFinder    CustomerFinder
+	whatsappSender    WhatsAppMessageSender
+	orderGateway      OrderGateway
+	paymentGateway    AssistantPaymentGateway
+	deliveryGateway   DeliveryGateway
+	pricing           PricingGateway
+	customerAddresses CustomerAddressGateway
+	now               func() time.Time
+	hub               *Hub
+	publicWebURL      string
 }
 
 func NewService(repo ConversationRepository, customerFinder CustomerFinder, whatsappSender WhatsAppMessageSender) *Service {
@@ -81,6 +93,28 @@ func NewService(repo ConversationRepository, customerFinder CustomerFinder, what
 // SetPublicWebURL sets the customer-facing origin used in secure chat links.
 func (s *Service) SetPublicWebURL(value string) {
 	s.publicWebURL = strings.TrimRight(strings.TrimSpace(value), "/")
+}
+
+// SetAssistantCheckout wires the order, payment and delivery gateways the AI
+// assistant needs to turn a conversation cart into a priced, deliverable order.
+// It may be called after NewService because the assistant resolves them lazily
+// on each job.
+func (s *Service) SetAssistantCheckout(orders OrderGateway, payments AssistantPaymentGateway, delivery DeliveryGateway) {
+	s.orderGateway = orders
+	s.paymentGateway = payments
+	s.deliveryGateway = delivery
+}
+
+// SetCustomerAddresses gives checkout a way to reuse and store the customer's
+// delivery addresses.
+func (s *Service) SetCustomerAddresses(addresses CustomerAddressGateway) {
+	s.customerAddresses = addresses
+}
+
+// SetPricing gives the assistant a policy-checked way to quote a line and make
+// a time-boxed offer. Without it the assistant never discounts.
+func (s *Service) SetPricing(pricing PricingGateway) {
+	s.pricing = pricing
 }
 
 // SetEventHub replaces the in-process fan-out used for streamed chat updates.
@@ -274,6 +308,16 @@ func (s *Service) HandleInboundWhatsApp(
 	if err := s.repo.CreateMessage(ctx, msg); err != nil {
 		return nil, fmt.Errorf("save inbound message: %w", err)
 	}
+
+	// Notify live dashboard SSE listeners immediately when an inbound WhatsApp
+	// message lands in the inbox.
+	s.hub.Publish(Event{Type: "message.created", ConversationID: conv.ID, Data: map[string]any{"message_id": msg.ID.String()}})
+	s.hub.Publish(Event{Type: "conversation.updated", ConversationID: conv.ID, Data: map[string]any{
+		"last_message_text": msg.Text,
+		"last_message_at":   conv.LastMessageAt,
+		"unread_count":      conv.UnreadCount,
+		"status":            conv.Status,
+	}})
 
 	return msg, nil
 }

@@ -1,0 +1,590 @@
+package assistant
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/kuipid01/bizup/internal/platform/observability"
+)
+
+const statusAssistant = "assistant"
+
+// pipelineFailureReply is sent when the assistant cannot finish a turn. It is
+// deliberately vague: the store must not invent what went wrong.
+const pipelineFailureReply = "Sorry — I couldn't finish that just now. I'm connecting you with the store owner, who will follow up here shortly."
+
+// processJob executes the full end-to-end AI reply pipeline for one inbound
+// WhatsApp message:
+//  1. Verify conversation exists and status == "assistant".
+//  2. Verify idempotency (this provider_message_id has not been answered).
+//  3. Load recent chat history and skip stale burst messages if superseded.
+//  4. Scan the merchant's active store catalogue for matching products/variants.
+//  5. Generate a grounded structured AI decision (reply, products, or handover).
+//  6. Persist the message to the inbox, broadcast SSE, and dispatch on WhatsApp.
+func (s *Sink) processJob(ctx context.Context, workerID int, job replyJob) {
+	if job.orderID != uuid.Nil {
+		s.processPaidOrder(ctx, workerID, job)
+		return
+	}
+
+	started := time.Now()
+	log := observability.FromContext(ctx).With(
+		"service", "assistant",
+		"worker_id", fmt.Sprintf("assistant-%d", workerID),
+		"business_id", job.businessID.String(),
+		"conversation_id", job.conversationID.String(),
+		"provider_message_id", job.providerMessageID,
+	)
+
+	log.Info("AI assistant job started",
+		"event", "assistant.job.started",
+		"queue_wait_ms", time.Since(job.enqueuedAt).Milliseconds(),
+		"sender", observability.MaskPhone(job.from),
+	)
+
+	runCtx, cancel := context.WithTimeout(ctx, s.cfg.RequestTimeout)
+	defer cancel()
+
+	// Step 1: Check live conversation status. Only "assistant" conversations
+	// receive automated AI replies; "you", "needs_human", and "closed" stay silent.
+	conv, err := s.store.GetConversation(runCtx, job.businessID, job.conversationID)
+	if err != nil {
+		log.Error("AI assistant failed to load conversation",
+			"event", "assistant.conversation.load_failed",
+			"error", observability.RedactText(err.Error()),
+		)
+		return
+	}
+	if conv == nil {
+		log.Warn("AI assistant skipped: conversation not found",
+			"event", "assistant.job.skipped",
+			"reason", "conversation_not_found",
+		)
+		return
+	}
+	if !strings.EqualFold(strings.TrimSpace(conv.Status), statusAssistant) {
+		log.Info("AI assistant skipped: conversation is not in assistant mode",
+			"event", "assistant.job.skipped",
+			"reason", "status_not_assistant",
+			"conversation_status", conv.Status,
+		)
+		return
+	}
+
+	// Step 2: Deduplicate using deterministic client_id on conversation_messages
+	// so event retries never produce duplicate WhatsApp replies.
+	clientID := buildAssistantClientID(job)
+	if clientID != "" {
+		exists, err := s.store.HasMessageByClientID(runCtx, conv.ID, clientID)
+		if err != nil {
+			log.Error("AI assistant idempotency check failed",
+				"event", "assistant.idempotency.failed",
+				"error", observability.RedactText(err.Error()),
+			)
+			return
+		}
+		if exists {
+			log.Info("AI assistant skipped: inbound message already answered",
+				"event", "assistant.job.skipped",
+				"reason", "already_answered",
+				"client_id", clientID,
+			)
+			return
+		}
+	}
+
+	// Step 3: Load recent turns for conversational memory and verify this
+	// message hasn't already been superseded by a newer customer/agent turn.
+	history, err := s.store.ListRecentMessages(runCtx, conv.ID, s.cfg.RecentMessageLimit)
+	if err != nil {
+		log.Error("AI assistant failed to load conversation history",
+			"event", "assistant.history.load_failed",
+			"error", observability.RedactText(err.Error()),
+		)
+		s.failSafe(runCtx, log, conv, clientID, started, "Assistant could not load the conversation history.")
+		return
+	}
+	if superseded, reason := isSupersededByNewerTurn(history, job.providerMessageID); superseded {
+		log.Info("AI assistant skipped: message superseded by newer turn",
+			"event", "assistant.job.skipped",
+			"reason", reason,
+		)
+		return
+	}
+
+	log.Info("AI assistant context ready",
+		"event", "assistant.context.loaded",
+		"history_count", len(history),
+		"channel", conv.Channel,
+	)
+
+	// Step 4: Load the living cart, payment methods and linked order so the
+	// model can add, reduce or swap items and start checkout across turns.
+	orderCtx, err := s.store.LoadOrderContext(runCtx, job.businessID, conv.ID)
+	if err != nil {
+		log.Warn("AI assistant could not load the order context",
+			"event", "assistant.order_context.failed",
+			"error", observability.RedactText(err.Error()),
+		)
+	}
+	if orderCtx == nil {
+		orderCtx = &OrderContext{}
+	}
+
+	// A receipt after bank details were sent is verified by the merchant, not by
+	// the model. Hand the conversation over instead of guessing payment status.
+	if orderCtx.Draft.AwaitingReceipt && strings.TrimSpace(job.mediaType) != "" {
+		s.executeHandover(runCtx, log, conv, clientID, assistantDecision{
+			ReplyText:      paymentReceiptAcknowledgement(orderCtx.Draft),
+			HandoverReason: paymentReceiptHandoverReason(orderCtx.Draft),
+		}, started)
+		return
+	}
+
+	// Step 5: Scan store profile & matching active products/variants.
+	business, products, _, err := s.gatherStoreContext(runCtx, log, job.businessID, job.text, history)
+	if err != nil {
+		log.Error("AI assistant store scan failed",
+			"event", "assistant.store.scan.failed",
+			"error", observability.RedactText(err.Error()),
+		)
+		s.failSafe(runCtx, log, conv, clientID, started, "Assistant could not load the store catalogue.")
+		return
+	}
+
+	// Step 6: Ask AI for a grounded decision (reply, products, cart edit, checkout
+	// or handover).
+	decision, err := s.generateDecision(runCtx, log, business, conv, history, products, orderCtx, job.text, job.mediaType)
+	if err != nil {
+		log.Error("AI assistant reply generation failed",
+			"event", "assistant.ai.failed",
+			"error", observability.RedactText(err.Error()),
+			"duration_ms", time.Since(started).Milliseconds(),
+		)
+		s.failSafe(runCtx, log, conv, clientID, started, "Assistant could not generate a reply (model error or timeout).")
+		return
+	}
+
+	// Some customers ask for an item change and payment in one message. Apply the
+	// cart edit first so checkout always prices the latest cart.
+	if decision.CartEdit != nil && decision.Action == "start_checkout" {
+		if _, err := s.store.ApplyCart(runCtx, cartUpdateRequest(conv, decision.CartEdit)); err != nil {
+			log.Error("AI assistant could not apply the cart edit before checkout",
+				"event", "assistant.cart.update_failed",
+				"error", observability.RedactText(err.Error()),
+			)
+			s.executeHandover(runCtx, log, conv, clientID, assistantDecision{
+				ReplyText:      "I couldn't update your cart just now. Let me connect you with the store owner to sort it out.",
+				HandoverReason: "Assistant could not apply a cart update before checkout.",
+			}, started)
+			return
+		}
+	}
+
+	// Step 7: Persist to inbox, broadcast SSE, and dispatch outbound WhatsApp.
+	switch decision.Action {
+	case "handover_human":
+		s.executeHandover(runCtx, log, conv, clientID, decision, started)
+	case "update_cart":
+		s.executeCartUpdate(runCtx, log, conv, clientID, decision, started)
+	case "negotiate":
+		s.executeNegotiation(runCtx, log, conv, clientID, decision, started)
+	case "start_checkout":
+		s.executeCheckout(runCtx, log, conv, clientID, decision, started)
+	default:
+		s.executeReply(runCtx, log, conv, clientID, decision, started)
+	}
+}
+
+func cartUpdateRequest(conv *ConversationInfo, edit *cartEdit) CartUpdateRequest {
+	req := CartUpdateRequest{
+		BusinessID:     conv.BusinessID,
+		ConversationID: conv.ID,
+		RemoveSKUs:     edit.RemoveSKUs,
+		Clear:          edit.Clear,
+	}
+	if edit.SetItems != nil {
+		items := make([]CartItemInput, 0, len(*edit.SetItems))
+		for _, item := range *edit.SetItems {
+			items = append(items, CartItemInput{SKU: item.SKU, Quantity: item.Quantity})
+		}
+		req.SetItems = &items
+	}
+	return req
+}
+
+func (s *Sink) executeCartUpdate(
+	ctx context.Context,
+	log *slog.Logger,
+	conv *ConversationInfo,
+	clientID string,
+	decision assistantDecision,
+	started time.Time,
+) {
+	if decision.CartEdit == nil {
+		log.Warn("AI assistant chose update_cart without a cart edit",
+			"event", "assistant.cart.empty_edit",
+		)
+		text := "Tell me what you'd like to add or change and I'll update your cart."
+		if current, err := s.store.LoadOrderContext(ctx, conv.BusinessID, conv.ID); err == nil && current != nil {
+			text = CartSummaryText(current.Draft, current.Draft.Currency)
+		}
+		s.sendReply(ctx, log, conv, clientID, text, started)
+		return
+	}
+
+	updated, err := s.store.ApplyCart(ctx, cartUpdateRequest(conv, decision.CartEdit))
+	if err != nil {
+		log.Error("AI assistant cart update failed",
+			"event", "assistant.cart.update_failed",
+			"error", observability.RedactText(err.Error()),
+		)
+		s.executeHandover(ctx, log, conv, clientID, assistantDecision{
+			ReplyText:      "I couldn't update your cart just now. Let me connect you with the store owner to sort it out.",
+			HandoverReason: "Assistant could not apply the requested cart change.",
+		}, started)
+		return
+	}
+
+	currency := "NGN"
+	text := "Your cart is empty right now. Tell me what you'd like to add and I'll set it up."
+	if updated != nil {
+		if updated.Draft.Currency != "" {
+			currency = updated.Draft.Currency
+		}
+		text = CartSummaryText(updated.Draft, currency)
+	}
+	s.sendReply(ctx, log, conv, clientID, text, started)
+}
+
+// executeNegotiation asks the server to validate a proposed discount. The
+// price message is composed there, never by the model.
+func (s *Sink) executeNegotiation(
+	ctx context.Context,
+	log *slog.Logger,
+	conv *ConversationInfo,
+	clientID string,
+	decision assistantDecision,
+	started time.Time,
+) {
+	if decision.Negotiate == nil {
+		log.Warn("AI assistant chose negotiate without a line",
+			"event", "assistant.negotiate.empty",
+		)
+		s.sendReply(ctx, log, conv, clientID, "Which item would you like a better price on?", started)
+		return
+	}
+
+	result, err := s.store.NegotiatePrice(ctx, NegotiateRequest{
+		BusinessID:     conv.BusinessID,
+		ConversationID: conv.ID,
+		SKU:            decision.Negotiate.SKU,
+		AmountMinor:    decision.Negotiate.AmountMinor,
+	})
+	if err != nil {
+		log.Error("AI assistant negotiation failed",
+			"event", "assistant.negotiate.failed",
+			"error", observability.RedactText(err.Error()),
+		)
+		s.executeHandover(ctx, log, conv, clientID, assistantDecision{
+			ReplyText:      "I couldn't check that price just now. Let me connect you with the store owner.",
+			HandoverReason: "Assistant could not validate a negotiated price.",
+		}, started)
+		return
+	}
+	if result == nil {
+		return
+	}
+	if result.Handover {
+		s.executeHandover(ctx, log, conv, clientID, assistantDecision{
+			ReplyText:      result.Message,
+			HandoverReason: result.HandoverReason,
+		}, started)
+		return
+	}
+
+	text := strings.TrimSpace(result.Message)
+	if text == "" {
+		text = "I couldn't change that price. Would you like it at the listed price?"
+	}
+	s.sendReply(ctx, log, conv, clientID, text, started)
+}
+
+func (s *Sink) executeCheckout(
+	ctx context.Context,
+	log *slog.Logger,
+	conv *ConversationInfo,
+	clientID string,
+	decision assistantDecision,
+	started time.Time,
+) {
+	method := ""
+	if decision.Checkout != nil {
+		method = decision.Checkout.Method
+	}
+
+	result, err := s.store.Checkout(ctx, CheckoutRequest{
+		BusinessID:     conv.BusinessID,
+		ConversationID: conv.ID,
+		Method:         method,
+		CustomerName:   conv.CustomerName,
+		CustomerPhone:  conv.CustomerPhone,
+	})
+	if err != nil {
+		log.Error("AI assistant checkout failed",
+			"event", "assistant.checkout.failed",
+			"error", observability.RedactText(err.Error()),
+		)
+		s.executeHandover(ctx, log, conv, clientID, assistantDecision{
+			ReplyText:      "I couldn't set up payment just now. Let me connect you with the store owner to finish your order.",
+			HandoverReason: "Assistant could not complete checkout.",
+		}, started)
+		return
+	}
+	if result == nil {
+		return
+	}
+	if result.Handover {
+		s.executeHandover(ctx, log, conv, clientID, assistantDecision{
+			ReplyText:      result.Message,
+			HandoverReason: result.HandoverReason,
+		}, started)
+		return
+	}
+
+	text := strings.TrimSpace(result.Message)
+	if text == "" {
+		text = "I'm ready to take your order. What would you like to do?"
+	}
+	s.sendReply(ctx, log, conv, clientID, text, started)
+}
+
+// failSafe hands the conversation to a human after a pipeline failure instead
+// of leaving the customer on read. The job timeout is usually the failure, so
+// the handover runs on a fresh context; otherwise it would be cancelled too.
+func (s *Sink) failSafe(
+	ctx context.Context,
+	log *slog.Logger,
+	conv *ConversationInfo,
+	clientID string,
+	started time.Time,
+	reason string,
+) {
+	fallbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
+	s.executeHandover(fallbackCtx, log, conv, clientID, assistantDecision{
+		ReplyText:      pipelineFailureReply,
+		HandoverReason: reason,
+	}, started)
+}
+
+func (s *Sink) executeHandover(
+	ctx context.Context,
+	log *slog.Logger,
+	conv *ConversationInfo,
+	clientID string,
+	decision assistantDecision,
+	started time.Time,
+) {
+	reason := decision.HandoverReason
+	if reason == "" {
+		reason = "Customer request requires human assistance."
+	}
+	res, err := s.store.HandoverToHuman(ctx, HandoverRequest{
+		BusinessID:     conv.BusinessID,
+		ConversationID: conv.ID,
+		ClientID:       clientID,
+		Reason:         reason,
+		ReplyText:      decision.ReplyText,
+	})
+	if err != nil {
+		log.Error("AI assistant handover failed",
+			"event", "assistant.handover.failed",
+			"error", observability.RedactText(err.Error()),
+			"duration_ms", time.Since(started).Milliseconds(),
+		)
+		return
+	}
+	log.Info("AI assistant handed conversation over to human",
+		"event", "assistant.handover.completed",
+		"handover_reason", reason,
+		"reply_message_id", res.MessageID.String(),
+		"outbound_provider_id", res.ProviderMessageID,
+		"duration_ms", time.Since(started).Milliseconds(),
+	)
+}
+
+func (s *Sink) executeReply(
+	ctx context.Context,
+	log *slog.Logger,
+	conv *ConversationInfo,
+	clientID string,
+	decision assistantDecision,
+	started time.Time,
+) {
+	if strings.TrimSpace(decision.ReplyText) == "" {
+		log.Warn("AI assistant produced an empty reply; skipping send",
+			"event", "assistant.reply.empty",
+			"duration_ms", time.Since(started).Milliseconds(),
+		)
+		return
+	}
+
+	productUUIDs := make([]uuid.UUID, 0, len(decision.ProductIDs))
+	for _, rawID := range decision.ProductIDs {
+		if id, err := uuid.Parse(rawID); err == nil && id != uuid.Nil {
+			productUUIDs = append(productUUIDs, id)
+		}
+	}
+
+	res, err := s.store.SendAssistantReply(ctx, ReplyRequest{
+		BusinessID:     conv.BusinessID,
+		ConversationID: conv.ID,
+		ClientID:       clientID,
+		Text:           decision.ReplyText,
+		ProductIDs:     productUUIDs,
+	})
+	if err != nil {
+		log.Error("AI assistant reply dispatch failed",
+			"event", "assistant.reply.failed",
+			"error", observability.RedactText(err.Error()),
+			"duration_ms", time.Since(started).Milliseconds(),
+		)
+		return
+	}
+
+	log.Info("AI assistant reply sent",
+		"event", "assistant.reply.completed",
+		"reply_message_id", res.MessageID.String(),
+		"outbound_provider_id", res.ProviderMessageID,
+		"product_cards_sent", res.ProductCardsSent,
+		"duration_ms", time.Since(started).Milliseconds(),
+	)
+}
+
+// sendReply persists and dispatches a server-composed message. Cart and
+// checkout replies never pass through the model's wording because only the
+// server may state prices, totals, bank details or payment links.
+func (s *Sink) sendReply(
+	ctx context.Context,
+	log *slog.Logger,
+	conv *ConversationInfo,
+	clientID string,
+	text string,
+	started time.Time,
+) {
+	if strings.TrimSpace(text) == "" {
+		log.Warn("AI assistant produced an empty reply; skipping send",
+			"event", "assistant.reply.empty",
+			"duration_ms", time.Since(started).Milliseconds(),
+		)
+		return
+	}
+	res, err := s.store.SendAssistantReply(ctx, ReplyRequest{
+		BusinessID:     conv.BusinessID,
+		ConversationID: conv.ID,
+		ClientID:       clientID,
+		Text:           text,
+	})
+	if err != nil {
+		log.Error("AI assistant reply dispatch failed",
+			"event", "assistant.reply.failed",
+			"error", observability.RedactText(err.Error()),
+			"duration_ms", time.Since(started).Milliseconds(),
+		)
+		return
+	}
+	log.Info("AI assistant reply sent",
+		"event", "assistant.reply.completed",
+		"reply_message_id", res.MessageID.String(),
+		"outbound_provider_id", res.ProviderMessageID,
+		"duration_ms", time.Since(started).Milliseconds(),
+	)
+}
+
+func paymentReceiptAcknowledgement(draft DraftOrder) string {
+	if draft.OrderNumber != "" {
+		return "Thanks - I've received your payment receipt for order " + draft.OrderNumber +
+			". Our team will confirm it and update your order shortly."
+	}
+	return "Thanks - I've received your payment receipt. Our team will confirm it and update your order shortly."
+}
+
+func paymentReceiptHandoverReason(draft DraftOrder) string {
+	if draft.OrderNumber != "" {
+		return "Customer sent bank transfer payment receipt for order " + draft.OrderNumber
+	}
+	return "Customer sent bank transfer payment receipt"
+}
+
+// processPaidOrder posts the server-composed payment confirmation (and creates
+// the delivery when an address was captured) without calling the model.
+func (s *Sink) processPaidOrder(ctx context.Context, workerID int, job replyJob) {
+	started := time.Now()
+	log := observability.FromContext(ctx).With(
+		"service", "assistant",
+		"worker_id", fmt.Sprintf("assistant-%d", workerID),
+		"business_id", job.businessID.String(),
+		"order_id", job.orderID.String(),
+	)
+
+	runCtx, cancel := context.WithTimeout(ctx, s.cfg.RequestTimeout)
+	defer cancel()
+
+	if err := s.store.ConfirmPaidOrder(runCtx, job.businessID, job.orderID); err != nil {
+		log.Error("AI assistant could not confirm a paid order",
+			"event", "assistant.order_paid.failed",
+			"error", observability.RedactText(err.Error()),
+			"duration_ms", time.Since(started).Milliseconds(),
+		)
+		return
+	}
+	log.Info("AI assistant confirmed a paid order",
+		"event", "assistant.order_paid.completed",
+		"duration_ms", time.Since(started).Milliseconds(),
+	)
+}
+
+func buildAssistantClientID(job replyJob) string {
+	if job.providerMessageID != "" {
+		return "assistant:" + job.providerMessageID
+	}
+	if job.eventID != "" {
+		return "assistant:event:" + job.eventID
+	}
+	return ""
+}
+
+// isSupersededByNewerTurn checks if a merchant/assistant already replied after
+// this inbound message, or if the customer sent a newer message right after it
+// (so the worker handles the latest burst turn with full context instead of
+// replying twice).
+func isSupersededByNewerTurn(history []ChatMessage, providerMessageID string) (bool, string) {
+	if providerMessageID == "" || len(history) == 0 {
+		return false, ""
+	}
+	targetIdx := -1
+	for i, msg := range history {
+		if msg.ProviderMessageID == providerMessageID {
+			targetIdx = i
+			break
+		}
+	}
+	if targetIdx == -1 {
+		return false, ""
+	}
+	for _, later := range history[targetIdx+1:] {
+		if later.SenderRole == "you" || later.SenderRole == "assistant" {
+			return true, "already_replied_after_message"
+		}
+		if later.SenderRole == "customer" && later.ProviderMessageID != "" && later.ProviderMessageID != providerMessageID {
+			return true, "newer_customer_message_present"
+		}
+	}
+	return false, ""
+}

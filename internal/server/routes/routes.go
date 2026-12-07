@@ -27,6 +27,7 @@ import (
 	cataloguerepository "github.com/kuipid01/bizup/internal/modules/catalogue/repository"
 	catalogueservice "github.com/kuipid01/bizup/internal/modules/catalogue/service"
 	"github.com/kuipid01/bizup/internal/modules/conversations"
+	"github.com/kuipid01/bizup/internal/modules/conversations/assistant"
 	"github.com/kuipid01/bizup/internal/modules/customers"
 	"github.com/kuipid01/bizup/internal/modules/deliveries"
 	"github.com/kuipid01/bizup/internal/modules/emailstudio"
@@ -167,6 +168,8 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 		logger.Warn("delivery media is using local disk", "directory", deliveryMediaDir, "reason", "provider credentials are not configured")
 	}
 	var draftProvider ai.Provider = ai.Unavailable{}
+	aiProviderName := ""
+	aiModelName := ""
 	useOpenAI := cfg.AIProvider == "openai" || (cfg.AIProvider == "" && cfg.OpenAIAPIKey != "")
 	if useOpenAI && cfg.OpenAIAPIKey != "" {
 		openai, err := ai.NewOpenAI(ai.OpenAIConfig{APIKey: cfg.OpenAIAPIKey, Model: cfg.OpenAIModel, BaseURL: cfg.OpenAIBaseURL})
@@ -174,6 +177,8 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 			return fmt.Errorf("configure OpenAI: %w", err)
 		}
 		draftProvider = openai
+		aiProviderName = "openai"
+		aiModelName = cfg.OpenAIModel
 		logger.Info("AI product draft provider configured", "provider", "openai", "model", cfg.OpenAIModel)
 	} else if cfg.GeminiAPIKey != "" {
 		gemini, err := ai.NewGemini(ai.GeminiConfig{
@@ -185,6 +190,8 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 			return fmt.Errorf("configure Gemini: %w", err)
 		}
 		draftProvider = gemini
+		aiProviderName = "gemini"
+		aiModelName = cfg.GeminiModel
 		logger.Info("AI product draft provider configured", "provider", "gemini", "model", cfg.GeminiModel)
 	} else {
 		logger.Info("AI product draft provider disabled", "reason", "no GEMINI_API_KEY or OPENAI_API_KEY is set")
@@ -218,7 +225,8 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 	cataloguehandler.RegisterRoutes(protectedCatalogue, catalogue)
 	importhandler.RegisterRoutes(protectedCatalogue, imports)
 
-	pricing := pricinghandler.New(pricingservice.New(pricingrepository.New(db)))
+	pricingService := pricingservice.New(pricingrepository.New(db))
+	pricing := pricinghandler.New(pricingService)
 	pricinghandler.RegisterRoutes(protectedCatalogue, pricing)
 
 	customerRepo := customers.NewCustomerRepository(db)
@@ -452,16 +460,24 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 		return user.Email, nil
 	})
 	emailstudio.RegisterRoutes(protectedCatalogue, emailstudio.NewHandler(emailStudio))
-	// Email automations ride the existing outbox dispatcher; they never add a
-	// second consumer that could compete for the same event.
+	// Email automations and the AI conversation assistant both ride the existing
+	// outbox dispatcher instead of adding competing DB pollers.
 	workflowService.SetEventObserver(emailStudio.HandleEvent)
+	assistantSink := assistant.NewSink(
+		conversationService.AssistantStore(),
+		draftProvider,
+		billingService,
+		logger.With("module", "assistant"),
+	)
+	workflowService.AddEventObserver(assistantSink.HandleEvent)
 	orderService.SetLogger(logger.With("module", "orders"))
 	orderService.SetEventSink(workflowService)
 	dispatcherCtx, stopDispatcher := context.WithCancel(context.Background())
 	workflowService.StartDispatcher(dispatcherCtx, 2*time.Second)
-	// Email delivery runs on its own workers: a slow provider cannot hold up
-	// the workflow dispatcher that produced the event.
+	// Email delivery and AI assistant replies run on their own workers so slow
+	// external providers cannot hold up the workflow dispatcher.
 	emailStudio.Start(dispatcherCtx)
+	assistantSink.Start(dispatcherCtx)
 	app.Hooks().OnPreShutdown(func() error {
 		stopDispatcher()
 		return nil
@@ -475,6 +491,15 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 		_, err := orderService.MarkPaidByReference(ctx, businessID, reference)
 		return err
 	})
+	// The AI assistant turns a conversation cart into a real WhatsApp order,
+	// prices delivery from the store's zones, sends the Mapbox address page and
+	// then bank transfer or PayConnect instructions using the same services as
+	// the API. All of them are resolved lazily per assistant job.
+	conversationService.SetAssistantCheckout(orderService, automationsService, deliveryService)
+	conversationService.SetCustomerAddresses(customerService)
+	// Discounts go through the same policy engine the dashboard configures, so
+	// the assistant can only concede what the store allows.
+	conversationService.SetPricing(conversations.NewPricingGateway(pricingService))
 	automationsHandler := automations.NewHandler(automationsService)
 	automations.RegisterRoutes(protectedCatalogue, automationsHandler)
 	automations.RegisterPublicRoutes(api, automationsHandler)
@@ -513,9 +538,21 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 	}
 	whatsappService.SetInboundHook(ingestInboundWhatsApp)
 	if !strings.EqualFold(cfg.Environment, "production") {
-		registerDevWhatsAppInbound(app, ingestInboundWhatsApp, func(ctx context.Context) (int, error) {
+		processPending := func(ctx context.Context) (int, error) {
 			return workflowService.ProcessPendingEvents(ctx, 25)
-		}, logger)
+		}
+		registerDevWhatsAppInbound(app, ingestInboundWhatsApp, processPending, logger)
+		registerDevWhatsAppSandbox(app, devWhatsAppSandboxDeps{
+			db:            db,
+			conversations: conversationService,
+			ingest:        ingestInboundWhatsApp,
+			process:       processPending,
+			drain:         assistantSink.Drain,
+			aiAvailable:   assistantSink.Available(),
+			aiProvider:    aiProviderName,
+			aiModel:       aiModelName,
+			logger:        logger,
+		})
 	}
 
 	userHandler := userhandler.New(userservice.New(users))

@@ -126,6 +126,15 @@ func (service *Service) Register(
 		return nil, Tokens{}, fmt.Errorf("check registration email: %w", err)
 	}
 	if existing != nil {
+		// A Google-created account has no password. Point the person at the
+		// channel that actually works instead of a generic "already registered".
+		if existing.GoogleSubject != nil && existing.PasswordHash == nil {
+			return nil, Tokens{}, apperrors.WithCode(
+				apperrors.Conflict(fmt.Errorf("email is registered with Google")),
+				"google_account_exists",
+				"This email already signs in with Google. Continue with Google instead.",
+			)
+		}
 		// An invited placeholder has no password and no Google link. Setting a
 		// password here is the claim flow for someone who starts from the
 		// normal sign-up page instead of the invitation link.
@@ -173,8 +182,23 @@ func (service *Service) Login(
 		}
 		return nil, Tokens{}, fmt.Errorf("find login account: %w", err)
 	}
-	if user.PasswordHash == nil ||
-		bcrypt.CompareHashAndPassword([]byte(*user.PasswordHash), []byte(password)) != nil {
+	// A Google-created account has no password to compare. Saying "wrong
+	// credentials" here hides the only working path, so name it: continue with
+	// Google, or use the reset flow to add a password and get both channels.
+	if user.PasswordHash == nil {
+		if user.GoogleSubject != nil {
+			message := "This account uses Google sign-in. Continue with Google, or reset your password to add one."
+			return nil, Tokens{}, apperrors.WithCode(
+				apperrors.UnauthenticatedWithPublicMessage(
+					fmt.Errorf("account uses Google sign-in"), message,
+				),
+				"google_sign_in_required",
+				message,
+			)
+		}
+		return nil, Tokens{}, invalidCredentials()
+	}
+	if bcrypt.CompareHashAndPassword([]byte(*user.PasswordHash), []byte(password)) != nil {
 		return nil, Tokens{}, invalidCredentials()
 	}
 	if user.EmailVerifiedAt == nil {

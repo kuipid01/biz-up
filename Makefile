@@ -1,6 +1,6 @@
 AIR ?= air
 
-.PHONY: run dev install-air install-goose build test db-up db-reset migrate migrate-down migrate-status migrate-validate
+.PHONY: run dev install-air install-goose build test db-up db-reset migrate migrate-down migrate-status migrate-validate seed
 
 run: ## Run the API once
 	go run ./cmd/api
@@ -37,3 +37,6 @@ migrate-status: ## Show Goose migration status
 
 migrate-validate: ## Validate Goose migration files
 	goose -dir migrations/sql validate
+
+seed: ## Seed a merchant store with products, variants, customers, and orders
+	go run ./cmd/seed -email kuipid01@gmail.com

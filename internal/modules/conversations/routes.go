@@ -40,6 +40,12 @@ func RegisterPublicRoutes(api fiber.Router, handler *Handler) {
 	chat.Post("/logout", middleware.RateLimit(30, time.Minute), handler.LogoutChatSession)
 	chat.Get("/events", middleware.RateLimit(60, time.Minute), handler.ChatEvents)
 
+	// Secure order page used by the assistant for delivery capture and payment.
+	chat.Get("/checkout", middleware.RateLimit(120, time.Minute), handler.DeliveryCheckoutView)
+	chat.Post("/checkout/quote", middleware.RateLimit(120, time.Minute), handler.DeliveryQuote)
+	chat.Post("/checkout/address", middleware.RateLimit(30, time.Minute), handler.SaveDeliveryAddress)
+	chat.Post("/checkout/pay", middleware.RateLimit(20, time.Minute), handler.DeliveryCheckout)
+
 	store := api.Group("/public/store")
 	store.Get("/:businessId", handler.PublicStore)
 	store.Get("/:businessId/products/:productId", handler.PublicProduct)

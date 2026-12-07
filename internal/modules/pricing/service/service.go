@@ -45,6 +45,20 @@ func NewWithClock(repository Repository, now func() time.Time) *Service {
 	return &Service{repository: repository, now: now}
 }
 
+// Quote resolves the effective price and permitted negotiation range for one
+// variant without persisting an offer. It is the read used by the conversation
+// assistant to tell the customer what room the store allows.
+func (service *Service) Quote(ctx context.Context, businessID, customerID, variantID uuid.UUID) (Quote, error) {
+	if businessID == uuid.Nil || customerID == uuid.Nil || variantID == uuid.Nil {
+		return Quote{}, apperrors.Invalid(fmt.Errorf("business, customer, and variant IDs are required"))
+	}
+	policies, err := service.repository.LoadPolicyContext(ctx, businessID, customerID, variantID, service.now())
+	if err != nil {
+		return Quote{}, err
+	}
+	return ResolveEffectivePrice(policies)
+}
+
 // CreateValidatedOffer resolves current policies, checks a proposed amount
 // using exact integer arithmetic, and persists the offer plus its audit entry.
 func (service *Service) CreateValidatedOffer(

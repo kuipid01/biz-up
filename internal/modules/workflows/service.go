@@ -34,16 +34,29 @@ type Service struct {
 	// webhook URLs are derived from it.
 	publicBaseURL string
 
-	// eventObserver sees every processed outbox event exactly once. Email
-	// Studio subscribes to it so email automations share this dispatcher
-	// instead of adding a second consumer that could race it.
-	eventObserver func(ctx context.Context, businessID uuid.UUID, eventType string, data map[string]any)
+	// eventObservers see every processed outbox event once. Email Studio and
+	// the AI conversation assistant subscribe here so they share the workflow
+	// outbox instead of adding competing DB pollers.
+	eventObservers []func(ctx context.Context, businessID uuid.UUID, eventType string, data map[string]any)
 }
 
-// SetEventObserver registers a side consumer that observes processed events.
-// It must not block: it is called inside the dispatcher loop.
+// SetEventObserver replaces registered side consumers with a single observer.
+// Observers must not block: they run inside the dispatcher loop.
 func (s *Service) SetEventObserver(observer func(ctx context.Context, businessID uuid.UUID, eventType string, data map[string]any)) {
-	s.eventObserver = observer
+	if observer == nil {
+		s.eventObservers = nil
+		return
+	}
+	s.eventObservers = []func(ctx context.Context, businessID uuid.UUID, eventType string, data map[string]any){observer}
+}
+
+// AddEventObserver appends a non-blocking side consumer that observes
+// processed outbox events alongside existing observers.
+func (s *Service) AddEventObserver(observer func(ctx context.Context, businessID uuid.UUID, eventType string, data map[string]any)) {
+	if observer == nil {
+		return
+	}
+	s.eventObservers = append(s.eventObservers, observer)
 }
 
 // SetExecutionUsageHook lets billing charge one successful execution per
@@ -944,9 +957,6 @@ func (s *Service) processEvent(ctx context.Context, event *Event) (eventOutcome,
 			execCtx["customer_phone"] = from
 		}
 	}
-	if s.eventObserver != nil {
-		s.eventObserver(ctx, event.BusinessID, event.EventType, execCtx)
-	}
 	raw, _ := json.Marshal(execCtx)
 	traceID := event.TraceID
 	if traceID == "" {
@@ -1011,7 +1021,19 @@ func (s *Service) processEvent(ctx context.Context, event *Event) (eventOutcome,
 			outcome.Duration = time.Since(started)
 			outcome.Status = eventStatusFailed
 			outcome.Err = err
-			logEventCompleted(log, &outcome)
+			if len(s.eventObservers) > 0 {
+		// Pass workflow match stats so downstream sinks (e.g. AI assistant)
+		// know whether an explicit automation workflow already handled this event.
+		observerCtx := make(map[string]any, len(execCtx)+1)
+		for k, v := range execCtx {
+			observerCtx[k] = v
+		}
+		observerCtx["workflows_matched"] = outcome.WorkflowsMatched
+		for _, observer := range s.eventObservers {
+			observer(ctx, event.BusinessID, event.EventType, observerCtx)
+		}
+	}
+	logEventCompleted(log, &outcome)
 			return outcome, err
 		}
 		if !created {
@@ -1054,6 +1076,18 @@ func (s *Service) processEvent(ctx context.Context, event *Event) (eventOutcome,
 		outcome.Status = eventStatusDuplicate
 	default:
 		outcome.Status = eventStatusProcessed
+	}
+	if len(s.eventObservers) > 0 {
+		// Pass workflow match stats so downstream sinks (e.g. AI assistant)
+		// know whether an explicit automation workflow already handled this event.
+		observerCtx := make(map[string]any, len(execCtx)+1)
+		for k, v := range execCtx {
+			observerCtx[k] = v
+		}
+		observerCtx["workflows_matched"] = outcome.WorkflowsMatched
+		for _, observer := range s.eventObservers {
+			observer(ctx, event.BusinessID, event.EventType, observerCtx)
+		}
 	}
 	logEventCompleted(log, &outcome)
 

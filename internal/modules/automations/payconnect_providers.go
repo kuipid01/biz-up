@@ -42,6 +42,13 @@ func (e *payconnectAPIError) Error() string {
 }
 
 func payConnectRequest(ctx context.Context, baseURL, apiKey, method, path string, body, out any) error {
+	return payConnectRequestWithIdempotency(ctx, baseURL, apiKey, method, path, body, out, "")
+}
+
+// payConnectRequestWithIdempotency is payConnectRequest plus an Idempotency-Key
+// header, which PayConnect replays instead of charging twice when a retry has
+// the same body.
+func payConnectRequestWithIdempotency(ctx context.Context, baseURL, apiKey, method, path string, body, out any, idempotencyKey string) error {
 	var payload io.Reader
 	if body != nil {
 		encoded, err := json.Marshal(body)
@@ -58,6 +65,9 @@ func payConnectRequest(ctx context.Context, baseURL, apiKey, method, path string
 	req.Header.Set("Accept", "application/json")
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
+	}
+	if key := strings.TrimSpace(idempotencyKey); key != "" {
+		req.Header.Set("Idempotency-Key", key)
 	}
 	client := &http.Client{Timeout: 15 * time.Second}
 	resp, err := client.Do(req)
