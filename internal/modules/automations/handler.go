@@ -167,6 +167,69 @@ func (h *Handler) UpsertPaymentConfig(c fiber.Ctx) error {
 	return c.JSON(cfg)
 }
 
+func (h *Handler) ListBankAccounts(c fiber.Ctx) error {
+	businessID, err := parseBusinessID(c)
+	if err != nil {
+		return err
+	}
+	accounts, err := h.service.ListBankAccounts(c.Context(), businessID)
+	if err != nil {
+		return mapError(err)
+	}
+	return c.JSON(fiber.Map{"accounts": accounts})
+}
+
+func (h *Handler) CreateBankAccount(c fiber.Ctx) error {
+	businessID, err := parseBusinessID(c)
+	if err != nil {
+		return err
+	}
+	var input CreateBankAccountInput
+	if err := c.Bind().JSON(&input); err != nil {
+		return fiber.NewError(http.StatusBadRequest, "invalid request body")
+	}
+	account, err := h.service.CreateBankAccount(c.Context(), businessID, input)
+	if err != nil {
+		return mapError(err)
+	}
+	return c.Status(http.StatusCreated).JSON(account)
+}
+
+func (h *Handler) UpdateBankAccount(c fiber.Ctx) error {
+	businessID, err := parseBusinessID(c)
+	if err != nil {
+		return err
+	}
+	accountID, err := uuid.Parse(c.Params("accountID"))
+	if err != nil {
+		return fiber.NewError(http.StatusBadRequest, "invalid bank account ID")
+	}
+	var input UpdateBankAccountInput
+	if err := c.Bind().JSON(&input); err != nil {
+		return fiber.NewError(http.StatusBadRequest, "invalid request body")
+	}
+	account, err := h.service.UpdateBankAccount(c.Context(), businessID, accountID, input)
+	if err != nil {
+		return mapError(err)
+	}
+	return c.JSON(account)
+}
+
+func (h *Handler) DeleteBankAccount(c fiber.Ctx) error {
+	businessID, err := parseBusinessID(c)
+	if err != nil {
+		return err
+	}
+	accountID, err := uuid.Parse(c.Params("accountID"))
+	if err != nil {
+		return fiber.NewError(http.StatusBadRequest, "invalid bank account ID")
+	}
+	if err := h.service.DeleteBankAccount(c.Context(), businessID, accountID); err != nil {
+		return mapError(err)
+	}
+	return c.SendStatus(http.StatusNoContent)
+}
+
 func (h *Handler) ListBanks(c fiber.Ctx) error {
 	if _, err := parseBusinessID(c); err != nil {
 		return err

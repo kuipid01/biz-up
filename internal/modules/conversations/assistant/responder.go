@@ -16,8 +16,9 @@ import (
 // Actions whose text is sent to the customer as the model wrote it, so their
 // factual claims must be verified before dispatch.
 const (
-	replyAction             = "reply"
-	recommendProductsAction = "recommend_products"
+	replyAction                   = "reply"
+	recommendProductsAction       = "recommend_products"
+	recommendPaymentMethodsAction = "recommend_payment_methods"
 )
 
 const assistantSystemPrompt = `You are a helpful, concise WhatsApp shopping assistant for the merchant store described in the context.
@@ -30,15 +31,16 @@ Rules you MUST follow:
 5. Set action="handover_human" with a brief handover_reason whenever the customer asks for a refund, reports an issue or complaint, asks for bulk or wholesale pricing, asks for a discount the pricing context does not allow, explicitly asks for a human, wants an address change after dispatch, reports a failed delivery, or asks something the store data cannot answer.
 6. Keep reply_text natural, friendly, and formatted cleanly for WhatsApp (short paragraphs or compact bullets).
 7. To add, change or remove cart items, set action="update_cart" and return the COMPLETE desired cart in cart_edit.set_items, copying exact SKUs from the catalogue and integer quantities. Use cart_edit.remove_skus only for lines the customer removes by name, and cart_edit.clear only when they want everything removed. Never quote prices or totals for cart changes; the server appends the authoritative cart summary.
-8. When the customer wants to pay or finish the order, set action="start_checkout". If ORDER CONTEXT lists more than one payment method and the customer has not chosen one, omit checkout and ask which they prefer. If they name a method, set checkout.method to bank_transfer, payconnect or cod.
-9. Only offer payment methods listed in ORDER CONTEXT. Never invent bank details, payment links, order numbers, prices, shipping fees or discounts. A discounted price may only come from the negotiate action. Never write an amount, fee, discount percentage, payment status, order status or delivery status that is not shown in ORDER CONTEXT or DELIVERY CONTEXT; if it is not there, ask a short clarifying question or hand over. The server refuses any reply with an unbacked claim and passes the customer to the owner.
-10. Never claim an order is paid or a transfer has been confirmed unless ORDER CONTEXT says the payment status is paid.
-11. DELIVERY CONTEXT is authoritative. Never invent delivery fees, riders, ETAs or tracking numbers, and never promise a delivery date that is not there.
-12. When delivery is required and no address is stored, call start_checkout; the server returns the secure address page link. Send that link exactly as given.
-13. When DELIVERY CONTEXT shows an address awaiting confirmation and the customer agrees to it, call start_checkout. If they want a different address, send the address page link from the order context.
-14. When the customer asks where their order is, answer from the delivery status, rider details and tracking link in DELIVERY CONTEXT — a plain "it has shipped" style answer is fine there. If DELIVERY CONTEXT has no status or tracking for the order they mean, say you are checking and hand over; never guess. Hand over for address changes after dispatch, failed deliveries or refunds.
-15. When the customer asks for a lower price on an item already in the cart, check PRICING CONTEXT. If that SKU has negotiation_enabled and room above the lowest allowed price, set action="negotiate" with negotiate.sku and negotiate.amount_minor (your proposed unit price in minor units). Never write the discounted amount in reply_text; the server sends the validated price.
-16. Only negotiate a line that is already in the cart. If the customer wants a discount on something not in the cart, add it with update_cart first. Never negotiate when PRICING CONTEXT marks the line as requiring review or as fixed price.`
+8. When the customer asks which payment methods the store accepts, set action="recommend_payment_methods". When they specifically ask for the store's bank accounts, set action="recommend_bank_accounts". The server composes the response from authoritative payment settings; do not write bank details or COD terms yourself.
+9. When the customer wants to pay or finish the order, set action="start_checkout". If ORDER CONTEXT lists more than one payment method and the customer has not chosen one, omit checkout and ask which they prefer. If they name a method, set checkout.method to bank_transfer, payconnect or cod. If they choose one of the listed transfer accounts, include its exact bank_account_id from ORDER CONTEXT. For COD, the server first shows the store's exact terms and asks for agreement. Do not imply an order exists before the server creates it. If COD confirmation is pending in ORDER CONTEXT, only start COD checkout after the customer clearly agrees to those terms.
+10. Only offer payment methods listed in ORDER CONTEXT. Never invent bank details, payment links, order numbers, prices, shipping fees or discounts. A discounted price may only come from the negotiate action. Never write an amount, fee, discount percentage, payment status, order status or delivery status that is not shown in ORDER CONTEXT or DELIVERY CONTEXT; if it is not there, ask a short clarifying question or hand over. The server refuses any reply with an unbacked claim and passes the customer to the owner.
+11. Never claim an order is paid or a transfer has been confirmed unless ORDER CONTEXT says the payment status is paid.
+12. DELIVERY CONTEXT is authoritative. Never invent delivery fees, riders, ETAs or tracking numbers, and never promise a delivery date that is not there.
+13. When delivery is required and no address is stored, call start_checkout; the server returns the secure address page link. Send that link exactly as given.
+14. When DELIVERY CONTEXT shows an address awaiting confirmation and the customer agrees to it, call start_checkout. If they want a different address, send the address page link from the order context.
+15. When the customer asks where their order is, answer from the delivery status, rider details and tracking link in DELIVERY CONTEXT — a plain "it has shipped" style answer is fine there. If DELIVERY CONTEXT has no status or tracking for the order they mean, say you are checking and hand over; never guess. Hand over for address changes after dispatch, failed deliveries or refunds.
+16. When the customer asks for a lower price on an item already in the cart, check PRICING CONTEXT. If that SKU has negotiation_enabled and room above the lowest allowed price, set action="negotiate" with negotiate.sku and negotiate.amount_minor (your proposed unit price in minor units). Never write the discounted amount in reply_text; the server sends the validated price.
+17. Only negotiate a line that is already in the cart. If the customer wants a discount on something not in the cart, add it with update_cart first. Never negotiate when PRICING CONTEXT marks the line as requiring review or as fixed price.`
 
 // generateDecision runs Stage 2 structured AI generation against the grounded
 // store context and validates any returned product IDs against matchedProducts.
@@ -111,6 +113,7 @@ func (s *Sink) generateDecision(
 	log.Info("AI assistant received model decision",
 		"event", "assistant.ai.request.completed",
 		"action", decision.Action,
+		"decision", decision,
 		"recommended_products", len(decision.ProductIDs),
 		"provider", response.Provider,
 		"model", response.Model,
@@ -157,6 +160,14 @@ func buildReplyPrompt(
 	b.WriteString(fmt.Sprintf("- Currency: %s\n", defaultCurrency(business.Currency)))
 	if conv != nil && conv.CustomerName != "" {
 		b.WriteString(fmt.Sprintf("- Customer Name: %s\n", conv.CustomerName))
+	}
+	if len(business.PaymentMethods) > 0 {
+		b.WriteString("- Configured payment methods:\n")
+		for _, method := range business.PaymentMethods {
+			if method.Enabled {
+				fmt.Fprintf(&b, "  - %s (%s): %s\n", method.Name, method.Type, method.Description)
+			}
+		}
 	}
 
 	writeOrderContext(&b, orderCtx, defaultCurrency(business.Currency))
@@ -219,7 +230,7 @@ func decisionSchema() map[string]any {
 		"properties": map[string]any{
 			"action": map[string]any{
 				"type": "string",
-				"enum": []string{"reply", "recommend_products", "update_cart", "negotiate", "start_checkout", "handover_human"},
+				"enum": []string{"reply", "recommend_products", "recommend_payment_methods", "recommend_bank_accounts", "update_cart", "negotiate", "start_checkout", "handover_human"},
 			},
 			"reply_text": map[string]any{"type": "string"},
 			"product_ids": map[string]any{
@@ -255,6 +266,7 @@ func decisionSchema() map[string]any {
 						"type": "string",
 						"enum": []string{"bank_transfer", "payconnect", "cod"},
 					},
+					"bank_account_id": map[string]any{"type": "string"},
 				},
 			},
 			"negotiate": map[string]any{
@@ -284,6 +296,10 @@ func normalizeAction(action string) string {
 	switch strings.ToLower(strings.TrimSpace(action)) {
 	case "recommend_products":
 		return "recommend_products"
+	case "recommend_payment_methods":
+		return recommendPaymentMethodsAction
+	case "recommend_bank_accounts":
+		return "recommend_bank_accounts"
 	case "handover_human":
 		return "handover_human"
 	case "update_cart", "edit_cart", "cart_update":
@@ -306,9 +322,12 @@ func normalizeCheckoutIntent(intent *checkoutIntent) *checkoutIntent {
 	}
 	method := NormalizeCheckoutMethod(intent.Method)
 	if method == "" {
-		return &checkoutIntent{}
+		return &checkoutIntent{BankAccountID: strings.TrimSpace(intent.BankAccountID)}
 	}
-	return &checkoutIntent{Method: method}
+	return &checkoutIntent{
+		Method:        method,
+		BankAccountID: strings.TrimSpace(intent.BankAccountID),
+	}
 }
 
 // normalizeNegotiateIntent drops a negotiated line the model did not name, and
@@ -423,6 +442,40 @@ func writeOrderContext(b *strings.Builder, orderCtx *OrderContext, currency stri
 		b.WriteString("- Payment methods: none configured (checkout requires a human)\n")
 	} else {
 		b.WriteString("- Payment methods: " + strings.Join(methods, ", ") + "\n")
+	}
+	if orderCtx != nil && orderCtx.Payment.BankTransfer {
+		b.WriteString("- Transfer accounts:\n")
+		for _, bank := range orderCtx.Payment.BankAccounts {
+			fmt.Fprintf(b, "  - ID %s | %s | account name %s | account number %s",
+				bank.ID, bank.BankName, bank.AccountName, bank.AccountNumber)
+			if bank.IsDefault {
+				b.WriteString(" | default")
+			}
+			b.WriteString("\n")
+		}
+	}
+	if orderCtx != nil && orderCtx.Payment.COD {
+		policy := orderCtx.Payment.CODPolicy
+		b.WriteString("- Cash-on-delivery rules:\n")
+		if policy.MaxAmountMinor > 0 {
+			fmt.Fprintf(b, "  - Maximum order value: %s\n", formatMinorCurrency(policy.MaxAmountMinor, currency))
+		}
+		if policy.RequireDeposit {
+			if policy.DepositPercent > 0 {
+				fmt.Fprintf(b, "  - An upfront deposit of %d%% is required before dispatch.\n", policy.DepositPercent)
+			} else {
+				b.WriteString("  - An upfront deposit is required before dispatch.\n")
+			}
+		}
+		if len(policy.AllowedZones) > 0 {
+			b.WriteString("  - Allowed delivery zones: " + strings.Join(policy.AllowedZones, ", ") + "\n")
+		}
+		if policy.RestrictRepeatCancel {
+			b.WriteString("  - COD may be unavailable to customers with a previous cancelled order.\n")
+		}
+		if orderCtx.Draft.CODConfirmationPending {
+			b.WriteString("- COD terms are awaiting the customer's explicit agreement; no order has been created for COD yet.\n")
+		}
 	}
 
 	if orderCtx != nil && orderCtx.Draft.AwaitingReceipt {

@@ -46,30 +46,140 @@ func (p payconnectPaymentLinkPayload) hostedURL() string {
 // now: bank transfer needs complete account details, PayConnect needs a
 // connected account, and COD follows the store's own toggle.
 func (s *Service) GetPaymentOptions(ctx context.Context, businessID uuid.UUID) (*assistant.PaymentOptions, error) {
-	cfg, err := s.repo.GetPaymentConfig(ctx, businessID)
+	settings, err := s.repo.GetPaymentSettings(ctx, businessID)
 	if err != nil {
 		return nil, err
 	}
 	options := &assistant.PaymentOptions{}
-	if cfg == nil {
+	if settings == nil {
 		return options, nil
 	}
 
-	methods := paymentMethodsFromJSON(cfg.EnabledMethods)
-	bank := bankDetailsFromJSON(cfg.BankDetails)
-	if methods["bank_transfer"] && bank.Complete() {
-		options.BankTransfer = true
-		options.Bank = bank
+	methods := paymentMethodsFromJSON(settings.EnabledMethods)
+	accounts, err := s.repo.ListBankAccounts(ctx, businessID)
+	if err != nil {
+		return nil, err
 	}
-	if cfg.PayConnectConnected &&
-		strings.TrimSpace(cfg.PayConnectAPIKey) != "" &&
-		strings.TrimSpace(cfg.PayConnectBaseURL) != "" {
+	for _, account := range accounts {
+		bank := assistant.BankDetails{
+			ID:            account.ID.String(),
+			BankName:      account.BankName,
+			BankCode:      account.BankCode,
+			AccountNumber: account.AccountNumber,
+			AccountName:   account.AccountName,
+			IsDefault:     account.IsDefault,
+		}
+		if !bank.Complete() {
+			continue
+		}
+		options.BankAccounts = append(options.BankAccounts, bank)
+		if account.IsDefault {
+			options.Bank = bank
+		}
+	}
+	if methods["bank_transfer"] && len(options.BankAccounts) > 0 {
+		options.BankTransfer = true
+		if !options.Bank.Complete() {
+			options.Bank = options.BankAccounts[0]
+		}
+	}
+	connection, err := s.repo.GetPayConnectConnection(ctx, businessID)
+	if err != nil {
+		return nil, err
+	}
+	if connection != nil && connection.Connected &&
+		strings.TrimSpace(connection.APIKey) != "" &&
+		strings.TrimSpace(connection.BaseURL) != "" {
 		options.PayConnect = true
 	}
-	if cfg.CODEnabled || methods["cod"] {
+	if settings.CODEnabled || methods["cod"] {
 		options.COD = true
+		options.CODPolicy, err = codPolicyFromJSON(settings.CODRules)
+		if err != nil {
+			return nil, err
+		}
+		zones, err := s.repo.ListShippingZones(ctx, businessID)
+		if err != nil {
+			return nil, err
+		}
+		zoneNames := make(map[string]string, len(zones))
+		for _, zone := range zones {
+			zoneNames[zone.ID.String()] = zone.Name
+		}
+		for _, zoneID := range options.CODPolicy.AllowedZoneIDs {
+			if name := zoneNames[zoneID]; name != "" {
+				options.CODPolicy.AllowedZones = append(options.CODPolicy.AllowedZones, name)
+			}
+		}
 	}
 	return options, nil
+}
+
+func (s *Service) ValidateCOD(ctx context.Context, businessID, customerID uuid.UUID, totalMinor int64, zoneID string) (*assistant.CODEligibility, error) {
+	options, err := s.GetPaymentOptions(ctx, businessID)
+	if err != nil {
+		return nil, err
+	}
+	if !options.COD {
+		return &assistant.CODEligibility{Reason: "Cash on delivery is not enabled for this store."}, nil
+	}
+	hasCancelled := false
+	if options.CODPolicy.RestrictRepeatCancel && customerID != uuid.Nil {
+		hasCancelled, err = s.repo.HasCancelledOrders(ctx, businessID, customerID)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if reason := codPolicyFailure(options.CODPolicy, totalMinor, zoneID, customerID, hasCancelled); reason != "" {
+		return &assistant.CODEligibility{Reason: reason}, nil
+	}
+	return &assistant.CODEligibility{Allowed: true}, nil
+}
+
+func codPolicyFailure(policy assistant.CODPolicy, totalMinor int64, zoneID string, customerID uuid.UUID, hasCancelled bool) string {
+	if policy.MaxAmountMinor > 0 && totalMinor > policy.MaxAmountMinor {
+		return "This order is above the store's cash-on-delivery limit."
+	}
+	if policy.RequireDeposit {
+		return "This store requires an upfront deposit for cash on delivery. The store owner needs to arrange it."
+	}
+	if len(policy.AllowedZoneIDs) > 0 {
+		allowed := false
+		for _, allowedID := range policy.AllowedZoneIDs {
+			if allowedID == zoneID && zoneID != "" {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			return "Cash on delivery is not available in this delivery zone."
+		}
+	}
+	if policy.RestrictRepeatCancel {
+		if customerID == uuid.Nil {
+			return "The store cannot verify cash-on-delivery eligibility for this customer."
+		}
+		if hasCancelled {
+			return "Cash on delivery is unavailable because this customer has a previous cancelled order."
+		}
+	}
+	return ""
+}
+
+func codPolicyFromJSON(raw models.JSONB) (assistant.CODPolicy, error) {
+	var policy assistant.CODPolicy
+	if len(raw) == 0 {
+		return policy, nil
+	}
+	if err := json.Unmarshal(raw, &policy); err != nil {
+		return assistant.CODPolicy{}, fmt.Errorf("decode cash-on-delivery rules: %w", err)
+	}
+	for _, zoneID := range policy.AllowedZoneIDs {
+		if strings.TrimSpace(zoneID) == "" {
+			return assistant.CODPolicy{}, fmt.Errorf("cash-on-delivery rules contain an empty delivery zone ID")
+		}
+	}
+	return policy, nil
 }
 
 // CreateStorePaymentLink asks PayConnect for a hosted checkout link for one
@@ -142,7 +252,7 @@ func (s *Service) ResolveDeliveryQuote(ctx context.Context, businessID uuid.UUID
 		return &assistant.DeliveryQuote{Required: false}, nil
 	}
 	zone := selectShippingZone(zones, country, state)
-	quote := &assistant.DeliveryQuote{Required: true, ZoneName: zone.Name}
+	quote := &assistant.DeliveryQuote{Required: true, ZoneName: zone.Name, ZoneID: zone.ID.String()}
 	if subtotalMinor <= 0 {
 		// The cart is still being built; the fee is quoted once it has items.
 		return quote, nil
@@ -220,29 +330,4 @@ func paymentMethodsFromJSON(raw models.JSONB) map[string]bool {
 		}
 	}
 	return methods
-}
-
-func bankDetailsFromJSON(raw models.JSONB) assistant.BankDetails {
-	if len(raw) == 0 {
-		return assistant.BankDetails{}
-	}
-	var values map[string]any
-	if err := json.Unmarshal(raw, &values); err != nil {
-		return assistant.BankDetails{}
-	}
-	pick := func(keys ...string) string {
-		for _, key := range keys {
-			if value, ok := values[key]; ok {
-				if text := strings.TrimSpace(fmt.Sprint(value)); text != "" {
-					return text
-				}
-			}
-		}
-		return ""
-	}
-	return assistant.BankDetails{
-		BankName:      pick("bank_name", "bankName", "bank"),
-		AccountNumber: pick("account_number", "accountNumber"),
-		AccountName:   pick("account_name", "accountName"),
-	}
 }

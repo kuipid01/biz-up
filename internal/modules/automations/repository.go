@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/google/uuid"
 	"gorm.io/gorm"
@@ -217,52 +218,207 @@ func (r *Repository) DeleteShippingRate(ctx context.Context, businessID, rateID 
 	return nil
 }
 
-// ─── Payment Config ──────────────────────────────────────────────────────────
+// ─── Payment Settings and Bank Accounts ──────────────────────────────────────
 
-func (r *Repository) GetPaymentConfig(ctx context.Context, businessID uuid.UUID) (*PaymentConfig, error) {
-	var cfg PaymentConfig
-	err := r.db.WithContext(ctx).
-		Where("business_id = ?", businessID).
-		First(&cfg).Error
+func (r *Repository) GetPaymentSettings(ctx context.Context, businessID uuid.UUID) (*PaymentSettings, error) {
+	var settings PaymentSettings
+	err := r.db.WithContext(ctx).Where("business_id = ?", businessID).First(&settings).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return nil, nil // Not an error — config may not exist yet
+		return nil, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("get payment config: %w", err)
+		return nil, fmt.Errorf("get payment settings: %w", err)
 	}
-	return &cfg, nil
+	return &settings, nil
 }
 
-func (r *Repository) UpsertPaymentConfig(ctx context.Context, businessID uuid.UUID, input UpsertPaymentConfigInput) (*PaymentConfig, error) {
-	methods, _ := json.Marshal(input.EnabledMethods)
-	bank, _ := json.Marshal(input.BankDetails)
-	codRules, _ := json.Marshal(input.CODRules)
-
-	cfg := PaymentConfig{
-		BusinessID:     businessID,
-		EnabledMethods: models.JSONB(methods),
-		BankDetails:    models.JSONB(bank),
-		CODEnabled:     input.CODEnabled,
-		CODRules:       models.JSONB(codRules),
-	}
-
-	err := r.db.WithContext(ctx).
-		Where(PaymentConfig{BusinessID: businessID}).
-		Assign(cfg).
-		FirstOrCreate(&cfg).Error
+func (r *Repository) UpsertPaymentSettings(ctx context.Context, businessID uuid.UUID, input UpsertPaymentConfigInput) (*PaymentSettings, error) {
+	methods, err := json.Marshal(input.EnabledMethods)
 	if err != nil {
-		return nil, fmt.Errorf("upsert payment config: %w", err)
+		return nil, fmt.Errorf("encode enabled payment methods: %w", err)
+	}
+	codRules, err := json.Marshal(input.CODRules)
+	if err != nil {
+		return nil, fmt.Errorf("encode COD rules: %w", err)
 	}
 
-	// Apply partial updates on existing record
-	r.db.WithContext(ctx).Model(&cfg).Updates(map[string]any{
-		"enabled_methods": models.JSONB(methods),
-		"bank_details":    models.JSONB(bank),
-		"cod_enabled":     input.CODEnabled,
-		"cod_rules":       models.JSONB(codRules),
+	var settings PaymentSettings
+	err = r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var createErr error
+		settings, createErr = ensurePaymentSettings(tx, businessID)
+		if createErr != nil {
+			return createErr
+		}
+		if err := tx.Model(&settings).Updates(map[string]any{
+			"enabled_methods": models.JSONB(methods),
+			"cod_enabled":     input.CODEnabled,
+			"cod_rules":       models.JSONB(codRules),
+		}).Error; err != nil {
+			return fmt.Errorf("update payment settings: %w", err)
+		}
+		settings.EnabledMethods = models.JSONB(methods)
+		settings.CODEnabled = input.CODEnabled
+		settings.CODRules = models.JSONB(codRules)
+		return nil
 	})
+	if err != nil {
+		return nil, fmt.Errorf("upsert payment settings: %w", err)
+	}
+	return &settings, nil
+}
 
-	return &cfg, nil
+func ensurePaymentSettings(tx *gorm.DB, businessID uuid.UUID) (PaymentSettings, error) {
+	settings := PaymentSettings{BusinessID: businessID}
+	if err := tx.Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "business_id"}},
+		DoNothing: true,
+	}).Create(&settings).Error; err != nil {
+		return PaymentSettings{}, fmt.Errorf("create payment settings: %w", err)
+	}
+	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+		Where("business_id = ?", businessID).First(&settings).Error; err != nil {
+		return PaymentSettings{}, fmt.Errorf("lock payment settings: %w", err)
+	}
+	return settings, nil
+}
+
+func (r *Repository) ListBankAccounts(ctx context.Context, businessID uuid.UUID) ([]BankAccount, error) {
+	var accounts []BankAccount
+	if err := r.db.WithContext(ctx).
+		Where("business_id = ?", businessID).
+		Order("is_default DESC, created_at ASC").
+		Find(&accounts).Error; err != nil {
+		return nil, fmt.Errorf("list bank accounts: %w", err)
+	}
+	return accounts, nil
+}
+
+func (r *Repository) CreateBankAccount(ctx context.Context, businessID uuid.UUID, input CreateBankAccountInput) (*BankAccount, error) {
+	account := BankAccount{
+		BusinessID:    businessID,
+		BankName:      strings.TrimSpace(input.BankName),
+		BankCode:      strings.TrimSpace(input.BankCode),
+		AccountNumber: strings.TrimSpace(input.AccountNumber),
+		AccountName:   strings.TrimSpace(input.AccountName),
+		IsDefault:     input.IsDefault,
+	}
+	if err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		settings, err := ensurePaymentSettings(tx, businessID)
+		if err != nil {
+			return err
+		}
+		var count int64
+		if err := tx.Model(&BankAccount{}).Where("payment_settings_id = ?", settings.ID).Count(&count).Error; err != nil {
+			return fmt.Errorf("count bank accounts: %w", err)
+		}
+		if count >= 3 {
+			return apperrors.Invalid(fmt.Errorf("a business can save at most three bank accounts"))
+		}
+		account.PaymentSettingsID = settings.ID
+		if count == 0 {
+			account.IsDefault = true
+		}
+		if account.IsDefault {
+			if err := tx.Model(&BankAccount{}).
+				Where("payment_settings_id = ?", settings.ID).
+				Update("is_default", false).Error; err != nil {
+				return fmt.Errorf("clear default bank account: %w", err)
+			}
+		}
+		return tx.Create(&account).Error
+	}); err != nil {
+		return nil, fmt.Errorf("create bank account: %w", err)
+	}
+	return &account, nil
+}
+
+func (r *Repository) UpdateBankAccount(ctx context.Context, businessID, accountID uuid.UUID, input UpdateBankAccountInput) (*BankAccount, error) {
+	var account BankAccount
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Where("id = ? AND business_id = ?", accountID, businessID).First(&account).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return apperrors.NotFound(fmt.Errorf("bank account not found"))
+			}
+			return fmt.Errorf("get bank account: %w", err)
+		}
+		if _, err := ensurePaymentSettings(tx, businessID); err != nil {
+			return err
+		}
+		updates := map[string]any{}
+		if input.BankName != nil {
+			updates["bank_name"] = strings.TrimSpace(*input.BankName)
+		}
+		if input.BankCode != nil {
+			updates["bank_code"] = strings.TrimSpace(*input.BankCode)
+		}
+		if input.AccountNumber != nil {
+			updates["account_number"] = strings.TrimSpace(*input.AccountNumber)
+		}
+		if input.AccountName != nil {
+			updates["account_name"] = strings.TrimSpace(*input.AccountName)
+		}
+		if input.IsDefault != nil {
+			updates["is_default"] = *input.IsDefault
+			if *input.IsDefault {
+				if err := tx.Model(&BankAccount{}).
+					Where("payment_settings_id = ? AND id != ?", account.PaymentSettingsID, account.ID).
+					Update("is_default", false).Error; err != nil {
+					return fmt.Errorf("clear default bank account: %w", err)
+				}
+			}
+		}
+		if err := tx.Model(&account).Updates(updates).Error; err != nil {
+			return fmt.Errorf("update bank account: %w", err)
+		}
+		return tx.First(&account, "id = ?", account.ID).Error
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &account, nil
+}
+
+func (r *Repository) DeleteBankAccount(ctx context.Context, businessID, accountID uuid.UUID) error {
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		settings, err := ensurePaymentSettings(tx, businessID)
+		if err != nil {
+			return err
+		}
+		var account BankAccount
+		if err := tx.Where("id = ? AND business_id = ?", accountID, businessID).First(&account).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return apperrors.NotFound(fmt.Errorf("bank account not found"))
+			}
+			return fmt.Errorf("get bank account: %w", err)
+		}
+		if err := tx.Delete(&account).Error; err != nil {
+			return fmt.Errorf("delete bank account: %w", err)
+		}
+		if account.IsDefault {
+			var next BankAccount
+			err := tx.Where("payment_settings_id = ?", settings.ID).
+				Order("created_at ASC").First(&next).Error
+			if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+				return fmt.Errorf("find replacement default bank account: %w", err)
+			}
+			if err == nil {
+				if err := tx.Model(&next).Update("is_default", true).Error; err != nil {
+					return fmt.Errorf("set replacement default bank account: %w", err)
+				}
+			}
+		}
+		return nil
+	})
+}
+
+func (r *Repository) HasCancelledOrders(ctx context.Context, businessID, customerID uuid.UUID) (bool, error) {
+	var count int64
+	if err := r.db.WithContext(ctx).Table("orders").
+		Where("business_id = ? AND customer_id = ? AND order_status = ?", businessID, customerID, "cancelled").
+		Limit(1).Count(&count).Error; err != nil {
+		return false, fmt.Errorf("check customer cancelled orders: %w", err)
+	}
+	return count > 0, nil
 }
 
 // UserEmailVerified reports whether the signed-in user has proven control of
@@ -281,49 +437,63 @@ func (r *Repository) UserEmailVerified(ctx context.Context, userID uuid.UUID) (b
 	return user.EmailVerifiedAt != nil, nil
 }
 
-func (r *Repository) ConnectPayConnect(ctx context.Context, businessID uuid.UUID, apiKey, baseURL, last4 string) (*PaymentConfig, error) {
-	cfg := PaymentConfig{BusinessID: businessID}
-	err := r.db.WithContext(ctx).
-		Where(PaymentConfig{BusinessID: businessID}).
-		FirstOrCreate(&cfg).Error
+func (r *Repository) GetPayConnectConnection(ctx context.Context, businessID uuid.UUID) (*PayConnectConnection, error) {
+	var connection PayConnectConnection
+	err := r.db.WithContext(ctx).Where("business_id = ?", businessID).First(&connection).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
 	if err != nil {
-		return nil, fmt.Errorf("get/create payment config for payconnect: %w", err)
+		return nil, fmt.Errorf("get PayConnect connection: %w", err)
 	}
+	return &connection, nil
+}
 
+func (r *Repository) ConnectPayConnect(ctx context.Context, businessID uuid.UUID, apiKey, baseURL, last4 string) (*PayConnectConnection, error) {
+	connection := PayConnectConnection{BusinessID: businessID}
+	if err := r.db.WithContext(ctx).
+		Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "business_id"}},
+			DoNothing: true,
+		}).Create(&connection).Error; err != nil {
+		return nil, fmt.Errorf("create PayConnect connection: %w", err)
+	}
 	updates := map[string]any{
-		"pay_connect_api_key":   apiKey,
-		"pay_connect_key_last4": last4,
-		"pay_connect_base_url":  baseURL,
-		"pay_connect_connected": true,
-		// A new key may belong to a different PayConnect account, so a processor
-		// chosen for the old account must not carry over.
-		"pay_connect_preferred_provider": "",
+		"api_key":            apiKey,
+		"key_last4":          last4,
+		"base_url":           baseURL,
+		"connected":          true,
+		"preferred_provider": "",
 	}
-	if err := r.db.WithContext(ctx).Model(&cfg).Updates(updates).Error; err != nil {
-		return nil, fmt.Errorf("connect payconnect: %w", err)
+	if err := r.db.WithContext(ctx).Model(&PayConnectConnection{}).
+		Where("business_id = ?", businessID).Updates(updates).Error; err != nil {
+		return nil, fmt.Errorf("connect PayConnect: %w", err)
 	}
-	return &cfg, nil
+	if err := r.db.WithContext(ctx).Where("business_id = ?", businessID).First(&connection).Error; err != nil {
+		return nil, fmt.Errorf("reload PayConnect connection: %w", err)
+	}
+	return &connection, nil
 }
 
 func (r *Repository) DisconnectPayConnect(ctx context.Context, businessID uuid.UUID) error {
 	updates := map[string]any{
-		"pay_connect_api_key":            "",
-		"pay_connect_key_last4":          "",
-		"pay_connect_base_url":           "",
-		"pay_connect_connected":          false,
-		"pay_connect_preferred_provider": "",
+		"api_key":            "",
+		"key_last4":          "",
+		"base_url":           "",
+		"connected":          false,
+		"preferred_provider": "",
 	}
 	return r.db.WithContext(ctx).
-		Model(&PaymentConfig{}).
+		Model(&PayConnectConnection{}).
 		Where("business_id = ?", businessID).
 		Updates(updates).Error
 }
 
 func (r *Repository) SetPayConnectPreferredProvider(ctx context.Context, businessID uuid.UUID, provider string) error {
 	res := r.db.WithContext(ctx).
-		Model(&PaymentConfig{}).
-		Where("business_id = ? AND pay_connect_connected = true", businessID).
-		Update("pay_connect_preferred_provider", provider)
+		Model(&PayConnectConnection{}).
+		Where("business_id = ? AND connected = true", businessID).
+		Update("preferred_provider", provider)
 	if res.Error != nil {
 		return fmt.Errorf("set payconnect preferred provider: %w", res.Error)
 	}
@@ -334,17 +504,17 @@ func (r *Repository) SetPayConnectPreferredProvider(ctx context.Context, busines
 }
 
 func (r *Repository) GetPayConnectAPIKey(ctx context.Context, businessID uuid.UUID) (string, string, error) {
-	var cfg PaymentConfig
+	var connection PayConnectConnection
 	if err := r.db.WithContext(ctx).
-		Select("pay_connect_api_key, pay_connect_base_url").
-		Where("business_id = ? AND pay_connect_connected = true", businessID).
-		First(&cfg).Error; err != nil {
+		Select("api_key, base_url").
+		Where("business_id = ? AND connected = true", businessID).
+		First(&connection).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return "", "", apperrors.NotFound(fmt.Errorf("payconnect not connected"))
 		}
 		return "", "", fmt.Errorf("get payconnect credentials: %w", err)
 	}
-	return cfg.PayConnectAPIKey, cfg.PayConnectBaseURL, nil
+	return connection.APIKey, connection.BaseURL, nil
 }
 
 // ─── Automation Rules ────────────────────────────────────────────────────────

@@ -54,6 +54,88 @@ func CheckoutChoiceText(draft DraftOrder, options PaymentOptions) string {
 	return b.String()
 }
 
+// PaymentMethodsText renders the store's configured payment methods and terms.
+func PaymentMethodsText(options PaymentOptions, currency string) string {
+	if !options.HasAny() {
+		return "This store has not configured any payment methods in this chat yet."
+	}
+
+	var b strings.Builder
+	b.WriteString("Available payment methods:\n")
+	if options.BankTransfer {
+		b.WriteString("- Bank transfer\n")
+		b.WriteString(BankAccountsText(options))
+	}
+	if options.PayConnect {
+		b.WriteString("- Automated checkout (secure payment link)\n")
+	}
+	if options.COD {
+		b.WriteString("- Cash on delivery\n")
+		if options.CODPolicy.MaxAmountMinor > 0 {
+			fmt.Fprintf(&b, "  Maximum order value: %s\n", formatMinorCurrency(options.CODPolicy.MaxAmountMinor, currency))
+		}
+		if options.CODPolicy.RequireDeposit {
+			if options.CODPolicy.DepositPercent > 0 {
+				fmt.Fprintf(&b, "  An upfront deposit of %d%% is required before dispatch.\n", options.CODPolicy.DepositPercent)
+			} else {
+				b.WriteString("  An upfront deposit is required before dispatch.\n")
+			}
+		}
+		if len(options.CODPolicy.AllowedZones) > 0 {
+			b.WriteString("  Available only in: " + strings.Join(options.CODPolicy.AllowedZones, ", ") + "\n")
+		}
+		if options.CODPolicy.RestrictRepeatCancel {
+			b.WriteString("  COD may be unavailable to customers with a previous cancelled order.\n")
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func IsExplicitCODConfirmation(text string) bool {
+	cleaned := strings.ToLower(strings.TrimSpace(text))
+	cleaned = strings.NewReplacer(".", "", ",", "", "!", "", "?", "", "'", "").Replace(cleaned)
+	cleaned = strings.Join(strings.Fields(cleaned), " ")
+	switch cleaned {
+	case "yes", "yes please", "yes i agree", "i agree", "i accept", "i accept the terms",
+		"i agree to the terms", "okay", "ok", "okay i agree", "sure", "proceed",
+		"go ahead", "confirm", "confirm order", "place the order", "let's proceed", "lets proceed":
+		return true
+	default:
+		return false
+	}
+}
+
+func IsExplicitCODDecline(text string) bool {
+	cleaned := strings.ToLower(strings.TrimSpace(text))
+	cleaned = strings.NewReplacer(".", "", ",", "", "!", "", "?", "", "'", "").Replace(cleaned)
+	cleaned = strings.Join(strings.Fields(cleaned), " ")
+	switch cleaned {
+	case "no", "no thanks", "no thank you", "i do not agree", "i dont agree",
+		"i do not accept", "i dont accept", "cancel", "cancel it", "stop":
+		return true
+	default:
+		return false
+	}
+}
+
+func BankAccountsText(options PaymentOptions) string {
+	if !options.BankTransfer || len(options.BankAccounts) == 0 {
+		return "This store does not currently have bank transfer accounts available."
+	}
+	var b strings.Builder
+	b.WriteString("Available bank transfer accounts:\n")
+	for i, bank := range options.BankAccounts {
+		fmt.Fprintf(&b, "%d. %s | Account name: %s | Account number: %s",
+			i+1, bank.BankName, bank.AccountName, bank.AccountNumber)
+		if bank.IsDefault {
+			b.WriteString(" | Recommended")
+		}
+		b.WriteString("\n")
+	}
+	b.WriteString("\nTell me which account you would like to use.")
+	return strings.TrimSpace(b.String())
+}
+
 // FormatMoney renders a minor-unit amount with the store currency so cart and
 // checkout messages always use the same format.
 func FormatMoney(minor int64, currency string) string {
@@ -69,9 +151,22 @@ func MethodLabel(method string) string {
 	case "bank_transfer":
 		return "Bank transfer"
 	case "payconnect":
-		return "Secure payment link (card or transfer)"
+		return "Automated checkout (secure payment link)"
 	case "cod":
 		return "Cash on delivery"
 	}
 	return "Payment"
+}
+
+func PaymentMethodDescription(method string, options PaymentOptions) string {
+	switch method {
+	case "bank_transfer":
+		return fmt.Sprintf("Manual transfer to one of the store's %d saved bank accounts.", len(options.BankAccounts))
+	case "payconnect":
+		return "Secure checkout link from the store's connected payment account."
+	case "cod":
+		return "Cash on delivery, subject to the store's COD rules and eligibility checks."
+	default:
+		return ""
+	}
 }

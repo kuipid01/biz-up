@@ -113,27 +113,176 @@ func (s *Service) CalculateShippingCost(ctx context.Context, businessID, zoneID 
 // ─── Payment Config ──────────────────────────────────────────────────────────
 
 func (s *Service) GetPaymentConfig(ctx context.Context, businessID uuid.UUID) (*PaymentConfigResponse, error) {
-	cfg, err := s.repo.GetPaymentConfig(ctx, businessID)
+	settings, err := s.repo.GetPaymentSettings(ctx, businessID)
 	if err != nil {
 		return nil, err
 	}
-	if cfg == nil {
-		// Return empty defaults
-		return &PaymentConfigResponse{
-			BusinessID:     businessID.String(),
-			EnabledMethods: []string{},
-			BankDetails:    map[string]any{},
-		}, nil
-	}
-	return toPaymentConfigResponse(cfg), nil
+	return s.paymentConfigResponse(ctx, businessID, settings)
 }
 
 func (s *Service) UpsertPaymentConfig(ctx context.Context, businessID uuid.UUID, input UpsertPaymentConfigInput) (*PaymentConfigResponse, error) {
-	cfg, err := s.repo.UpsertPaymentConfig(ctx, businessID, input)
+	if input.EnabledMethods == nil {
+		input.EnabledMethods = []string{}
+	}
+	if input.CODRules == nil {
+		input.CODRules = map[string]any{}
+	}
+	settings, err := s.repo.UpsertPaymentSettings(ctx, businessID, input)
 	if err != nil {
 		return nil, err
 	}
-	return toPaymentConfigResponse(cfg), nil
+	if bank, ok := legacyBankAccount(input.BankDetails); ok {
+		accounts, err := s.repo.ListBankAccounts(ctx, businessID)
+		if err != nil {
+			return nil, err
+		}
+		if len(accounts) > 0 {
+			defaultAccount := accounts[0]
+			for _, account := range accounts {
+				if account.IsDefault {
+					defaultAccount = account
+					break
+				}
+			}
+			_, err = s.UpdateBankAccount(ctx, businessID, defaultAccount.ID, UpdateBankAccountInput{
+				BankName:      &bank.BankName,
+				BankCode:      &bank.BankCode,
+				AccountNumber: &bank.AccountNumber,
+				AccountName:   &bank.AccountName,
+			})
+		} else {
+			_, err = s.CreateBankAccount(ctx, businessID, bank)
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	return s.paymentConfigResponse(ctx, businessID, settings)
+}
+
+func (s *Service) paymentConfigResponse(ctx context.Context, businessID uuid.UUID, settings *PaymentSettings) (*PaymentConfigResponse, error) {
+	accounts, err := s.repo.ListBankAccounts(ctx, businessID)
+	if err != nil {
+		return nil, err
+	}
+	connection, err := s.repo.GetPayConnectConnection(ctx, businessID)
+	if err != nil {
+		return nil, err
+	}
+	return toPaymentConfigResponse(businessID, settings, accounts, connection), nil
+}
+
+func (s *Service) ListBankAccounts(ctx context.Context, businessID uuid.UUID) ([]BankAccountResponse, error) {
+	accounts, err := s.repo.ListBankAccounts(ctx, businessID)
+	if err != nil {
+		return nil, err
+	}
+	return bankAccountResponses(accounts), nil
+}
+
+func (s *Service) CreateBankAccount(ctx context.Context, businessID uuid.UUID, input CreateBankAccountInput) (*BankAccountResponse, error) {
+	input.BankName = strings.TrimSpace(input.BankName)
+	input.BankCode = strings.TrimSpace(input.BankCode)
+	input.AccountNumber = strings.TrimSpace(input.AccountNumber)
+	input.AccountName = strings.TrimSpace(input.AccountName)
+	if err := validateBankAccount(input.BankName, input.BankCode, input.AccountNumber, input.AccountName); err != nil {
+		return nil, err
+	}
+	account, err := s.repo.CreateBankAccount(ctx, businessID, input)
+	if err != nil {
+		return nil, err
+	}
+	response := toBankAccountResponse(*account)
+	return &response, nil
+}
+
+func (s *Service) UpdateBankAccount(ctx context.Context, businessID, accountID uuid.UUID, input UpdateBankAccountInput) (*BankAccountResponse, error) {
+	if input.BankName != nil {
+		value := strings.TrimSpace(*input.BankName)
+		input.BankName = &value
+	}
+	if input.BankCode != nil {
+		value := strings.TrimSpace(*input.BankCode)
+		input.BankCode = &value
+	}
+	if input.AccountNumber != nil {
+		value := strings.TrimSpace(*input.AccountNumber)
+		input.AccountNumber = &value
+	}
+	if input.AccountName != nil {
+		value := strings.TrimSpace(*input.AccountName)
+		input.AccountName = &value
+	}
+	if input.BankName != nil && (*input.BankName == "" || len(*input.BankName) > 120) {
+		return nil, apperrors.Invalid(fmt.Errorf("bank name must be between 1 and 120 characters"))
+	}
+	if input.BankCode != nil && len(*input.BankCode) > 40 {
+		return nil, apperrors.Invalid(fmt.Errorf("bank code must be at most 40 characters"))
+	}
+	if input.AccountName != nil && (*input.AccountName == "" || len(*input.AccountName) > 180) {
+		return nil, apperrors.Invalid(fmt.Errorf("account name must be between 1 and 180 characters"))
+	}
+	if input.AccountNumber != nil {
+		if err := validateAccountNumber(*input.AccountNumber); err != nil {
+			return nil, err
+		}
+	}
+	account, err := s.repo.UpdateBankAccount(ctx, businessID, accountID, input)
+	if err != nil {
+		return nil, err
+	}
+	response := toBankAccountResponse(*account)
+	return &response, nil
+}
+
+func (s *Service) DeleteBankAccount(ctx context.Context, businessID, accountID uuid.UUID) error {
+	return s.repo.DeleteBankAccount(ctx, businessID, accountID)
+}
+
+func validateBankAccount(bankName, bankCode, accountNumber, accountName string) error {
+	if bankName == "" || len(bankName) > 120 {
+		return apperrors.Invalid(fmt.Errorf("bank name must be between 1 and 120 characters"))
+	}
+	if len(bankCode) > 40 {
+		return apperrors.Invalid(fmt.Errorf("bank code must be at most 40 characters"))
+	}
+	if accountName == "" || len(accountName) > 180 {
+		return apperrors.Invalid(fmt.Errorf("account name must be between 1 and 180 characters"))
+	}
+	return validateAccountNumber(accountNumber)
+}
+
+func validateAccountNumber(accountNumber string) error {
+	if len(accountNumber) < 6 || len(accountNumber) > 20 {
+		return apperrors.Invalid(fmt.Errorf("account number must be between 6 and 20 digits"))
+	}
+	for _, char := range accountNumber {
+		if char < '0' || char > '9' {
+			return apperrors.Invalid(fmt.Errorf("account number must contain only digits"))
+		}
+	}
+	return nil
+}
+
+func legacyBankAccount(details map[string]any) (CreateBankAccountInput, bool) {
+	pick := func(keys ...string) string {
+		for _, key := range keys {
+			if value, ok := details[key].(string); ok && strings.TrimSpace(value) != "" {
+				return strings.TrimSpace(value)
+			}
+		}
+		return ""
+	}
+	input := CreateBankAccountInput{
+		BankName:      pick("bank_name", "bankName", "bank"),
+		BankCode:      pick("bank_code", "bankCode"),
+		AccountNumber: pick("account_number", "accountNumber"),
+		AccountName:   pick("account_name", "accountName"),
+	}
+	if input.BankName == "" || input.AccountNumber == "" || input.AccountName == "" {
+		return CreateBankAccountInput{}, false
+	}
+	return input, true
 }
 
 func (s *Service) ListBanks(ctx context.Context) ([]PaystackBank, error) {
@@ -212,11 +361,11 @@ func (s *Service) ConnectPayConnect(ctx context.Context, userID, businessID uuid
 		last4 = key[len(key)-4:]
 	}
 
-	cfg, err := s.repo.ConnectPayConnect(ctx, businessID, key, baseURL, last4)
+	_, err := s.repo.ConnectPayConnect(ctx, businessID, key, baseURL, last4)
 	if err != nil {
 		return nil, err
 	}
-	return toPaymentConfigResponse(cfg), nil
+	return s.GetPaymentConfig(ctx, businessID)
 }
 
 func (s *Service) DisconnectPayConnect(ctx context.Context, businessID uuid.UUID) error {
@@ -360,31 +509,89 @@ func isValidTrigger(t TriggerType) bool {
 	return false
 }
 
-func toPaymentConfigResponse(cfg *PaymentConfig) *PaymentConfigResponse {
-	var methods []string
-	var bank map[string]any
-	var codRules map[string]any
-	_ = json.Unmarshal(cfg.EnabledMethods, &methods)
-	_ = json.Unmarshal(cfg.BankDetails, &bank)
-	_ = json.Unmarshal(cfg.CODRules, &codRules)
+func toPaymentConfigResponse(businessID uuid.UUID, settings *PaymentSettings, accounts []BankAccount, connection *PayConnectConnection) *PaymentConfigResponse {
+	methods := []string{}
+	codRules := map[string]any{}
+	responseID := ""
+	codEnabled := false
+	if settings != nil {
+		responseID = settings.ID.String()
+		if len(settings.EnabledMethods) > 0 {
+			_ = json.Unmarshal(settings.EnabledMethods, &methods)
+		}
+		if len(settings.CODRules) > 0 {
+			_ = json.Unmarshal(settings.CODRules, &codRules)
+		}
+		codEnabled = settings.CODEnabled
+	}
 	if methods == nil {
 		methods = []string{}
 	}
-	if bank == nil {
-		bank = map[string]any{}
-	}
+	codEnabled = codEnabled || containsString(methods, "cod")
 	if codRules == nil {
 		codRules = map[string]any{}
 	}
-	return &PaymentConfigResponse{
-		ID:                          cfg.ID.String(),
-		BusinessID:                  cfg.BusinessID.String(),
-		EnabledMethods:              methods,
-		BankDetails:                 bank,
-		CODEnabled:                  cfg.CODEnabled,
-		CODRules:                    codRules,
-		PayConnectConnected:         cfg.PayConnectConnected,
-		PayConnectBaseURL:           cfg.PayConnectBaseURL,
-		PayConnectPreferredProvider: cfg.PayConnectPreferredProvider,
+
+	bankDetails := map[string]any{"accounts": bankAccountResponses(accounts)}
+	for _, account := range accounts {
+		if account.IsDefault {
+			bankDetails["bank_name"] = account.BankName
+			bankDetails["bank_code"] = account.BankCode
+			bankDetails["account_number"] = account.AccountNumber
+			bankDetails["account_name"] = account.AccountName
+			break
+		}
+	}
+	if _, ok := bankDetails["account_number"]; !ok && len(accounts) > 0 {
+		account := accounts[0]
+		bankDetails["bank_name"] = account.BankName
+		bankDetails["bank_code"] = account.BankCode
+		bankDetails["account_number"] = account.AccountNumber
+		bankDetails["account_name"] = account.AccountName
+	}
+
+	response := &PaymentConfigResponse{
+		ID:             responseID,
+		BusinessID:     businessID.String(),
+		EnabledMethods: methods,
+		BankDetails:    bankDetails,
+		BankAccounts:   bankAccountResponses(accounts),
+		CODEnabled:     codEnabled,
+		CODRules:       codRules,
+	}
+	if connection != nil {
+		response.PayConnectConnected = connection.Connected
+		response.PayConnectBaseURL = connection.BaseURL
+		response.PayConnectPreferredProvider = connection.PreferredProvider
+	}
+	return response
+}
+
+func containsString(values []string, target string) bool {
+	for _, value := range values {
+		if value == target {
+			return true
+		}
+	}
+	return false
+}
+
+func bankAccountResponses(accounts []BankAccount) []BankAccountResponse {
+	responses := make([]BankAccountResponse, 0, len(accounts))
+	for _, account := range accounts {
+		responses = append(responses, toBankAccountResponse(account))
+	}
+	return responses
+}
+
+func toBankAccountResponse(account BankAccount) BankAccountResponse {
+	return BankAccountResponse{
+		ID:            account.ID.String(),
+		BusinessID:    account.BusinessID.String(),
+		BankName:      account.BankName,
+		BankCode:      account.BankCode,
+		AccountNumber: account.AccountNumber,
+		AccountName:   account.AccountName,
+		IsDefault:     account.IsDefault,
 	}
 }

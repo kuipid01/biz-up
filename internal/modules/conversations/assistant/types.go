@@ -101,12 +101,21 @@ type ChatMessage struct {
 
 // BusinessInfo provides store identity and currency formatting to the model.
 type BusinessInfo struct {
-	ID           uuid.UUID
-	Name         string
-	Description  string
-	BusinessType string
-	Country      string
-	Currency     string
+	ID             uuid.UUID
+	Name           string
+	Description    string
+	BusinessType   string
+	Country        string
+	Currency       string
+	PaymentMethods []PaymentMethod
+}
+
+type PaymentMethod struct {
+	ID          string
+	Name        string
+	Description string
+	Type        string
+	Enabled     bool
 }
 
 // StoreProduct is an active product snapshot enriched with variants and URL.
@@ -152,17 +161,19 @@ type DraftItem struct {
 // DraftOrder is the structured cart persisted on conversations.draft_order. All
 // money fields are computed in Go from live variant prices.
 type DraftOrder struct {
-	Items            []DraftItem      `json:"items"`
-	Currency         string           `json:"currency,omitempty"`
-	ShippingFeeMinor int64            `json:"shipping_fee_minor,omitempty"`
-	DiscountMinor    int64            `json:"discount_minor,omitempty"`
-	SubtotalMinor    int64            `json:"subtotal_minor,omitempty"`
-	TotalMinor       int64            `json:"total_minor,omitempty"`
-	CheckoutMethod   string           `json:"checkout_method,omitempty"`
-	PaymentLink      string           `json:"payment_link,omitempty"`
-	OrderNumber      string           `json:"order_number,omitempty"`
-	AwaitingReceipt  bool             `json:"awaiting_receipt,omitempty"`
-	Delivery         *DeliveryAddress `json:"delivery,omitempty"`
+	Items                      []DraftItem      `json:"items"`
+	Currency                   string           `json:"currency,omitempty"`
+	ShippingFeeMinor           int64            `json:"shipping_fee_minor,omitempty"`
+	DiscountMinor              int64            `json:"discount_minor,omitempty"`
+	SubtotalMinor              int64            `json:"subtotal_minor,omitempty"`
+	TotalMinor                 int64            `json:"total_minor,omitempty"`
+	CheckoutMethod             string           `json:"checkout_method,omitempty"`
+	PaymentLink                string           `json:"payment_link,omitempty"`
+	OrderNumber                string           `json:"order_number,omitempty"`
+	AwaitingReceipt            bool             `json:"awaiting_receipt,omitempty"`
+	CODConfirmationPending     bool             `json:"cod_confirmation_pending,omitempty"`
+	CODConfirmationFingerprint string           `json:"cod_confirmation_fingerprint,omitempty"`
+	Delivery                   *DeliveryAddress `json:"delivery,omitempty"`
 }
 
 // DeliveryAddress is the delivery destination captured before payment. It is a
@@ -199,6 +210,7 @@ type DeliveryQuote struct {
 	Required bool   `json:"required"`
 	FeeMinor int64  `json:"fee_minor"`
 	ZoneName string `json:"zone_name,omitempty"`
+	ZoneID   string `json:"zone_id,omitempty"`
 }
 
 // ShipmentContext describes a carrier booking linked to the order.
@@ -216,6 +228,7 @@ type DeliveryContext struct {
 	Address    *DeliveryAddress
 	FeeMinor   int64
 	ZoneName   string
+	ZoneID     string
 	State      string
 	RiderName  string
 	RiderPhone string
@@ -260,9 +273,12 @@ func (d *DraftOrder) Recalculate(currency string) {
 
 // BankDetails is the merchant's bank transfer destination.
 type BankDetails struct {
+	ID            string
 	BankName      string
+	BankCode      string
 	AccountNumber string
 	AccountName   string
+	IsDefault     bool
 }
 
 // Complete reports whether the details are usable for payment instructions.
@@ -270,12 +286,29 @@ func (b BankDetails) Complete() bool {
 	return b.BankName != "" && b.AccountNumber != "" && b.AccountName != ""
 }
 
-// PaymentOptions is the subset of payment_configs the assistant may offer.
+// CODPolicy contains the store's customer-facing cash-on-delivery conditions.
+type CODPolicy struct {
+	MaxAmountMinor       int64    `json:"max_amount_minor"`
+	RequireDeposit       bool     `json:"require_deposit"`
+	DepositPercent       int      `json:"deposit_percent"`
+	AllowedZones         []string `json:"-"`
+	AllowedZoneIDs       []string `json:"allowed_zone_ids"`
+	RestrictRepeatCancel bool     `json:"restrict_repeat_cancel"`
+}
+
+type CODEligibility struct {
+	Allowed bool
+	Reason  string
+}
+
+// PaymentOptions is the business payment configuration the assistant may offer.
 type PaymentOptions struct {
 	BankTransfer bool
 	Bank         BankDetails
+	BankAccounts []BankDetails
 	PayConnect   bool
 	COD          bool
+	CODPolicy    CODPolicy
 }
 
 // HasAny reports whether the store can accept payment through the assistant.
@@ -367,11 +400,13 @@ type CartUpdateRequest struct {
 // CheckoutRequest asks the server to create or refresh the pending order and
 // produce payment instructions for one method (empty means "ask the customer").
 type CheckoutRequest struct {
-	BusinessID     uuid.UUID
-	ConversationID uuid.UUID
-	Method         string
-	CustomerName   string
-	CustomerPhone  string
+	BusinessID       uuid.UUID
+	ConversationID   uuid.UUID
+	Method           string
+	BankAccountID    string
+	CustomerName     string
+	CustomerPhone    string
+	ConfirmationText string
 }
 
 // NegotiateRequest asks the server to price one cart line at a suggested amount.
@@ -472,7 +507,8 @@ type cartItemInput struct {
 
 // checkoutIntent names the payment method the customer chose, if any.
 type checkoutIntent struct {
-	Method string `json:"method,omitempty"`
+	Method        string `json:"method,omitempty"`
+	BankAccountID string `json:"bank_account_id,omitempty"`
 }
 
 // negotiateIntent names the cart line the customer wants a better price on and

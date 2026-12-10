@@ -45,28 +45,56 @@ type ShippingRate struct {
 
 func (ShippingRate) TableName() string { return "shipping_rates" }
 
-// ─── Payment Config ──────────────────────────────────────────────────────────
+// ─── Payment Settings ────────────────────────────────────────────────────────
 
-// PaymentConfig holds a business's chosen payment methods and PayConnect link.
-type PaymentConfig struct {
-	ID                  uuid.UUID    `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
-	BusinessID          uuid.UUID    `gorm:"type:uuid;not null;uniqueIndex"                 json:"business_id"`
-	EnabledMethods      models.JSONB `gorm:"type:jsonb;default:'[]'"                        json:"enabled_methods"`
-	BankDetails         models.JSONB `gorm:"type:jsonb;default:'{}'"                        json:"bank_details"`
-	PayConnectAPIKey    string       `gorm:"type:text"                                      json:"-"`
-	PayConnectKeyLast4  string       `gorm:"type:varchar(4)"                                json:"payconnect_key_last4,omitempty"`
-	PayConnectBaseURL   string       `gorm:"type:varchar(255)"                              json:"payconnect_base_url,omitempty"`
-	PayConnectConnected bool         `gorm:"not null;default:false"                         json:"payconnect_connected"`
-	// PayConnectPreferredProvider is the processor Biztika asks PayConnect to route
-	// through by default. It is written through to PayConnect's routing config.
-	PayConnectPreferredProvider string       `gorm:"type:varchar(40);not null;default:''" json:"payconnect_preferred_provider,omitempty"`
-	CODEnabled                  bool         `gorm:"not null;default:false"                         json:"cod_enabled"`
-	CODRules                    models.JSONB `gorm:"type:jsonb;default:'{}'"                        json:"cod_rules"`
-	CreatedAt                   time.Time    `gorm:"not null;default:now()"                         json:"created_at"`
-	UpdatedAt                   time.Time    `gorm:"not null;default:now()"                         json:"updated_at"`
+// PaymentSettings stores store-facing payment choices independently from
+// payment-provider credentials.
+type PaymentSettings struct {
+	ID             uuid.UUID    `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
+	BusinessID     uuid.UUID    `gorm:"type:uuid;not null;uniqueIndex"                 json:"business_id"`
+	EnabledMethods models.JSONB `gorm:"type:jsonb;not null;default:'[]'"               json:"enabled_methods"`
+	CODEnabled     bool         `gorm:"not null;default:false"                         json:"cod_enabled"`
+	CODRules       models.JSONB `gorm:"type:jsonb;not null;default:'{}'"               json:"cod_rules"`
+	CreatedAt      time.Time    `gorm:"not null;default:now()"                        json:"created_at"`
+	UpdatedAt      time.Time    `gorm:"not null;default:now()"                        json:"updated_at"`
+
+	BankAccounts []BankAccount `gorm:"foreignKey:PaymentSettingsID" json:"bank_accounts,omitempty"`
 }
 
-func (PaymentConfig) TableName() string { return "payment_configs" }
+func (PaymentSettings) TableName() string { return "payment_settings" }
+
+// BankAccount is a transfer destination owned by one business's payment
+// settings. The service enforces a maximum of three accounts per settings row.
+type BankAccount struct {
+	ID                uuid.UUID `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
+	PaymentSettingsID uuid.UUID `gorm:"type:uuid;not null;index"                       json:"payment_settings_id"`
+	BusinessID        uuid.UUID `gorm:"type:uuid;not null;index"                       json:"business_id"`
+	BankName          string    `gorm:"type:varchar(120);not null"                     json:"bank_name"`
+	BankCode          string    `gorm:"type:varchar(40);not null;default:''"            json:"bank_code"`
+	AccountNumber     string    `gorm:"type:varchar(20);not null"                      json:"account_number"`
+	AccountName       string    `gorm:"type:varchar(180);not null"                     json:"account_name"`
+	IsDefault         bool      `gorm:"not null;default:false"                         json:"is_default"`
+	CreatedAt         time.Time `gorm:"not null;default:now()"                         json:"created_at"`
+	UpdatedAt         time.Time `gorm:"not null;default:now()"                         json:"updated_at"`
+}
+
+func (BankAccount) TableName() string { return "bank_accounts" }
+
+// PayConnectConnection stores provider credentials separately from the
+// business's manual payment methods and COD policy.
+type PayConnectConnection struct {
+	ID                uuid.UUID `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
+	BusinessID        uuid.UUID `gorm:"type:uuid;not null;uniqueIndex"                 json:"business_id"`
+	APIKey            string    `gorm:"type:text;not null;default:''"                  json:"-"`
+	KeyLast4          string    `gorm:"type:varchar(4);not null;default:''"            json:"payconnect_key_last4,omitempty"`
+	BaseURL           string    `gorm:"type:varchar(255);not null;default:''"          json:"payconnect_base_url,omitempty"`
+	Connected         bool      `gorm:"not null;default:false"                         json:"payconnect_connected"`
+	PreferredProvider string    `gorm:"type:varchar(40);not null;default:''"           json:"payconnect_preferred_provider,omitempty"`
+	CreatedAt         time.Time `gorm:"not null;default:now()"                         json:"created_at"`
+	UpdatedAt         time.Time `gorm:"not null;default:now()"                         json:"updated_at"`
+}
+
+func (PayConnectConnection) TableName() string { return "payconnect_connections" }
 
 // ─── Automation Rules ────────────────────────────────────────────────────────
 

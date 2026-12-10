@@ -169,6 +169,23 @@ func (s *Sink) processJob(ctx context.Context, workerID int, job replyJob) {
 		s.failSafe(runCtx, log, conv, clientID, started, "Assistant could not generate a reply (model error or timeout).")
 		return
 	}
+	if orderCtx.Draft.CODConfirmationPending &&
+		(IsExplicitCODConfirmation(job.text) || IsExplicitCODDecline(job.text)) {
+		decision.Action = "start_checkout"
+		decision.Checkout = &checkoutIntent{Method: "cod"}
+	}
+	if decision.Action == "start_checkout" && decision.Checkout != nil &&
+		decision.Checkout.Method == "bank_transfer" &&
+		strings.TrimSpace(decision.Checkout.BankAccountID) == "" &&
+		orderCtx.Payment.BankTransfer {
+		for _, bank := range orderCtx.Payment.BankAccounts {
+			if strings.Contains(strings.ToLower(job.text), strings.ToLower(bank.BankName)) ||
+				strings.Contains(strings.ToLower(job.text), bank.AccountNumber) {
+				decision.Checkout.BankAccountID = bank.ID
+				break
+			}
+		}
+	}
 
 	// Some customers ask for an item change and payment in one message. Apply the
 	// cart edit first so checkout always prices the latest cart.
@@ -194,8 +211,16 @@ func (s *Sink) processJob(ctx context.Context, workerID int, job replyJob) {
 		s.executeCartUpdate(runCtx, log, conv, clientID, decision, started)
 	case "negotiate":
 		s.executeNegotiation(runCtx, log, conv, clientID, decision, started)
+	case recommendPaymentMethodsAction:
+		currency := orderCtx.Draft.Currency
+		if currency == "" && business != nil {
+			currency = business.Currency
+		}
+		s.sendReply(runCtx, log, conv, clientID, PaymentMethodsText(orderCtx.Payment, currency), started)
+	case "recommend_bank_accounts":
+		s.sendReply(runCtx, log, conv, clientID, BankAccountsText(orderCtx.Payment), started)
 	case "start_checkout":
-		s.executeCheckout(runCtx, log, conv, clientID, decision, started)
+		s.executeCheckout(runCtx, log, conv, clientID, decision, job.text, started)
 	default:
 		s.executeReply(runCtx, log, conv, clientID, decision, started)
 	}
@@ -321,6 +346,7 @@ func (s *Sink) executeCheckout(
 	conv *ConversationInfo,
 	clientID string,
 	decision assistantDecision,
+	latestText string,
 	started time.Time,
 ) {
 	method := ""
@@ -329,11 +355,13 @@ func (s *Sink) executeCheckout(
 	}
 
 	result, err := s.store.Checkout(ctx, CheckoutRequest{
-		BusinessID:     conv.BusinessID,
-		ConversationID: conv.ID,
-		Method:         method,
-		CustomerName:   conv.CustomerName,
-		CustomerPhone:  conv.CustomerPhone,
+		BusinessID:       conv.BusinessID,
+		ConversationID:   conv.ID,
+		Method:           method,
+		BankAccountID:    checkoutBankAccountID(decision.Checkout),
+		CustomerName:     conv.CustomerName,
+		CustomerPhone:    conv.CustomerPhone,
+		ConfirmationText: latestText,
 	})
 	if err != nil {
 		log.Error("AI assistant checkout failed",
@@ -362,6 +390,13 @@ func (s *Sink) executeCheckout(
 		text = "I'm ready to take your order. What would you like to do?"
 	}
 	s.sendReply(ctx, log, conv, clientID, text, started)
+}
+
+func checkoutBankAccountID(intent *checkoutIntent) string {
+	if intent == nil {
+		return ""
+	}
+	return strings.TrimSpace(intent.BankAccountID)
 }
 
 // failSafe hands the conversation to a human after a pipeline failure instead

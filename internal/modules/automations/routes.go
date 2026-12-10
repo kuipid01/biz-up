@@ -20,6 +20,10 @@ func RegisterRoutes(router fiber.Router, h *Handler) {
 	// Payment config
 	g.Get("/payment", h.GetPaymentConfig)
 	g.Put("/payment", h.UpsertPaymentConfig)
+	g.Get("/payment/bank-accounts", h.ListBankAccounts)
+	g.Post("/payment/bank-accounts", h.CreateBankAccount)
+	g.Patch("/payment/bank-accounts/:accountID", h.UpdateBankAccount)
+	g.Delete("/payment/bank-accounts/:accountID", h.DeleteBankAccount)
 	g.Get("/payment/banks", h.ListBanks)
 	g.Post("/payment/bank/resolve", h.ResolveBankAccount)
 	g.Post("/payment/payconnect/connect", h.ConnectPayConnect)

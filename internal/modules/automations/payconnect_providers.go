@@ -243,9 +243,13 @@ func (s *Service) ListPayConnectProviders(ctx context.Context, businessID uuid.U
 	if err != nil {
 		return nil, apperrors.Unavailable(fmt.Errorf("load PayConnect processors: %w", err))
 	}
+	connection, err := s.repo.GetPayConnectConnection(ctx, businessID)
+	if err != nil {
+		return nil, err
+	}
 	preferred := ""
-	if cfg, cfgErr := s.repo.GetPaymentConfig(ctx, businessID); cfgErr == nil && cfg != nil {
-		preferred = cfg.PayConnectPreferredProvider
+	if connection != nil {
+		preferred = connection.PreferredProvider
 	}
 	return &PayConnectProvidersResponse{
 		Providers:         providers,

@@ -87,16 +87,44 @@ func (a *assistantStoreAdapter) GetBusiness(ctx context.Context, businessID uuid
 	if err != nil || biz == nil {
 		return nil, err
 	}
+	methods, err := a.GetBusinessPaymentMethods(ctx, businessID)
+	if err != nil {
+		return nil, err
+	}
 	return &assistant.BusinessInfo{
-		ID:           biz.ID,
-		Name:         biz.Name,
-		Description:  biz.Description,
-		BusinessType: biz.BusinessType,
-		Country:      biz.Country,
-		Currency:     biz.Currency,
+		ID:             biz.ID,
+		Name:           biz.Name,
+		Description:    biz.Description,
+		BusinessType:   biz.BusinessType,
+		Country:        biz.Country,
+		Currency:       biz.Currency,
+		PaymentMethods: methods,
 	}, nil
 }
 
+func (a *assistantStoreAdapter) GetBusinessPaymentMethods(ctx context.Context, businessID uuid.UUID) ([]assistant.PaymentMethod, error) {
+	if a.svc.paymentGateway == nil {
+		return []assistant.PaymentMethod{}, nil
+	}
+	options, err := a.svc.paymentGateway.GetPaymentOptions(ctx, businessID)
+	if err != nil {
+		return nil, err
+	}
+	if options == nil {
+		return []assistant.PaymentMethod{}, nil
+	}
+	out := make([]assistant.PaymentMethod, 0, len(options.AvailableMethods()))
+	for _, method := range options.AvailableMethods() {
+		out = append(out, assistant.PaymentMethod{
+			ID:          method,
+			Name:        assistant.MethodLabel(method),
+			Description: assistant.PaymentMethodDescription(method, *options),
+			Type:        method,
+			Enabled:     true,
+		})
+	}
+	return out, nil
+}
 func (a *assistantStoreAdapter) CountActiveProducts(ctx context.Context, businessID uuid.UUID) (int64, error) {
 	if searcher, ok := a.svc.repo.(interface {
 		CountActiveProducts(context.Context, uuid.UUID) (int64, error)

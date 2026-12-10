@@ -2,6 +2,8 @@ package conversations
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -27,12 +29,13 @@ type OrderGateway interface {
 }
 
 // AssistantPaymentGateway is implemented by automations.Service. It exposes the
-// store's enabled payment methods (from payment_configs) and PayConnect hosted
+// store's enabled payment methods (from payment_settings) and PayConnect hosted
 // checkout links without leaking PayConnect credentials to the AI package.
 type AssistantPaymentGateway interface {
 	GetPaymentOptions(ctx context.Context, businessID uuid.UUID) (*assistant.PaymentOptions, error)
 	CreateStorePaymentLink(ctx context.Context, businessID uuid.UUID, req assistant.PaymentLinkRequest) (string, error)
 	ResolveDeliveryQuote(ctx context.Context, businessID uuid.UUID, country, state string, subtotalMinor int64) (*assistant.DeliveryQuote, error)
+	ValidateCOD(ctx context.Context, businessID, customerID uuid.UUID, totalMinor int64, zoneID string) (*assistant.CODEligibility, error)
 }
 
 // DeliveryGateway is the subset of deliveries.Service needed to read a linked
@@ -131,6 +134,7 @@ func (s *Service) deliveryContext(ctx context.Context, conv *Conversation, draft
 		Required: quote.Required,
 		FeeMinor: draft.ShippingFeeMinor,
 		ZoneName: quote.ZoneName,
+		ZoneID:   quote.ZoneID,
 	}
 	if out.FeeMinor == 0 {
 		out.FeeMinor = quote.FeeMinor
@@ -377,6 +381,8 @@ func (s *Service) applyCart(ctx context.Context, req assistant.CartUpdateRequest
 	draft.CheckoutMethod = ""
 	draft.PaymentLink = ""
 	draft.AwaitingReceipt = false
+	draft.CODConfirmationPending = false
+	draft.CODConfirmationFingerprint = ""
 
 	if err := repo.SaveDraftOrder(ctx, req.BusinessID, conv.ID, encodeDraftOrder(draft), conv.ActiveOrderID); err != nil {
 		return nil, err
@@ -571,6 +577,88 @@ func (s *Service) checkout(ctx context.Context, req assistant.CheckoutRequest) (
 			Message: "That payment method isn't available right now.\n\n" + assistant.CheckoutChoiceText(draft, options),
 		}, nil
 	}
+	if method == checkoutMethodCOD && draft.CODConfirmationPending &&
+		assistant.IsExplicitCODDecline(req.ConfirmationText) {
+		draft.CODConfirmationPending = false
+		draft.CODConfirmationFingerprint = ""
+		if err := repo.SaveDraftOrder(ctx, req.BusinessID, conv.ID, encodeDraftOrder(draft), conv.ActiveOrderID); err != nil {
+			return nil, err
+		}
+		return &assistant.CheckoutResult{
+			Context: s.buildOrderContext(ctx, conv, draft),
+			Message: "No problem. I have not placed a cash-on-delivery order. Let me know if you would like to use another payment method.",
+		}, nil
+	}
+	bank := options.Bank
+	if method == checkoutMethodBankTransfer {
+		selected := strings.TrimSpace(req.BankAccountID)
+		if selected != "" {
+			found := false
+			for _, account := range options.BankAccounts {
+				if account.ID == selected {
+					bank = account
+					found = true
+					break
+				}
+			}
+			if !found {
+				return &assistant.CheckoutResult{
+					Context: current,
+					Message: "That bank account is not available. Please choose one from the store's available transfer accounts.",
+				}, nil
+			}
+		}
+	}
+	if method == checkoutMethodCOD {
+		customerID := uuid.Nil
+		if conv.CustomerID != nil {
+			customerID = *conv.CustomerID
+		}
+		eligibility, err := s.paymentGateway.ValidateCOD(ctx, req.BusinessID, customerID, draft.TotalMinor, s.deliveryContext(ctx, conv, draft).ZoneID)
+		if err != nil {
+			return nil, fmt.Errorf("validate cash-on-delivery eligibility: %w", err)
+		}
+		if eligibility == nil || !eligibility.Allowed {
+			reason := "Cash on delivery is not available for this order."
+			if eligibility != nil && strings.TrimSpace(eligibility.Reason) != "" {
+				reason = eligibility.Reason
+			}
+			result := &assistant.CheckoutResult{
+				Context: s.buildOrderContext(ctx, conv, draft),
+				Message: reason,
+			}
+			if options.CODPolicy.RequireDeposit {
+				result.Handover = true
+				result.HandoverReason = "Cash-on-delivery checkout requires an upfront deposit that is not supported in this flow."
+			} else {
+				result.Message += "\n\n" + assistant.CheckoutChoiceText(draft, options)
+			}
+			return result, nil
+		}
+
+		fingerprint, err := codConfirmationFingerprint(options.CODPolicy, draft.TotalMinor, s.deliveryContext(ctx, conv, draft).ZoneID)
+		if err != nil {
+			return nil, fmt.Errorf("fingerprint cash-on-delivery terms: %w", err)
+		}
+		if !draft.CODConfirmationPending ||
+			draft.CODConfirmationFingerprint != fingerprint ||
+			!assistant.IsExplicitCODConfirmation(req.ConfirmationText) {
+			draft.CODConfirmationPending = true
+			draft.CODConfirmationFingerprint = fingerprint
+			if err := repo.SaveDraftOrder(ctx, req.BusinessID, conv.ID, encodeDraftOrder(draft), conv.ActiveOrderID); err != nil {
+				return nil, err
+			}
+			return &assistant.CheckoutResult{
+				Context: s.buildOrderContext(ctx, conv, draft),
+				Message: cashOnDeliveryConfirmationText(draft, options),
+			}, nil
+		}
+		draft.CODConfirmationPending = false
+		draft.CODConfirmationFingerprint = ""
+	} else {
+		draft.CODConfirmationPending = false
+		draft.CODConfirmationFingerprint = ""
+	}
 
 	// PayConnect rejects a payment without a payer email, so settle it before an
 	// order (and a payable link) exists.
@@ -608,7 +696,7 @@ func (s *Service) checkout(ctx context.Context, req assistant.CheckoutRequest) (
 	switch method {
 	case checkoutMethodBankTransfer:
 		draft.AwaitingReceipt = true
-		message = bankTransferInstructions(order, options.Bank)
+		message = bankTransferInstructions(order, bank)
 	case checkoutMethodPayConnect:
 		if s.paymentGateway == nil {
 			return nil, fmt.Errorf("payment gateway is not configured")
@@ -651,6 +739,35 @@ func (s *Service) checkout(ctx context.Context, req assistant.CheckoutRequest) (
 		},
 		Message: message,
 	}, nil
+}
+
+func codConfirmationFingerprint(policy assistant.CODPolicy, totalMinor int64, zoneID string) (string, error) {
+	raw, err := json.Marshal(policy)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%d|%s", raw, totalMinor, zoneID)))
+	return hex.EncodeToString(sum[:]), nil
+}
+
+func cashOnDeliveryConfirmationText(draft assistant.DraftOrder, options assistant.PaymentOptions) string {
+	currency := draft.Currency
+	if currency == "" {
+		currency = "NGN"
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "Cash on delivery is available for this order. Your total is %s.", assistant.FormatMoney(draft.TotalMinor, currency))
+	if options.CODPolicy.MaxAmountMinor > 0 {
+		fmt.Fprintf(&b, "\nThe store's COD maximum is %s.", assistant.FormatMoney(options.CODPolicy.MaxAmountMinor, currency))
+	}
+	if len(options.CODPolicy.AllowedZones) > 0 {
+		b.WriteString("\nCOD is available in: " + strings.Join(options.CODPolicy.AllowedZones, ", ") + ".")
+	}
+	if options.CODPolicy.RestrictRepeatCancel {
+		b.WriteString("\nCOD eligibility is restricted for customers with a previous cancelled order.")
+	}
+	b.WriteString("\n\nDo you agree to these terms and want me to place the order? Reply YES to confirm.")
+	return b.String()
 }
 
 // ensurePendingOrder reuses the conversation's pending order (repricing its

@@ -50,21 +50,48 @@ type UpsertPaymentConfigInput struct {
 	CODRules       map[string]any `json:"cod_rules"`
 }
 
+type CreateBankAccountInput struct {
+	BankName      string `json:"bank_name"      validate:"required,max=120"`
+	BankCode      string `json:"bank_code"      validate:"max=40"`
+	AccountNumber string `json:"account_number" validate:"required"`
+	AccountName   string `json:"account_name"   validate:"required,max=180"`
+	IsDefault     bool   `json:"is_default"`
+}
+
+type UpdateBankAccountInput struct {
+	BankName      *string `json:"bank_name"`
+	BankCode      *string `json:"bank_code"`
+	AccountNumber *string `json:"account_number"`
+	AccountName   *string `json:"account_name"`
+	IsDefault     *bool   `json:"is_default"`
+}
+
 type ConnectPayConnectInput struct {
 	APIKey  string `json:"api_key"  validate:"required"`
 	BaseURL string `json:"base_url"`
 }
 
+type BankAccountResponse struct {
+	ID            string `json:"id"`
+	BusinessID    string `json:"business_id"`
+	BankName      string `json:"bank_name"`
+	BankCode      string `json:"bank_code"`
+	AccountNumber string `json:"account_number"`
+	AccountName   string `json:"account_name"`
+	IsDefault     bool   `json:"is_default"`
+}
+
 type PaymentConfigResponse struct {
-	ID                          string         `json:"id"`
-	BusinessID                  string         `json:"business_id"`
-	EnabledMethods              []string       `json:"enabled_methods"`
-	BankDetails                 map[string]any `json:"bank_details"`
-	CODEnabled                  bool           `json:"cod_enabled"`
-	CODRules                    map[string]any `json:"cod_rules"`
-	PayConnectConnected         bool           `json:"payconnect_connected"`
-	PayConnectBaseURL           string         `json:"payconnect_base_url,omitempty"`
-	PayConnectPreferredProvider string         `json:"payconnect_preferred_provider,omitempty"`
+	ID                          string                `json:"id"`
+	BusinessID                  string                `json:"business_id"`
+	EnabledMethods              []string              `json:"enabled_methods"`
+	BankDetails                 map[string]any        `json:"bank_details"`
+	BankAccounts                []BankAccountResponse `json:"bank_accounts"`
+	CODEnabled                  bool                  `json:"cod_enabled"`
+	CODRules                    map[string]any        `json:"cod_rules"`
+	PayConnectConnected         bool                  `json:"payconnect_connected"`
+	PayConnectBaseURL           string                `json:"payconnect_base_url,omitempty"`
+	PayConnectPreferredProvider string                `json:"payconnect_preferred_provider,omitempty"`
 }
 
 // PayConnectProvider is one payment processor attached to the merchant's
