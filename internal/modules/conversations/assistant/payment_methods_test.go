@@ -12,8 +12,8 @@ func TestPaymentMethodRecommendationsIncludeAccountsAndCODTerms(t *testing.T) {
 			ID: "bank-1", BankName: "Example Bank", AccountName: "Shop Ltd",
 			AccountNumber: "1234567890", IsDefault: true,
 		}},
-		PayConnect: true,
-		COD:        true,
+		Card: true,
+		COD:  true,
 		CODPolicy: CODPolicy{
 			MaxAmountMinor:       500000,
 			RequireDeposit:       true,

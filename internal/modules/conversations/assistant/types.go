@@ -306,14 +306,16 @@ type PaymentOptions struct {
 	BankTransfer bool
 	Bank         BankDetails
 	BankAccounts []BankDetails
-	PayConnect   bool
-	COD          bool
-	CODPolicy    CODPolicy
+	// Card is an automated hosted checkout. The server uses Paystack when the
+	// store connected it and PayConnect otherwise.
+	Card      bool
+	COD       bool
+	CODPolicy CODPolicy
 }
 
 // HasAny reports whether the store can accept payment through the assistant.
 func (p PaymentOptions) HasAny() bool {
-	return p.BankTransfer || p.PayConnect || p.COD
+	return p.BankTransfer || p.Card || p.COD
 }
 
 // AvailableMethods returns the checkout methods in customer-facing order.
@@ -322,8 +324,8 @@ func (p PaymentOptions) AvailableMethods() []string {
 	if p.BankTransfer {
 		methods = append(methods, "bank_transfer")
 	}
-	if p.PayConnect {
-		methods = append(methods, "payconnect")
+	if p.Card {
+		methods = append(methods, "card")
 	}
 	if p.COD {
 		methods = append(methods, "cod")
@@ -336,8 +338,8 @@ func (p PaymentOptions) Supports(method string) bool {
 	switch method {
 	case "bank_transfer":
 		return p.BankTransfer
-	case "payconnect":
-		return p.PayConnect
+	case "card", "payconnect", "paystack":
+		return p.Card
 	case "cod":
 		return p.COD
 	}
@@ -403,6 +405,7 @@ type CheckoutRequest struct {
 	BusinessID       uuid.UUID
 	ConversationID   uuid.UUID
 	Method           string
+	QuoteHash        string
 	BankAccountID    string
 	CustomerName     string
 	CustomerPhone    string

@@ -411,12 +411,13 @@ func (h *Handler) DeliveryCheckout(c fiber.Ctx) error {
 		return err
 	}
 	var dto struct {
-		Method string `json:"method"`
+		Method    string `json:"method"`
+		QuoteHash string `json:"quote_hash"`
 	}
 	if err := c.Bind().JSON(&dto); err != nil {
 		return apperrors.Invalid(fmt.Errorf("invalid checkout request"))
 	}
-	message, handover, err := h.service.RunWebCheckout(c.Context(), conv, dto.Method)
+	message, handover, err := h.service.RunWebCheckout(c.Context(), conv, dto.Method, dto.QuoteHash)
 	if err != nil {
 		return err
 	}

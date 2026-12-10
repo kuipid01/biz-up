@@ -66,7 +66,7 @@ func PaymentMethodsText(options PaymentOptions, currency string) string {
 		b.WriteString("- Bank transfer\n")
 		b.WriteString(BankAccountsText(options))
 	}
-	if options.PayConnect {
+	if options.Card {
 		b.WriteString("- Automated checkout (secure payment link)\n")
 	}
 	if options.COD {
@@ -150,7 +150,7 @@ func MethodLabel(method string) string {
 	switch method {
 	case "bank_transfer":
 		return "Bank transfer"
-	case "payconnect":
+	case "card", "payconnect", "paystack":
 		return "Automated checkout (secure payment link)"
 	case "cod":
 		return "Cash on delivery"
@@ -162,7 +162,7 @@ func PaymentMethodDescription(method string, options PaymentOptions) string {
 	switch method {
 	case "bank_transfer":
 		return fmt.Sprintf("Manual transfer to one of the store's %d saved bank accounts.", len(options.BankAccounts))
-	case "payconnect":
+	case "card", "payconnect", "paystack":
 		return "Secure checkout link from the store's connected payment account."
 	case "cod":
 		return "Cash on delivery, subject to the store's COD rules and eligibility checks."

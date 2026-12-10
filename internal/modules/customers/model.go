@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"gorm.io/gorm"
 )
 
 type Customer struct {
@@ -66,10 +67,16 @@ type CustomerAddress struct {
 	Country      string  `gorm:"type:varchar(100);not null;default:''" json:"country"`
 	PostalCode   *string `gorm:"type:varchar(32)" json:"postal_code,omitempty"`
 
-	IsDefault bool `gorm:"not null;default:false" json:"is_default"`
+	Latitude  *float64 `gorm:"type:double precision" json:"latitude,omitempty"`
+	Longitude *float64 `gorm:"type:double precision" json:"longitude,omitempty"`
+	Landmark  string   `gorm:"type:varchar(255);not null;default:''" json:"landmark,omitempty"`
 
-	CreatedAt time.Time `gorm:"not null;default:now()" json:"created_at"`
-	UpdatedAt time.Time `gorm:"not null;default:now()" json:"updated_at"`
+	IsDefault  bool       `gorm:"not null;default:false" json:"is_default"`
+	LastUsedAt *time.Time `json:"last_used_at,omitempty"`
+
+	CreatedAt time.Time      `gorm:"not null;default:now()" json:"created_at"`
+	UpdatedAt time.Time      `gorm:"not null;default:now()" json:"updated_at"`
+	DeletedAt gorm.DeletedAt `gorm:"index" json:"-"`
 }
 
 // Import Statuses

@@ -21,45 +21,48 @@ const (
 )
 
 type Delivery struct {
-	ID                uuid.UUID  `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
-	BusinessID        uuid.UUID  `gorm:"type:uuid;not null;index" json:"business_id"`
-	OrderID           uuid.UUID  `gorm:"type:uuid;not null;uniqueIndex" json:"order_id"`
-	AddressID         uuid.UUID  `gorm:"-" json:"-"`
-	RiderID           *uuid.UUID `gorm:"type:uuid;index" json:"rider_id,omitempty"`
-	Status            string     `gorm:"type:varchar(24);not null;default:unassigned" json:"status"`
-	Recipient         string     `gorm:"type:varchar(120);not null;default:''" json:"recipient"`
-	Phone             string     `gorm:"type:varchar(50);not null;default:''" json:"phone"`
-	AddressLine1      string     `gorm:"column:address_line_1;type:varchar(255);not null" json:"address_line_1"`
-	AddressLine2      string     `gorm:"column:address_line_2;type:varchar(255);not null;default:''" json:"address_line_2"`
-	City              string     `gorm:"type:varchar(100);not null;default:''" json:"city"`
-	State             string     `gorm:"type:varchar(100);not null;default:''" json:"state"`
-	Country           string     `gorm:"type:varchar(100);not null;default:''" json:"country"`
-	PostalCode        string     `gorm:"type:varchar(32);not null;default:''" json:"postal_code"`
-	FeeMinor          int64      `gorm:"not null;default:0" json:"fee_minor"`
-	AssignedBy        *uuid.UUID `gorm:"type:uuid" json:"assigned_by,omitempty"`
-	AssignedAt        *time.Time `gorm:"type:timestamptz" json:"assigned_at,omitempty"`
-	AcceptedAt        *time.Time `gorm:"type:timestamptz" json:"accepted_at,omitempty"`
-	ArrivedAt         *time.Time `gorm:"type:timestamptz" json:"arrived_at,omitempty"`
-	PickedUpAt        *time.Time `gorm:"type:timestamptz" json:"picked_up_at,omitempty"`
-	InTransitAt       *time.Time `gorm:"type:timestamptz" json:"in_transit_at,omitempty"`
-	DeliveredAt       *time.Time `gorm:"type:timestamptz" json:"delivered_at,omitempty"`
-	FailedAt          *time.Time `gorm:"type:timestamptz" json:"failed_at,omitempty"`
-	ReturnedAt        *time.Time `gorm:"type:timestamptz" json:"returned_at,omitempty"`
-	CancelledAt       *time.Time `gorm:"type:timestamptz" json:"cancelled_at,omitempty"`
-	CurrentLatitude   *float64   `gorm:"type:double precision" json:"current_latitude,omitempty"`
-	CurrentLongitude  *float64   `gorm:"type:double precision" json:"current_longitude,omitempty"`
-	LocationAccuracyM *float64   `gorm:"type:double precision" json:"location_accuracy_m,omitempty"`
-	LocationUpdatedAt *time.Time `gorm:"type:timestamptz" json:"location_updated_at,omitempty"`
-	ETAMinutes        *int       `gorm:"type:integer" json:"eta_minutes,omitempty"`
-	ETAUpdatedAt      *time.Time `gorm:"type:timestamptz" json:"eta_updated_at,omitempty"`
-	PickupProofURL    string     `gorm:"type:text;not null;default:''" json:"pickup_proof_url"`
-	PickupProofAt     *time.Time `gorm:"type:timestamptz" json:"pickup_proof_at,omitempty"`
-	DeliveryProofURL  string     `gorm:"type:text;not null;default:''" json:"delivery_proof_url"`
-	DeliveryProofAt   *time.Time `gorm:"type:timestamptz" json:"delivery_proof_at,omitempty"`
-	IssueReason       string     `gorm:"type:varchar(80);not null;default:''" json:"issue_reason"`
-	IssueNote         string     `gorm:"type:text;not null;default:''" json:"issue_note"`
-	CreatedAt         time.Time  `gorm:"not null;default:now()" json:"created_at"`
-	UpdatedAt         time.Time  `gorm:"not null;default:now()" json:"updated_at"`
+	ID                 uuid.UUID  `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
+	BusinessID         uuid.UUID  `gorm:"type:uuid;not null;index" json:"business_id"`
+	OrderID            uuid.UUID  `gorm:"type:uuid;not null;uniqueIndex" json:"order_id"`
+	AddressID          uuid.UUID  `gorm:"-" json:"-"`
+	RiderID            *uuid.UUID `gorm:"type:uuid;index" json:"rider_id,omitempty"`
+	Status             string     `gorm:"type:varchar(24);not null;default:unassigned" json:"status"`
+	Provider           string     `gorm:"type:varchar(40);not null;default:''" json:"provider,omitempty"`
+	ProviderBookingRef string     `gorm:"type:varchar(160);not null;default:''" json:"provider_booking_ref,omitempty"`
+	ProviderStatus     string     `gorm:"type:varchar(40);not null;default:''" json:"provider_status,omitempty"`
+	Recipient          string     `gorm:"type:varchar(120);not null;default:''" json:"recipient"`
+	Phone              string     `gorm:"type:varchar(50);not null;default:''" json:"phone"`
+	AddressLine1       string     `gorm:"column:address_line_1;type:varchar(255);not null" json:"address_line_1"`
+	AddressLine2       string     `gorm:"column:address_line_2;type:varchar(255);not null;default:''" json:"address_line_2"`
+	City               string     `gorm:"type:varchar(100);not null;default:''" json:"city"`
+	State              string     `gorm:"type:varchar(100);not null;default:''" json:"state"`
+	Country            string     `gorm:"type:varchar(100);not null;default:''" json:"country"`
+	PostalCode         string     `gorm:"type:varchar(32);not null;default:''" json:"postal_code"`
+	FeeMinor           int64      `gorm:"not null;default:0" json:"fee_minor"`
+	AssignedBy         *uuid.UUID `gorm:"type:uuid" json:"assigned_by,omitempty"`
+	AssignedAt         *time.Time `gorm:"type:timestamptz" json:"assigned_at,omitempty"`
+	AcceptedAt         *time.Time `gorm:"type:timestamptz" json:"accepted_at,omitempty"`
+	ArrivedAt          *time.Time `gorm:"type:timestamptz" json:"arrived_at,omitempty"`
+	PickedUpAt         *time.Time `gorm:"type:timestamptz" json:"picked_up_at,omitempty"`
+	InTransitAt        *time.Time `gorm:"type:timestamptz" json:"in_transit_at,omitempty"`
+	DeliveredAt        *time.Time `gorm:"type:timestamptz" json:"delivered_at,omitempty"`
+	FailedAt           *time.Time `gorm:"type:timestamptz" json:"failed_at,omitempty"`
+	ReturnedAt         *time.Time `gorm:"type:timestamptz" json:"returned_at,omitempty"`
+	CancelledAt        *time.Time `gorm:"type:timestamptz" json:"cancelled_at,omitempty"`
+	CurrentLatitude    *float64   `gorm:"type:double precision" json:"current_latitude,omitempty"`
+	CurrentLongitude   *float64   `gorm:"type:double precision" json:"current_longitude,omitempty"`
+	LocationAccuracyM  *float64   `gorm:"type:double precision" json:"location_accuracy_m,omitempty"`
+	LocationUpdatedAt  *time.Time `gorm:"type:timestamptz" json:"location_updated_at,omitempty"`
+	ETAMinutes         *int       `gorm:"type:integer" json:"eta_minutes,omitempty"`
+	ETAUpdatedAt       *time.Time `gorm:"type:timestamptz" json:"eta_updated_at,omitempty"`
+	PickupProofURL     string     `gorm:"type:text;not null;default:''" json:"pickup_proof_url"`
+	PickupProofAt      *time.Time `gorm:"type:timestamptz" json:"pickup_proof_at,omitempty"`
+	DeliveryProofURL   string     `gorm:"type:text;not null;default:''" json:"delivery_proof_url"`
+	DeliveryProofAt    *time.Time `gorm:"type:timestamptz" json:"delivery_proof_at,omitempty"`
+	IssueReason        string     `gorm:"type:varchar(80);not null;default:''" json:"issue_reason"`
+	IssueNote          string     `gorm:"type:text;not null;default:''" json:"issue_note"`
+	CreatedAt          time.Time  `gorm:"not null;default:now()" json:"created_at"`
+	UpdatedAt          time.Time  `gorm:"not null;default:now()" json:"updated_at"`
 
 	OrderNumber             string          `gorm:"-" json:"order_number"`
 	OrderTotal              int64           `gorm:"-" json:"order_total"`

@@ -31,6 +31,9 @@ func RegisterRoutes(router fiber.Router, h *Handler) {
 	g.Post("/payment/payconnect/test", h.TestPayConnectConnection)
 	g.Get("/payment/payconnect/providers", h.ListPayConnectProviders)
 	g.Put("/payment/payconnect/preferred-provider", h.SetPayConnectPreferredProvider)
+	g.Post("/payment/paystack/connect", h.ConnectPaystack)
+	g.Delete("/payment/paystack", h.DisconnectPaystack)
+	g.Post("/payment/paystack/test", h.TestPaystackConnection)
 
 	// Automation rules
 	g.Get("/rules", h.ListAutomationRules)
@@ -48,4 +51,5 @@ func RegisterRoutes(router fiber.Router, h *Handler) {
 // RegisterPublicRoutes mounts public webhook routes (no auth required).
 func RegisterPublicRoutes(router fiber.Router, h *Handler) {
 	router.Post("/webhooks/payconnect/:businessID", h.HandlePayConnectWebhook)
+	router.Post("/webhooks/paystack/:businessID", h.HandlePaystackWebhook)
 }

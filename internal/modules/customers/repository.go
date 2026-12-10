@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"gorm.io/gorm"
@@ -198,6 +200,7 @@ func (r *Repository) ListAddresses(ctx context.Context, businessID, customerID u
 	var addresses []CustomerAddress
 	err := r.db.WithContext(ctx).
 		Where("business_id = ? AND customer_id = ?", businessID, customerID).
+		Order("is_default DESC, last_used_at DESC NULLS LAST, created_at DESC").
 		Find(&addresses).Error
 	return addresses, err
 }
@@ -220,7 +223,76 @@ func (r *Repository) CreateAddress(ctx context.Context, address *CustomerAddress
 	if address.ID == uuid.Nil {
 		address.ID = uuid.New()
 	}
-	return r.db.WithContext(ctx).Create(address).Error
+	now := time.Now().UTC()
+	if address.LastUsedAt == nil {
+		address.LastUsedAt = &now
+	}
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var live int64
+		if err := tx.Model(&CustomerAddress{}).
+			Where("business_id = ? AND customer_id = ?", address.BusinessID, address.CustomerID).
+			Count(&live).Error; err != nil {
+			return fmt.Errorf("count customer addresses: %w", err)
+		}
+		if live == 0 {
+			address.IsDefault = true
+		}
+		if address.IsDefault {
+			if err := tx.Model(&CustomerAddress{}).
+				Where("business_id = ? AND customer_id = ? AND id <> ?", address.BusinessID, address.CustomerID, address.ID).
+				Update("is_default", false).Error; err != nil {
+				return fmt.Errorf("clear default address: %w", err)
+			}
+		}
+		return tx.Create(address).Error
+	})
+}
+
+// TouchAddress marks a saved address as recently used.
+func (r *Repository) TouchAddress(ctx context.Context, businessID, customerID, addressID uuid.UUID) error {
+	result := r.db.WithContext(ctx).
+		Model(&CustomerAddress{}).
+		Where("id = ? AND customer_id = ? AND business_id = ?", addressID, customerID, businessID).
+		Update("last_used_at", time.Now().UTC())
+	if result.Error != nil {
+		return fmt.Errorf("touch customer address: %w", result.Error)
+	}
+	if result.RowsAffected == 0 {
+		return gorm.ErrRecordNotFound
+	}
+	return nil
+}
+
+// FindNearbyAddress finds a live address within the radius. It is used to stop
+// the same pin being saved twice.
+func (r *Repository) FindNearbyAddress(ctx context.Context, businessID, customerID uuid.UUID, lat, lng, withinMeters float64) (*CustomerAddress, error) {
+	rows, err := r.ListAddresses(ctx, businessID, customerID)
+	if err != nil {
+		return nil, err
+	}
+	var best *CustomerAddress
+	bestMeters := withinMeters
+	for i := range rows {
+		if rows[i].Latitude == nil || rows[i].Longitude == nil {
+			continue
+		}
+		metres := haversineMeters(lat, lng, *rows[i].Latitude, *rows[i].Longitude)
+		if metres <= bestMeters {
+			best = &rows[i]
+			bestMeters = metres
+		}
+	}
+	return best, nil
+}
+
+func haversineMeters(lat1, lng1, lat2, lng2 float64) float64 {
+	const earthRadiusM = 6371000.0
+	rad := math.Pi / 180
+	dLat := (lat2 - lat1) * rad
+	dLng := (lng2 - lng1) * rad
+	a := math.Sin(dLat/2)*math.Sin(dLat/2) +
+		math.Cos(lat1*rad)*math.Cos(lat2*rad)*math.Sin(dLng/2)*math.Sin(dLng/2)
+	return 2 * earthRadiusM * math.Asin(math.Sqrt(a))
 }
 
 func (r *Repository) UpdateAddress(ctx context.Context, address *CustomerAddress) error {

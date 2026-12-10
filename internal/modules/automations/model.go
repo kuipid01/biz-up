@@ -96,6 +96,22 @@ type PayConnectConnection struct {
 
 func (PayConnectConnection) TableName() string { return "payconnect_connections" }
 
+// PaystackConnection is one merchant's own Paystack account. Store payments
+// settle there, so the secret key never belongs to the platform.
+type PaystackConnection struct {
+	ID         uuid.UUID `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
+	BusinessID uuid.UUID `gorm:"type:uuid;not null;uniqueIndex"                 json:"business_id"`
+	SecretKey  string    `gorm:"type:text;not null;default:''"                  json:"-"`
+	PublicKey  string    `gorm:"type:varchar(255);not null;default:''"          json:"paystack_public_key,omitempty"`
+	KeyLast4   string    `gorm:"type:varchar(4);not null;default:''"            json:"paystack_key_last4,omitempty"`
+	Currency   string    `gorm:"type:varchar(3);not null;default:''"            json:"paystack_currency,omitempty"`
+	Connected  bool      `gorm:"not null;default:false"                         json:"paystack_connected"`
+	CreatedAt  time.Time `gorm:"not null;default:now()"                         json:"created_at"`
+	UpdatedAt  time.Time `gorm:"not null;default:now()"                         json:"updated_at"`
+}
+
+func (PaystackConnection) TableName() string { return "paystack_connections" }
+
 // ─── Automation Rules ────────────────────────────────────────────────────────
 
 // TriggerType is the event that starts an automation.
@@ -154,7 +170,7 @@ type AutomationLog struct {
 	TriggerData models.JSONB `gorm:"type:jsonb;default:'{}'"                        json:"trigger_data"`
 	Result      models.JSONB `gorm:"type:jsonb;default:'{}'"                        json:"result"`
 	Status      string       `gorm:"type:varchar(20);not null;default:'success'"    json:"status"`
-	ErrorMsg    string       `gorm:"type:text"                                      json:"error_message,omitempty"`
+	ErrorMsg    string       `gorm:"column:error_message;type:text;not null;default:''" json:"error_message,omitempty"`
 	CreatedAt   time.Time    `gorm:"not null;default:now()"                         json:"created_at"`
 }
 

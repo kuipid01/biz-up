@@ -270,6 +270,13 @@ func (s *Service) GetOrder(ctx context.Context, businessID, orderID uuid.UUID) (
 	return order, nil
 }
 
+// SyncDeliveryFee applies an accepted delivery quote to a pending order so the
+// customer pays subtotal plus the quoted fee, never a stale fee.
+func (s *Service) SyncDeliveryFee(ctx context.Context, businessID, orderID uuid.UUID, fee int64) (*Order, error) {
+	fee = max(fee, 0)
+	return s.UpdateOrder(ctx, businessID, orderID, UpdateOrderDTO{DeliveryFee: &fee})
+}
+
 func (s *Service) UpdateOrder(ctx context.Context, businessID, orderID uuid.UUID, dto UpdateOrderDTO) (*Order, error) {
 	order, err := s.GetOrder(ctx, businessID, orderID)
 	if err != nil {
@@ -419,12 +426,25 @@ func (s *Service) VerifyOrderPayment(ctx context.Context, businessID, orderID uu
 
 // MarkPaidByReference marks the order as paid using its order number or external reference.
 func (s *Service) MarkPaidByReference(ctx context.Context, businessID uuid.UUID, reference string) (*Order, error) {
+	return s.MarkPaidByReferenceAmount(ctx, businessID, reference, 0)
+}
+
+// MarkPaidByReferenceAmount settles an order only when the paid amount matches
+// the order total. A duplicate event returns the paid order without emitting a
+// second event.
+func (s *Service) MarkPaidByReferenceAmount(ctx context.Context, businessID uuid.UUID, reference string, amountMinor int64) (*Order, error) {
 	if businessID == uuid.Nil || strings.TrimSpace(reference) == "" {
 		return nil, apperrors.Invalid(fmt.Errorf("business_id and reference are required"))
 	}
 	order, err := s.repo.GetOrderByReferenceOrNumber(ctx, businessID, strings.TrimSpace(reference))
 	if err != nil {
 		return nil, err
+	}
+	if order.PaymentStatus == PaymentStatusPaid {
+		return order, nil
+	}
+	if amountMinor > 0 && amountMinor != order.Total {
+		return nil, apperrors.Invalid(fmt.Errorf("paid amount %d does not match order total %d", amountMinor, order.Total))
 	}
 	order.PaymentStatus = PaymentStatusPaid
 	if order.OrderStatus == OrderStatusPending {
@@ -440,4 +460,17 @@ func (s *Service) MarkPaidByReference(ctx context.Context, businessID uuid.UUID,
 func generateOrderNumber() string {
 	now := time.Now()
 	return fmt.Sprintf("ORD-%s-%04d", now.Format("20060102"), rand.Intn(10000))
+}
+
+// SetDeliveryState moves the order along the delivery flow. Only named states
+// are accepted so a bad caller cannot invent one.
+func (s *Service) SetDeliveryState(ctx context.Context, businessID, orderID uuid.UUID, state string) error {
+	switch state {
+	case "", "cart", "fulfillment_chosen", "address_set", "quoted", "quote_accepted",
+		"awaiting_payment", "paid", "dispatching", "in_transit", "delivered",
+		"dispatch_failed", "payment_failed", "expired":
+	default:
+		return apperrors.Invalid(fmt.Errorf("unknown delivery state %q", state))
+	}
+	return s.repo.UpdateDeliveryState(ctx, businessID, orderID, state)
 }

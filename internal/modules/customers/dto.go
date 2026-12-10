@@ -34,29 +34,35 @@ type CreateIdentityDTO struct {
 }
 
 type CreateAddressDTO struct {
-	Label        string  `json:"label"`
-	Recipient    string  `json:"recipient"`
-	Phone        *string `json:"phone,omitempty"`
-	AddressLine1 string  `json:"address_line_1"`
-	AddressLine2 *string `json:"address_line_2,omitempty"`
-	City         string  `json:"city"`
-	State        string  `json:"state"`
-	Country      string  `json:"country"`
-	PostalCode   *string `json:"postal_code,omitempty"`
-	IsDefault    bool    `json:"is_default"`
+	Label        string   `json:"label"`
+	Recipient    string   `json:"recipient"`
+	Phone        *string  `json:"phone,omitempty"`
+	AddressLine1 string   `json:"address_line_1"`
+	AddressLine2 *string  `json:"address_line_2,omitempty"`
+	City         string   `json:"city"`
+	State        string   `json:"state"`
+	Country      string   `json:"country"`
+	PostalCode   *string  `json:"postal_code,omitempty"`
+	Latitude     *float64 `json:"latitude,omitempty"`
+	Longitude    *float64 `json:"longitude,omitempty"`
+	Landmark     string   `json:"landmark,omitempty"`
+	IsDefault    bool     `json:"is_default"`
 }
 
 type UpdateAddressDTO struct {
-	Label        *string `json:"label,omitempty"`
-	Recipient    *string `json:"recipient,omitempty"`
-	Phone        *string `json:"phone,omitempty"`
-	AddressLine1 *string `json:"address_line_1,omitempty"`
-	AddressLine2 *string `json:"address_line_2,omitempty"`
-	City         *string `json:"city,omitempty"`
-	State        *string `json:"state,omitempty"`
-	Country      *string `json:"country,omitempty"`
-	PostalCode   *string `json:"postal_code,omitempty"`
-	IsDefault    *bool   `json:"is_default,omitempty"`
+	Label        *string  `json:"label,omitempty"`
+	Recipient    *string  `json:"recipient,omitempty"`
+	Phone        *string  `json:"phone,omitempty"`
+	AddressLine1 *string  `json:"address_line_1,omitempty"`
+	AddressLine2 *string  `json:"address_line_2,omitempty"`
+	City         *string  `json:"city,omitempty"`
+	State        *string  `json:"state,omitempty"`
+	Country      *string  `json:"country,omitempty"`
+	PostalCode   *string  `json:"postal_code,omitempty"`
+	Latitude     *float64 `json:"latitude,omitempty"`
+	Longitude    *float64 `json:"longitude,omitempty"`
+	Landmark     *string  `json:"landmark,omitempty"`
+	IsDefault    *bool    `json:"is_default,omitempty"`
 }
 
 type CustomerImportRowPreview struct {

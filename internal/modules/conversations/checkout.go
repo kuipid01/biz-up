@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sort"
@@ -16,6 +17,7 @@ import (
 	"github.com/kuipid01/bizup/internal/database/models"
 	"github.com/kuipid01/bizup/internal/modules/conversations/assistant"
 	"github.com/kuipid01/bizup/internal/modules/deliveries"
+	"github.com/kuipid01/bizup/internal/modules/deliveryhub"
 	"github.com/kuipid01/bizup/internal/modules/orders"
 )
 
@@ -26,11 +28,13 @@ type OrderGateway interface {
 	CreateOrder(ctx context.Context, businessID uuid.UUID, dto orders.CreateOrderDTO) (*orders.Order, error)
 	GetOrder(ctx context.Context, businessID, orderID uuid.UUID) (*orders.Order, error)
 	UpdatePendingOrderItems(ctx context.Context, businessID, orderID uuid.UUID, items []orders.CreateOrderItemDTO, discount, deliveryFee, tax int64) (*orders.Order, error)
+	SetDeliveryState(ctx context.Context, businessID, orderID uuid.UUID, state string) error
+	SyncDeliveryFee(ctx context.Context, businessID, orderID uuid.UUID, fee int64) (*orders.Order, error)
 }
 
 // AssistantPaymentGateway is implemented by automations.Service. It exposes the
-// store's enabled payment methods (from payment_settings) and PayConnect hosted
-// checkout links without leaking PayConnect credentials to the AI package.
+// store's enabled payment methods (from payment_settings) and hosted card
+// checkout links without leaking payment credentials to the AI package.
 type AssistantPaymentGateway interface {
 	GetPaymentOptions(ctx context.Context, businessID uuid.UUID) (*assistant.PaymentOptions, error)
 	CreateStorePaymentLink(ctx context.Context, businessID uuid.UUID, req assistant.PaymentLinkRequest) (string, error)
@@ -68,7 +72,7 @@ type assistantCheckoutRepo interface {
 
 const (
 	checkoutMethodBankTransfer = "bank_transfer"
-	checkoutMethodPayConnect   = "payconnect"
+	checkoutMethodCard         = "card"
 	checkoutMethodCOD          = "cod"
 )
 
@@ -186,6 +190,18 @@ func (s *Service) deliveryContext(ctx context.Context, conv *Conversation, draft
 }
 
 func (s *Service) deliveryQuote(ctx context.Context, businessID uuid.UUID, draft assistant.DraftOrder) assistant.DeliveryQuote {
+	if s.deliveryHubQuote != nil && draft.Delivery != nil && draft.Delivery.Latitude != 0 && draft.Delivery.Longitude != 0 {
+		quote, err := s.deliveryHubQuote.CheckoutQuote(ctx, businessID,
+			deliveryhub.Point{Lat: draft.Delivery.Latitude, Lng: draft.Delivery.Longitude},
+			draft.SubtotalMinor-draft.DiscountMinor)
+		if err == nil && quote != nil && quote.OK {
+			zoneName, zoneID := "", ""
+			if quote.Zone != nil {
+				zoneName, zoneID = quote.Zone.Name, quote.Zone.ID
+			}
+			return assistant.DeliveryQuote{Required: true, FeeMinor: quote.FeeMinor, ZoneName: zoneName, ZoneID: zoneID}
+		}
+	}
 	if s.paymentGateway == nil {
 		return assistant.DeliveryQuote{}
 	}
@@ -306,7 +322,7 @@ func (s *Service) businessCurrency(ctx context.Context, businessID uuid.UUID) st
 	return strings.ToUpper(strings.TrimSpace(business.Currency))
 }
 
-// paymentReceiptEmail picks the address PayConnect sends the receipt to. The
+// paymentReceiptEmail picks the address the card provider sends the receipt to. The
 // customer's own email wins; the store owner's account email is the fallback so
 // a WhatsApp customer without an email can still pay.
 func (s *Service) paymentReceiptEmail(ctx context.Context, conv *Conversation) string {
@@ -660,24 +676,83 @@ func (s *Service) checkout(ctx context.Context, req assistant.CheckoutRequest) (
 		draft.CODConfirmationFingerprint = ""
 	}
 
-	// PayConnect rejects a payment without a payer email, so settle it before an
+	// A hosted card checkout rejects a payment without a payer email, so settle it before an
 	// order (and a payable link) exists.
 	receiptEmail := ""
-	if method == checkoutMethodPayConnect {
+	if method == checkoutMethodCard {
 		receiptEmail = s.paymentReceiptEmail(ctx, conv)
 		if receiptEmail == "" {
 			return &assistant.CheckoutResult{
 				Context:        current,
 				Message:        "I need an email address to create the secure payment link. Let me connect you with the store owner so they can add one.",
 				Handover:       true,
-				HandoverReason: "No customer or store email is available for the PayConnect receipt.",
+				HandoverReason: "No customer or store email is available for the card payment receipt.",
 			}, nil
 		}
+	}
+
+	// Price the destination again with the live Hub config. A changed fee must
+	// be confirmed by the customer before any money is taken.
+	var acceptedQuote *deliveryhub.CheckoutQuote
+	quoteChanged := false
+	if s.deliveryHubQuote != nil && draft.Delivery != nil && validCoordinates(draft.Delivery.Latitude, draft.Delivery.Longitude) {
+		live := s.checkoutQuote(ctx, req.BusinessID, draft)
+		if live == nil || !live.OK {
+			message := "Delivery is not available for this address right now. Choose another address or pick up instead."
+			if live != nil && live.Message != "" {
+				message = live.Message
+			}
+			return &assistant.CheckoutResult{Context: current, Message: message}, nil
+		}
+		if req.QuoteHash != "" && live.InputsHash != "" && req.QuoteHash != live.InputsHash {
+			quoteChanged = true
+		}
+		acceptedQuote = live
+		draft.ShippingFeeMinor = live.FeeMinor
+		draft.Recalculate(draft.Currency)
+	}
+	if quoteChanged {
+		if err := repo.SaveDraftOrder(ctx, req.BusinessID, conv.ID, encodeDraftOrder(draft), conv.ActiveOrderID); err != nil {
+			return nil, err
+		}
+		return &assistant.CheckoutResult{
+			Context: s.buildOrderContext(ctx, conv, draft),
+			Message: fmt.Sprintf("The delivery fee changed to %s. Your new total is %s. Confirm the new price to continue.",
+				assistant.FormatMoney(draft.ShippingFeeMinor, draft.Currency),
+				assistant.FormatMoney(draft.TotalMinor, draft.Currency)),
+		}, nil
 	}
 
 	order, err := s.ensurePendingOrder(ctx, conv, draft)
 	if err != nil {
 		return nil, err
+	}
+	if acceptedQuote != nil && s.deliveryHubQuote != nil {
+		var addressID *uuid.UUID
+		if draft.Delivery.AddressID != uuid.Nil {
+			addressID = &draft.Delivery.AddressID
+		}
+		accepted, err := s.deliveryHubQuote.AcceptCheckoutQuote(ctx, req.BusinessID, order.ID, addressID,
+			deliveryhub.Point{Lat: draft.Delivery.Latitude, Lng: draft.Delivery.Longitude},
+			draft.SubtotalMinor-draft.DiscountMinor, req.QuoteHash)
+		if err != nil {
+			var stale *deliveryhub.StaleQuoteError
+			if errors.As(err, &stale) && stale.Fresh != nil {
+				draft.ShippingFeeMinor = stale.Fresh.FeeMinor
+				draft.Recalculate(draft.Currency)
+				if saveErr := repo.SaveDraftOrder(ctx, req.BusinessID, conv.ID, encodeDraftOrder(draft), &order.ID); saveErr != nil {
+					return nil, saveErr
+				}
+				message := fmt.Sprintf("The delivery fee changed to %s. Your new total is %s. Confirm the new price to continue.",
+					assistant.FormatMoney(stale.Fresh.FeeMinor, draft.Currency),
+					assistant.FormatMoney(draft.TotalMinor, draft.Currency))
+				return &assistant.CheckoutResult{Context: s.buildOrderContext(ctx, conv, draft), Message: message}, nil
+			}
+			return nil, err
+		}
+		if order, err = s.orderGateway.SyncDeliveryFee(ctx, req.BusinessID, order.ID, accepted.FeeMinor); err != nil {
+			return nil, err
+		}
 	}
 
 	// The order owns the money. Copy its authoritative amounts back onto the
@@ -697,7 +772,7 @@ func (s *Service) checkout(ctx context.Context, req assistant.CheckoutRequest) (
 	case checkoutMethodBankTransfer:
 		draft.AwaitingReceipt = true
 		message = bankTransferInstructions(order, bank)
-	case checkoutMethodPayConnect:
+	case checkoutMethodCard:
 		if s.paymentGateway == nil {
 			return nil, fmt.Errorf("payment gateway is not configured")
 		}
@@ -717,11 +792,11 @@ func (s *Service) checkout(ctx context.Context, req assistant.CheckoutRequest) (
 				Context:        current,
 				Message:        "I couldn't create a secure payment link for this order. Let me connect you with the store owner to finish payment.",
 				Handover:       true,
-				HandoverReason: "Could not create a PayConnect payment link for order " + order.OrderNumber,
+				HandoverReason: "Could not create a card payment link for order " + order.OrderNumber,
 			}, nil
 		}
 		draft.PaymentLink = link
-		message = payConnectInstructions(order, link)
+		message = cardPaymentInstructions(order, link)
 	case checkoutMethodCOD:
 		message = cashOnDeliveryInstructions(order)
 	default:
@@ -848,7 +923,7 @@ func bankTransferInstructions(order *orders.Order, bank assistant.BankDetails) s
 	return b.String()
 }
 
-func payConnectInstructions(order *orders.Order, link string) string {
+func cardPaymentInstructions(order *orders.Order, link string) string {
 	money := assistant.FormatMoney(order.Total, order.Currency)
 	return fmt.Sprintf("Order %s is ready. Total: %s.\n\nPay securely here: %s\n\nYour order is confirmed as paid automatically once the payment completes.",
 		order.OrderNumber, money, link)

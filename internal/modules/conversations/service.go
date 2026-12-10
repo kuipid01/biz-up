@@ -12,6 +12,7 @@ import (
 
 	"github.com/kuipid01/bizup/internal/database/models"
 	"github.com/kuipid01/bizup/internal/modules/customers"
+	"github.com/kuipid01/bizup/internal/modules/deliveryhub"
 	"github.com/kuipid01/bizup/internal/modules/integrations/whatsapp"
 	apperrors "github.com/kuipid01/bizup/internal/platform/errors"
 )
@@ -60,6 +61,21 @@ type CustomerFinder interface {
 type CustomerAddressGateway interface {
 	ListAddresses(ctx context.Context, businessID, customerID uuid.UUID) ([]customers.CustomerAddress, error)
 	CreateAddress(ctx context.Context, businessID, customerID uuid.UUID, dto customers.CreateAddressDTO) (*customers.CustomerAddress, error)
+	TouchAddress(ctx context.Context, businessID, customerID, addressID uuid.UUID) error
+	FindNearbyAddress(ctx context.Context, businessID, customerID uuid.UUID, lat, lng, withinMeters float64) (*customers.CustomerAddress, error)
+	DeleteAddress(ctx context.Context, businessID, customerID, addressID uuid.UUID) error
+}
+
+// DeliveryHubQuoteGateway is the customer-facing side of the Delivery Hub
+// engine. The public checkout uses it so a customer and a merchant always see
+// the same price.
+type DeliveryHubQuoteGateway interface {
+	CheckoutQuote(ctx context.Context, businessID uuid.UUID, destination deliveryhub.Point, subtotalMinor int64) (*deliveryhub.CheckoutQuote, error)
+	OfferCheckoutQuote(ctx context.Context, businessID uuid.UUID, destination deliveryhub.Point, subtotalMinor int64) (*deliveryhub.CheckoutQuote, error)
+	Options(ctx context.Context, businessID uuid.UUID) (*deliveryhub.CheckoutOptions, error)
+	AcceptCheckoutQuote(ctx context.Context, businessID, orderID uuid.UUID, addressID *uuid.UUID, destination deliveryhub.Point, subtotalMinor int64, quoteHash string) (*deliveryhub.QuoteRecord, error)
+	SetOrderDeliveryState(ctx context.Context, businessID, orderID uuid.UUID, state string) error
+	BookProviderOrder(ctx context.Context, businessID, orderID uuid.UUID) (string, error)
 }
 
 type WhatsAppMessageSender interface {
@@ -75,6 +91,7 @@ type Service struct {
 	deliveryGateway   DeliveryGateway
 	pricing           PricingGateway
 	customerAddresses CustomerAddressGateway
+	deliveryHubQuote  DeliveryHubQuoteGateway
 	now               func() time.Time
 	hub               *Hub
 	publicWebURL      string
@@ -109,6 +126,12 @@ func (s *Service) SetAssistantCheckout(orders OrderGateway, payments AssistantPa
 // delivery addresses.
 func (s *Service) SetCustomerAddresses(addresses CustomerAddressGateway) {
 	s.customerAddresses = addresses
+}
+
+// SetDeliveryHubQuote makes the Delivery Hub engine the source of customer
+// delivery prices.
+func (s *Service) SetDeliveryHubQuote(gateway DeliveryHubQuoteGateway) {
+	s.deliveryHubQuote = gateway
 }
 
 // SetPricing gives the assistant a policy-checked way to quote a line and make

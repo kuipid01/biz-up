@@ -23,7 +23,7 @@ func NewRepository(db *gorm.DB) *Repository {
 }
 
 // BusinessOwnerEmail returns the business owner's account email. It is the
-// receipt address when the chat customer has none of their own: PayConnect
+// receipt address when the chat customer has none of their own: the card provider
 // requires an email on every payment.
 func (r *Repository) BusinessOwnerEmail(ctx context.Context, businessID uuid.UUID) (string, error) {
 	var email string

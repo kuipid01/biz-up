@@ -30,6 +30,7 @@ import (
 	"github.com/kuipid01/bizup/internal/modules/conversations/assistant"
 	"github.com/kuipid01/bizup/internal/modules/customers"
 	"github.com/kuipid01/bizup/internal/modules/deliveries"
+	"github.com/kuipid01/bizup/internal/modules/deliveryhub"
 	"github.com/kuipid01/bizup/internal/modules/emailstudio"
 	"github.com/kuipid01/bizup/internal/modules/integrations/whatsapp"
 	"github.com/kuipid01/bizup/internal/modules/orders"
@@ -244,6 +245,10 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 	deliveryHandler.SetMediaStore(deliveryMediaStore)
 	deliveries.RegisterRoutes(protectedCatalogue, deliveryHandler)
 	deliveries.RegisterPublicRoutes(api, deliveryHandler)
+	deliveryHubService := deliveryhub.NewService(deliveryhub.NewRepository(db))
+	deliveryHubHandler := deliveryhub.NewHandler(deliveryHubService)
+	deliveryhub.RegisterRoutes(protectedCatalogue, deliveryHubHandler)
+	deliveryhub.RegisterPublicRoutes(api, deliveryHubHandler)
 	orderService.SetDeliveryCanceller(deliveryService)
 	orderService.SetDeliveryFeeUpdater(deliveryService)
 
@@ -257,6 +262,7 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 		return fmt.Errorf("initialize credential encryptor: %w", err)
 	}
 	whatsappService.SetEncryptor(encryptor)
+	deliveryHubService.SetEncryptor(encryptor)
 	whatsappService.SetLogger(logger)
 	migrated, err := crypto.MigratePlaintextCredentials(context.Background(), db, encryptor)
 	if err != nil {
@@ -486,10 +492,23 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 
 	automationsRepo := automations.NewRepository(db)
 	automationsService := automations.NewService(automationsRepo)
+	// Merchant store checkout calls Paystack directly; keep the API root in one
+	// place so a sandbox or mock can stand in for tests.
+	if base := strings.TrimSpace(cfg.PaystackBaseURL); base != "" {
+		automations.PaystackStoreBaseURL = base
+	}
 	automationsService.SetBankDirectory(automations.NewPaystackBankDirectory(cfg.PaystackSecretKey, cfg.PaystackBaseURL))
-	automationsService.SetOrderPaidHook(func(ctx context.Context, businessID uuid.UUID, reference string) error {
-		_, err := orderService.MarkPaidByReference(ctx, businessID, reference)
-		return err
+	automationsService.SetOrderPaidHook(func(ctx context.Context, businessID uuid.UUID, reference string, amountMinor int64) error {
+		order, err := orderService.MarkPaidByReferenceAmount(ctx, businessID, reference, amountMinor)
+		if err != nil {
+			return err
+		}
+		if order != nil {
+			if err := conversationService.ConfirmPaidOrder(ctx, businessID, order.ID); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 	// The AI assistant turns a conversation cart into a real WhatsApp order,
 	// prices delivery from the store's zones, sends the Mapbox address page and
@@ -497,6 +516,7 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 	// the API. All of them are resolved lazily per assistant job.
 	conversationService.SetAssistantCheckout(orderService, automationsService, deliveryService)
 	conversationService.SetCustomerAddresses(customerService)
+	conversationService.SetDeliveryHubQuote(deliveryHubService)
 	// Discounts go through the same policy engine the dashboard configures, so
 	// the assistant can only concede what the store allows.
 	conversationService.SetPricing(conversations.NewPricingGateway(pricingService))

@@ -187,6 +187,9 @@ func (s *Service) CreateAddress(ctx context.Context, businessID, customerID uuid
 		State:        strings.TrimSpace(dto.State),
 		Country:      strings.TrimSpace(dto.Country),
 		PostalCode:   dto.PostalCode,
+		Latitude:     dto.Latitude,
+		Longitude:    dto.Longitude,
+		Landmark:     strings.TrimSpace(dto.Landmark),
 		IsDefault:    dto.IsDefault,
 	}
 
@@ -229,6 +232,15 @@ func (s *Service) UpdateAddress(ctx context.Context, businessID, customerID, add
 	if dto.Country != nil {
 		address.Country = strings.TrimSpace(*dto.Country)
 	}
+	if dto.Latitude != nil {
+		address.Latitude = dto.Latitude
+	}
+	if dto.Longitude != nil {
+		address.Longitude = dto.Longitude
+	}
+	if dto.Landmark != nil {
+		address.Landmark = strings.TrimSpace(*dto.Landmark)
+	}
 	if dto.PostalCode != nil {
 		address.PostalCode = dto.PostalCode
 	}
@@ -240,6 +252,18 @@ func (s *Service) UpdateAddress(ctx context.Context, businessID, customerID, add
 		return nil, err
 	}
 	return address, nil
+}
+
+// TouchAddress records that the customer used this address, so checkout can
+// show the most recent ones first.
+func (s *Service) TouchAddress(ctx context.Context, businessID, customerID, addressID uuid.UUID) error {
+	return s.repo.TouchAddress(ctx, businessID, customerID, addressID)
+}
+
+// FindNearbyAddress returns a live saved address within the radius, used to
+// avoid saving the same pin twice.
+func (s *Service) FindNearbyAddress(ctx context.Context, businessID, customerID uuid.UUID, lat, lng, withinMeters float64) (*CustomerAddress, error) {
+	return s.repo.FindNearbyAddress(ctx, businessID, customerID, lat, lng, withinMeters)
 }
 
 func (s *Service) DeleteAddress(ctx context.Context, businessID, customerID, addressID uuid.UUID) error {

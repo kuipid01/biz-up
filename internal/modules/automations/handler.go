@@ -328,6 +328,48 @@ func (h *Handler) SetPayConnectPreferredProvider(c fiber.Ctx) error {
 	return c.JSON(providers)
 }
 
+func (h *Handler) ConnectPaystack(c fiber.Ctx) error {
+	businessID, err := parseBusinessID(c)
+	if err != nil {
+		return err
+	}
+	userID, ok := c.Locals("user_id").(uuid.UUID)
+	if !ok || userID == uuid.Nil {
+		return apperrors.Unauthenticated(nil)
+	}
+	var input ConnectPaystackInput
+	if err := c.Bind().JSON(&input); err != nil {
+		return fiber.NewError(http.StatusBadRequest, "invalid request body")
+	}
+	cfg, err := h.service.ConnectPaystack(c.Context(), userID, businessID, input)
+	if err != nil {
+		return mapError(err)
+	}
+	return c.JSON(cfg)
+}
+
+func (h *Handler) DisconnectPaystack(c fiber.Ctx) error {
+	businessID, err := parseBusinessID(c)
+	if err != nil {
+		return err
+	}
+	if err := h.service.DisconnectPaystack(c.Context(), businessID); err != nil {
+		return mapError(err)
+	}
+	return c.SendStatus(http.StatusNoContent)
+}
+
+func (h *Handler) TestPaystackConnection(c fiber.Ctx) error {
+	businessID, err := parseBusinessID(c)
+	if err != nil {
+		return err
+	}
+	if err := h.service.TestPaystackConnection(c.Context(), businessID); err != nil {
+		return mapError(err)
+	}
+	return c.JSON(fiber.Map{"ok": true, "message": "Paystack connection is healthy"})
+}
+
 // ─── Automation Rules ────────────────────────────────────────────────────────
 
 func (h *Handler) ListAutomationRules(c fiber.Ctx) error {
@@ -474,6 +516,19 @@ func (h *Handler) HandlePayConnectWebhook(c fiber.Ctx) error {
 		return mapError(err)
 	}
 	return c.JSON(fiber.Map{"received": true})
+}
+
+// HandlePaystackWebhook is public. Paystack signs each event with the
+// merchant's secret key, so only a correctly signed body may settle an order.
+func (h *Handler) HandlePaystackWebhook(c fiber.Ctx) error {
+	businessID, err := uuid.Parse(c.Params("businessID"))
+	if err != nil {
+		return fiber.NewError(http.StatusBadRequest, "invalid business ID")
+	}
+	if err := h.service.ProcessPaystackWebhook(c.Context(), businessID, c.Body(), c.Get("X-Paystack-Signature")); err != nil {
+		return mapError(err)
+	}
+	return c.JSON(fiber.Map{"status": "ok"})
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────

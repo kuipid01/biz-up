@@ -71,6 +71,11 @@ type ConnectPayConnectInput struct {
 	BaseURL string `json:"base_url"`
 }
 
+type ConnectPaystackInput struct {
+	SecretKey string `json:"secret_key" validate:"required"`
+	PublicKey string `json:"public_key"`
+}
+
 type BankAccountResponse struct {
 	ID            string `json:"id"`
 	BusinessID    string `json:"business_id"`
@@ -92,6 +97,9 @@ type PaymentConfigResponse struct {
 	PayConnectConnected         bool                  `json:"payconnect_connected"`
 	PayConnectBaseURL           string                `json:"payconnect_base_url,omitempty"`
 	PayConnectPreferredProvider string                `json:"payconnect_preferred_provider,omitempty"`
+	PaystackConnected           bool                  `json:"paystack_connected"`
+	PaystackKeyLast4            string                `json:"paystack_key_last4,omitempty"`
+	PaystackCurrency            string                `json:"paystack_currency,omitempty"`
 }
 
 // PayConnectProvider is one payment processor attached to the merchant's

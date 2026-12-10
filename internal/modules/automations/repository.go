@@ -517,6 +517,77 @@ func (r *Repository) GetPayConnectAPIKey(ctx context.Context, businessID uuid.UU
 	return connection.APIKey, connection.BaseURL, nil
 }
 
+func (r *Repository) GetPaystackConnection(ctx context.Context, businessID uuid.UUID) (*PaystackConnection, error) {
+	var connection PaystackConnection
+	err := r.db.WithContext(ctx).Where("business_id = ?", businessID).First(&connection).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get Paystack connection: %w", err)
+	}
+	return &connection, nil
+}
+
+func (r *Repository) ConnectPaystack(ctx context.Context, businessID uuid.UUID, secretKey, publicKey, last4, currency string) (*PaystackConnection, error) {
+	connection := PaystackConnection{BusinessID: businessID}
+	if err := r.db.WithContext(ctx).
+		Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "business_id"}},
+			DoNothing: true,
+		}).Create(&connection).Error; err != nil {
+		return nil, fmt.Errorf("create Paystack connection: %w", err)
+	}
+	updates := map[string]any{
+		"secret_key": secretKey,
+		"public_key": publicKey,
+		"key_last4":  last4,
+		"currency":   currency,
+		"connected":  true,
+	}
+	if err := r.db.WithContext(ctx).Model(&PaystackConnection{}).
+		Where("business_id = ?", businessID).Updates(updates).Error; err != nil {
+		return nil, fmt.Errorf("connect Paystack: %w", err)
+	}
+	if err := r.db.WithContext(ctx).Where("business_id = ?", businessID).First(&connection).Error; err != nil {
+		return nil, fmt.Errorf("reload Paystack connection: %w", err)
+	}
+	return &connection, nil
+}
+
+func (r *Repository) DisconnectPaystack(ctx context.Context, businessID uuid.UUID) error {
+	updates := map[string]any{
+		"secret_key": "",
+		"public_key": "",
+		"key_last4":  "",
+		"currency":   "",
+		"connected":  false,
+	}
+	return r.db.WithContext(ctx).
+		Model(&PaystackConnection{}).
+		Where("business_id = ?", businessID).
+		Updates(updates).Error
+}
+
+// GetPaystackSecretKey returns the connected secret key, or a not-found error
+// when the store has not connected Paystack.
+func (r *Repository) GetPaystackSecretKey(ctx context.Context, businessID uuid.UUID) (string, error) {
+	var connection PaystackConnection
+	if err := r.db.WithContext(ctx).
+		Select("secret_key").
+		Where("business_id = ? AND connected = true", businessID).
+		First(&connection).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return "", apperrors.NotFound(fmt.Errorf("paystack not connected"))
+		}
+		return "", fmt.Errorf("get paystack credentials: %w", err)
+	}
+	if strings.TrimSpace(connection.SecretKey) == "" {
+		return "", apperrors.NotFound(fmt.Errorf("paystack not connected"))
+	}
+	return connection.SecretKey, nil
+}
+
 // ─── Automation Rules ────────────────────────────────────────────────────────
 
 func (r *Repository) ListAutomationRules(ctx context.Context, businessID uuid.UUID) ([]AutomationRule, error) {
@@ -635,9 +706,13 @@ func (r *Repository) IncrementRuleRunCount(ctx context.Context, ruleID uuid.UUID
 }
 
 func (r *Repository) CreateAutomationLog(ctx context.Context, log AutomationLog) error {
-	return r.db.WithContext(ctx).
-		Omit(clause.Associations).
-		Create(&log).Error
+	query := r.db.WithContext(ctx).Omit(clause.Associations)
+	// A provider webhook has no rule behind it. Leaving the zero UUID in the
+	// insert would fail the automation_rules foreign key and drop the log.
+	if log.RuleID == uuid.Nil {
+		query = query.Omit("RuleID")
+	}
+	return query.Create(&log).Error
 }
 
 func (r *Repository) ListAutomationLogs(ctx context.Context, businessID, ruleID uuid.UUID, limit int) ([]AutomationLog, error) {

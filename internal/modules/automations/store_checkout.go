@@ -90,7 +90,14 @@ func (s *Service) GetPaymentOptions(ctx context.Context, businessID uuid.UUID) (
 	if connection != nil && connection.Connected &&
 		strings.TrimSpace(connection.APIKey) != "" &&
 		strings.TrimSpace(connection.BaseURL) != "" {
-		options.PayConnect = true
+		options.Card = true
+	}
+	paystack, err := s.repo.GetPaystackConnection(ctx, businessID)
+	if err != nil {
+		return nil, err
+	}
+	if paystack != nil && paystack.Connected && strings.TrimSpace(paystack.SecretKey) != "" {
+		options.Card = true
 	}
 	if settings.CODEnabled || methods["cod"] {
 		options.COD = true
@@ -182,9 +189,24 @@ func codPolicyFromJSON(raw models.JSONB) (assistant.CODPolicy, error) {
 	return policy, nil
 }
 
-// CreateStorePaymentLink asks PayConnect for a hosted checkout link for one
-// store order. The API key never leaves the server.
+// CreateStorePaymentLink returns a hosted checkout link for one store order.
+// Paystack is used when the store has connected it, because most Nigerian
+// stores already run Paystack; PayConnect stays as the fallback. Neither key
+// ever leaves the server.
 func (s *Service) CreateStorePaymentLink(ctx context.Context, businessID uuid.UUID, req assistant.PaymentLinkRequest) (string, error) {
+	paystack, err := s.repo.GetPaystackConnection(ctx, businessID)
+	if err != nil {
+		return "", err
+	}
+	if paystack != nil && paystack.Connected && strings.TrimSpace(paystack.SecretKey) != "" {
+		return s.createPaystackPaymentLink(ctx, businessID, req)
+	}
+	return s.createPayConnectPaymentLink(ctx, businessID, req)
+}
+
+// createPayConnectPaymentLink asks PayConnect for a hosted checkout link for
+// one store order.
+func (s *Service) createPayConnectPaymentLink(ctx context.Context, businessID uuid.UUID, req assistant.PaymentLinkRequest) (string, error) {
 	if req.AmountMinor <= 0 {
 		return "", apperrors.Invalid(fmt.Errorf("payment link amount must be greater than zero"))
 	}

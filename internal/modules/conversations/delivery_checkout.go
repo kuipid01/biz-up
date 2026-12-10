@@ -4,11 +4,13 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 
 	"github.com/kuipid01/bizup/internal/modules/conversations/assistant"
 	"github.com/kuipid01/bizup/internal/modules/customers"
+	"github.com/kuipid01/bizup/internal/modules/deliveryhub"
 	"github.com/kuipid01/bizup/internal/modules/orders"
 )
 
@@ -29,6 +31,10 @@ type CheckoutView struct {
 	Paid             bool                       `json:"paid"`
 	CustomerName     string                     `json:"customer_name,omitempty"`
 	CustomerPhone    string                     `json:"customer_phone,omitempty"`
+	Quote            *deliveryhub.CheckoutQuote `json:"quote,omitempty"`
+	Mode             string                     `json:"mode,omitempty"`
+	DeliveryAllowed  bool                       `json:"delivery_allowed"`
+	PickupAllowed    bool                       `json:"pickup_allowed"`
 }
 
 type CheckoutViewItem struct {
@@ -40,42 +46,52 @@ type CheckoutViewItem struct {
 }
 
 type CheckoutSavedAddress struct {
-	ID         string `json:"id"`
-	Label      string `json:"label,omitempty"`
-	Recipient  string `json:"recipient,omitempty"`
-	Phone      string `json:"phone,omitempty"`
-	Line1      string `json:"line1"`
-	Line2      string `json:"line2,omitempty"`
-	City       string `json:"city,omitempty"`
-	State      string `json:"state,omitempty"`
-	Country    string `json:"country,omitempty"`
-	PostalCode string `json:"postal_code,omitempty"`
-	IsDefault  bool   `json:"is_default"`
+	ID         string     `json:"id"`
+	Label      string     `json:"label,omitempty"`
+	Recipient  string     `json:"recipient,omitempty"`
+	Phone      string     `json:"phone,omitempty"`
+	Line1      string     `json:"line1"`
+	Line2      string     `json:"line2,omitempty"`
+	City       string     `json:"city,omitempty"`
+	State      string     `json:"state,omitempty"`
+	Country    string     `json:"country,omitempty"`
+	PostalCode string     `json:"postal_code,omitempty"`
+	Latitude   *float64   `json:"latitude,omitempty"`
+	Longitude  *float64   `json:"longitude,omitempty"`
+	Landmark   string     `json:"landmark,omitempty"`
+	LastUsedAt *time.Time `json:"last_used_at,omitempty"`
+	IsDefault  bool       `json:"is_default"`
 }
 
 // SaveDeliveryAddressInput is submitted by the map page after the customer
 // drops a pin or picks a saved address.
 type SaveDeliveryAddressInput struct {
-	AddressID     string  `json:"address_id,omitempty"`
-	Label         string  `json:"label,omitempty"`
-	Recipient     string  `json:"recipient,omitempty"`
-	Phone         string  `json:"phone,omitempty"`
-	Line1         string  `json:"line1"`
-	Line2         string  `json:"line2,omitempty"`
-	City          string  `json:"city,omitempty"`
-	State         string  `json:"state,omitempty"`
-	Country       string  `json:"country,omitempty"`
-	PostalCode    string  `json:"postal_code,omitempty"`
-	Latitude      float64 `json:"latitude,omitempty"`
-	Longitude     float64 `json:"longitude,omitempty"`
-	SaveToProfile *bool   `json:"save_to_profile,omitempty"`
+	AddressID        string  `json:"address_id,omitempty"`
+	Label            string  `json:"label,omitempty"`
+	Recipient        string  `json:"recipient,omitempty"`
+	Phone            string  `json:"phone,omitempty"`
+	Line1            string  `json:"line1"`
+	Line2            string  `json:"line2,omitempty"`
+	City             string  `json:"city,omitempty"`
+	State            string  `json:"state,omitempty"`
+	Country          string  `json:"country,omitempty"`
+	PostalCode       string  `json:"postal_code,omitempty"`
+	Latitude         float64 `json:"latitude,omitempty"`
+	Longitude        float64 `json:"longitude,omitempty"`
+	Landmark         string  `json:"landmark,omitempty"`
+	SaveToProfile    *bool   `json:"save_to_profile,omitempty"`
+	SaveMode         string  `json:"save_mode,omitempty"`
+	ReplaceAddressID string  `json:"replace_address_id,omitempty"`
 }
 
 // QuoteDeliveryInput asks for the fee for a destination before it is saved.
 type QuoteDeliveryInput struct {
-	City    string `json:"city"`
-	State   string `json:"state"`
-	Country string `json:"country"`
+	City      string  `json:"city"`
+	State     string  `json:"state"`
+	Country   string  `json:"country"`
+	Latitude  float64 `json:"latitude,omitempty"`
+	Longitude float64 `json:"longitude,omitempty"`
+	Mode      string  `json:"mode,omitempty"`
 }
 
 // CheckoutView loads the cart and delivery state for the secure page.
@@ -92,16 +108,35 @@ func (s *Service) CheckoutView(ctx context.Context, conv *Conversation) (*Checko
 		return nil, err
 	}
 	quote := s.deliveryQuote(ctx, conv.BusinessID, draft)
+	liveQuote := s.checkoutQuote(ctx, conv.BusinessID, draft)
+	feeMinor := draft.ShippingFeeMinor
+	if liveQuote != nil && liveQuote.OK {
+		feeMinor = liveQuote.FeeMinor
+	}
+	deliveryRequired := quote.Required
+	var options *deliveryhub.CheckoutOptions
+	if s.deliveryHubQuote != nil {
+		if loaded, err := s.deliveryHubQuote.Options(ctx, conv.BusinessID); err == nil && loaded != nil {
+			options = loaded
+			deliveryRequired = loaded.DeliveryAllowed
+		}
+	}
 
 	view := &CheckoutView{
 		Currency:         currency,
-		DeliveryRequired: quote.Required,
+		DeliveryRequired: deliveryRequired,
 		Items:            make([]CheckoutViewItem, 0, len(draft.Items)),
 		SubtotalMinor:    draft.SubtotalMinor,
-		DeliveryFeeMinor: draft.ShippingFeeMinor,
-		TotalMinor:       draft.TotalMinor,
+		DeliveryFeeMinor: feeMinor,
+		TotalMinor:       draft.SubtotalMinor - draft.DiscountMinor + feeMinor,
 		DeliveryAddress:  draft.Delivery,
 		PaymentMethods:   s.paymentOptions(ctx, conv.BusinessID).AvailableMethods(),
+		Quote:            liveQuote,
+	}
+	if options != nil {
+		view.Mode = string(options.Mode)
+		view.DeliveryAllowed = options.DeliveryAllowed
+		view.PickupAllowed = options.PickupAllowed
 	}
 	if business != nil {
 		view.BusinessName = business.Name
@@ -137,6 +172,8 @@ func (s *Service) CheckoutView(ctx context.Context, conv *Conversation) (*Checko
 					Phone: trimmedStringPtr(row.Phone), Line1: row.AddressLine1,
 					Line2: trimmedStringPtr(row.AddressLine2), City: row.City, State: row.State,
 					Country: row.Country, PostalCode: trimmedStringPtr(row.PostalCode),
+					Latitude: row.Latitude, Longitude: row.Longitude,
+					Landmark: row.Landmark, LastUsedAt: row.LastUsedAt,
 					IsDefault: row.IsDefault,
 				})
 			}
@@ -153,8 +190,20 @@ func (s *Service) CheckoutView(ctx context.Context, conv *Conversation) (*Checko
 
 // QuoteDelivery prices a destination without saving it, so the page can update
 // the fee as the pin moves.
-func (s *Service) QuoteDelivery(ctx context.Context, conv *Conversation, input QuoteDeliveryInput) (*assistant.DeliveryQuote, error) {
+func (s *Service) QuoteDelivery(ctx context.Context, conv *Conversation, input QuoteDeliveryInput) (*deliveryhub.CheckoutQuote, error) {
 	draft := decodeDraftOrder(conv.DraftOrder)
+	currency := s.businessCurrency(ctx, conv.BusinessID)
+	if currency == "" {
+		currency = draft.Currency
+	}
+	if strings.EqualFold(strings.TrimSpace(input.Mode), "pickup") {
+		return deliveryhub.PickupQuote(currency), nil
+	}
+	if s.deliveryHubQuote != nil && validCoordinates(input.Latitude, input.Longitude) {
+		return s.deliveryHubQuote.OfferCheckoutQuote(ctx, conv.BusinessID,
+			deliveryhub.Point{Lat: input.Latitude, Lng: input.Longitude},
+			draft.SubtotalMinor-draft.DiscountMinor)
+	}
 	temp := draft
 	temp.Delivery = &assistant.DeliveryAddress{
 		Country: strings.TrimSpace(input.Country),
@@ -162,7 +211,37 @@ func (s *Service) QuoteDelivery(ctx context.Context, conv *Conversation, input Q
 		City:    strings.TrimSpace(input.City),
 	}
 	quote := s.deliveryQuote(ctx, conv.BusinessID, temp)
-	return &quote, nil
+	result := &deliveryhub.CheckoutQuote{
+		OK:       quote.Required,
+		FeeMinor: quote.FeeMinor,
+		Currency: currency,
+	}
+	if quote.ZoneName != "" {
+		result.Zone = &deliveryhub.ZoneRef{ID: quote.ZoneID, Name: quote.ZoneName}
+	}
+	return result, nil
+}
+
+func validCoordinates(lat, lng float64) bool {
+	return lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180 && !(lat == 0 && lng == 0)
+}
+
+// checkoutQuote returns the live Hub quote for the draft destination, or nil
+// when there is no pin yet.
+func (s *Service) checkoutQuote(ctx context.Context, businessID uuid.UUID, draft assistant.DraftOrder) *deliveryhub.CheckoutQuote {
+	if s.deliveryHubQuote == nil || draft.Delivery == nil {
+		return nil
+	}
+	if !validCoordinates(draft.Delivery.Latitude, draft.Delivery.Longitude) {
+		return nil
+	}
+	quote, err := s.deliveryHubQuote.CheckoutQuote(ctx, businessID,
+		deliveryhub.Point{Lat: draft.Delivery.Latitude, Lng: draft.Delivery.Longitude},
+		draft.SubtotalMinor-draft.DiscountMinor)
+	if err != nil {
+		return nil
+	}
+	return quote
 }
 
 // SaveDeliveryAddress stores the chosen address, prices delivery and keeps the
@@ -197,10 +276,20 @@ func (s *Service) SaveDeliveryAddress(ctx context.Context, conv *Conversation, i
 		if chosen == nil {
 			return nil, fmt.Errorf("that saved address is no longer available")
 		}
+		if err := s.customerAddresses.TouchAddress(ctx, conv.BusinessID, *conv.CustomerID, chosen.ID); err != nil {
+			// The address is still usable even if the touch failed.
+			_ = err
+		}
 	}
 
 	if chosen == nil {
 		save := input.SaveToProfile == nil || *input.SaveToProfile
+		switch strings.ToLower(strings.TrimSpace(input.SaveMode)) {
+		case "once":
+			save = false
+		case "new", "replace":
+			save = true
+		}
 		if save {
 			recipient := strings.TrimSpace(input.Recipient)
 			if recipient == "" {
@@ -215,24 +304,38 @@ func (s *Service) SaveDeliveryAddress(ctx context.Context, conv *Conversation, i
 			if phone != "" {
 				phonePtr = &phone
 			}
-			// Only the first address becomes the default; later drops of the pin
-			// must not fight over which saved address is primary.
-			isDefault := false
+			// Only the first address becomes the default; a replacement takes
+			// over the old address's place.
+			isDefault := strings.EqualFold(strings.TrimSpace(input.SaveMode), "replace")
 			if existing, listErr := s.customerAddresses.ListAddresses(ctx, conv.BusinessID, *conv.CustomerID); listErr == nil {
-				isDefault = len(existing) == 0
+				isDefault = isDefault || len(existing) == 0
+			}
+			var latitude, longitude *float64
+			if validCoordinates(input.Latitude, input.Longitude) {
+				latitude, longitude = &input.Latitude, &input.Longitude
 			}
 			created, err := s.customerAddresses.CreateAddress(ctx, conv.BusinessID, *conv.CustomerID, customers.CreateAddressDTO{
 				Label:        strings.TrimSpace(input.Label),
 				Recipient:    recipient,
 				Phone:        phonePtr,
 				AddressLine1: strings.TrimSpace(input.Line1),
+				AddressLine2: optionalString(input.Line2),
 				City:         strings.TrimSpace(input.City),
 				State:        strings.TrimSpace(input.State),
 				Country:      country,
+				PostalCode:   optionalString(input.PostalCode),
+				Latitude:     latitude,
+				Longitude:    longitude,
+				Landmark:     strings.TrimSpace(input.Landmark),
 				IsDefault:    isDefault,
 			})
 			if err != nil {
 				return nil, err
+			}
+			if strings.EqualFold(strings.TrimSpace(input.SaveMode), "replace") {
+				if oldID, parseErr := uuid.Parse(strings.TrimSpace(input.ReplaceAddressID)); parseErr == nil && oldID != created.ID {
+					_ = s.customerAddresses.DeleteAddress(ctx, conv.BusinessID, *conv.CustomerID, oldID)
+				}
 			}
 			chosen = created
 		}
@@ -252,6 +355,9 @@ func (s *Service) SaveDeliveryAddress(ctx context.Context, conv *Conversation, i
 		Longitude:  input.Longitude,
 		Confirmed:  true,
 	}
+	if address.Line2 == "" {
+		address.Line2 = strings.TrimSpace(input.Landmark)
+	}
 	if chosen != nil {
 		address.AddressID = chosen.ID
 		address.Label = chosen.Label
@@ -259,10 +365,17 @@ func (s *Service) SaveDeliveryAddress(ctx context.Context, conv *Conversation, i
 		address.Phone = trimmedStringPtr(chosen.Phone)
 		address.Line1 = chosen.AddressLine1
 		address.Line2 = trimmedStringPtr(chosen.AddressLine2)
+		if address.Line2 == "" {
+			address.Line2 = chosen.Landmark
+		}
 		address.City = chosen.City
 		address.State = chosen.State
 		address.Country = chosen.Country
 		address.PostalCode = trimmedStringPtr(chosen.PostalCode)
+		if chosen.Latitude != nil && chosen.Longitude != nil {
+			address.Latitude = *chosen.Latitude
+			address.Longitude = *chosen.Longitude
+		}
 	}
 	if address.Recipient == "" && conv.Customer != nil {
 		address.Recipient = customerDisplayName(conv.Customer)
@@ -281,8 +394,18 @@ func (s *Service) SaveDeliveryAddress(ctx context.Context, conv *Conversation, i
 		currency = draft.Currency
 	}
 	draft.Currency = currency
-	quote := s.deliveryQuote(ctx, conv.BusinessID, draft)
-	draft.ShippingFeeMinor = quote.FeeMinor
+	if s.deliveryHubQuote != nil {
+		quote := s.checkoutQuote(ctx, conv.BusinessID, draft)
+		if quote != nil && quote.OK {
+			draft.ShippingFeeMinor = quote.FeeMinor
+		} else {
+			// A failed quote must not charge a fee the customer did not see.
+			draft.ShippingFeeMinor = 0
+		}
+	} else {
+		quote := s.deliveryQuote(ctx, conv.BusinessID, draft)
+		draft.ShippingFeeMinor = quote.FeeMinor
+	}
 	draft.Recalculate(currency)
 
 	repo, ok := s.checkoutRepository()
@@ -321,7 +444,7 @@ func (s *Service) SaveDeliveryAddress(ctx context.Context, conv *Conversation, i
 
 // RunWebCheckout runs the same checkout the assistant uses, from the secure
 // page, and posts the resulting payment instructions to the conversation.
-func (s *Service) RunWebCheckout(ctx context.Context, conv *Conversation, method string) (string, bool, error) {
+func (s *Service) RunWebCheckout(ctx context.Context, conv *Conversation, method, quoteHash string) (string, bool, error) {
 	name, phone := "", ""
 	if conv.Customer != nil {
 		name = customerDisplayName(conv.Customer)
@@ -333,6 +456,7 @@ func (s *Service) RunWebCheckout(ctx context.Context, conv *Conversation, method
 		BusinessID:     conv.BusinessID,
 		ConversationID: conv.ID,
 		Method:         method,
+		QuoteHash:      quoteHash,
 		CustomerName:   name,
 		CustomerPhone:  phone,
 	})
@@ -371,4 +495,12 @@ func (s *Service) businessCountry(ctx context.Context, businessID uuid.UUID) str
 		return ""
 	}
 	return strings.TrimSpace(business.Country)
+}
+
+func optionalString(value string) *string {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return nil
+	}
+	return &trimmed
 }

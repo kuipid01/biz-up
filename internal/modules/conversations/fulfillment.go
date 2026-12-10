@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -43,21 +44,52 @@ func (s *Service) confirmPaidOrder(ctx context.Context, businessID, orderID uuid
 	if order.PaymentStatus != orders.PaymentStatusPaid {
 		return nil
 	}
+	if err := s.orderGateway.SetDeliveryState(ctx, businessID, order.ID, "paid"); err != nil {
+		slog.Default().Warn("could not mark order paid", "order_id", order.ID.String(), "error", err)
+	}
 
 	draft := decodeDraftOrder(conv.DraftOrder)
 	if s.deliveryGateway != nil && draft.Delivery != nil && draft.Delivery.AddressID != uuid.Nil {
-		_, createErr := s.deliveryGateway.Create(ctx, businessID, nil, deliveries.CreateDeliveryInput{
-			OrderID:   order.ID,
-			AddressID: draft.Delivery.AddressID,
-			FeeMinor:  order.DeliveryFee,
-			Note:      "Created automatically after verified payment.",
-		})
-		if createErr != nil && !strings.Contains(strings.ToLower(createErr.Error()), "already has a delivery") {
+		dispatched := false
+		var lastErr error
+		for attempt := 0; attempt < 3 && !dispatched; attempt++ {
+			if existing, _ := s.deliveryGateway.OrderDelivery(ctx, businessID, order.ID); existing != nil {
+				dispatched = true
+				break
+			}
+			_, createErr := s.deliveryGateway.Create(ctx, businessID, nil, deliveries.CreateDeliveryInput{
+				OrderID:   order.ID,
+				AddressID: draft.Delivery.AddressID,
+				FeeMinor:  order.DeliveryFee,
+				Note:      "Created automatically after verified payment.",
+			})
+			if createErr == nil || strings.Contains(strings.ToLower(createErr.Error()), "already has a delivery") {
+				dispatched = true
+				break
+			}
+			lastErr = createErr
+			time.Sleep(time.Duration(150*(attempt+1)) * time.Millisecond)
+		}
+		state := "dispatching"
+		if !dispatched {
+			state = "dispatch_failed"
 			slog.Default().Warn("could not create delivery after payment",
 				"business_id", businessID.String(),
 				"order_id", order.ID.String(),
-				"error", createErr,
+				"error", lastErr,
 			)
+		} else if s.deliveryHubQuote != nil {
+			if _, bookingErr := s.deliveryHubQuote.BookProviderOrder(ctx, businessID, order.ID); bookingErr != nil {
+				state = "dispatch_failed"
+				slog.Default().Warn("could not book the delivery company",
+					"business_id", businessID.String(),
+					"order_id", order.ID.String(),
+					"error", bookingErr,
+				)
+			}
+		}
+		if err := s.orderGateway.SetDeliveryState(ctx, businessID, order.ID, state); err != nil {
+			slog.Default().Warn("could not set delivery state", "order_id", order.ID.String(), "error", err)
 		}
 	}
 
@@ -87,4 +119,10 @@ func (s *Service) confirmPaidOrder(ctx context.Context, businessID, orderID uuid
 		ClientID:       "order-paid:" + order.ID.String(),
 	})
 	return err
+}
+
+// ConfirmPaidOrder lets the payment webhook drive dispatch. It is idempotent:
+// a repeated event finds the existing delivery and sends no second message.
+func (s *Service) ConfirmPaidOrder(ctx context.Context, businessID, orderID uuid.UUID) error {
+	return s.confirmPaidOrder(ctx, businessID, orderID)
 }

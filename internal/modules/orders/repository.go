@@ -196,3 +196,18 @@ func (r *Repository) GetOrderByReferenceOrNumber(ctx context.Context, businessID
 	}
 	return &order, nil
 }
+
+// UpdateDeliveryState records where the order is in the delivery flow.
+func (r *Repository) UpdateDeliveryState(ctx context.Context, businessID, orderID uuid.UUID, state string) error {
+	result := r.db.WithContext(ctx).
+		Model(&Order{}).
+		Where("id = ? AND business_id = ?", orderID, businessID).
+		Update("delivery_state", state)
+	if result.Error != nil {
+		return fmt.Errorf("update delivery state: %w", result.Error)
+	}
+	if result.RowsAffected == 0 {
+		return gorm.ErrRecordNotFound
+	}
+	return nil
+}

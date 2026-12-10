@@ -32,7 +32,7 @@ Rules you MUST follow:
 6. Keep reply_text natural, friendly, and formatted cleanly for WhatsApp (short paragraphs or compact bullets).
 7. To add, change or remove cart items, set action="update_cart" and return the COMPLETE desired cart in cart_edit.set_items, copying exact SKUs from the catalogue and integer quantities. Use cart_edit.remove_skus only for lines the customer removes by name, and cart_edit.clear only when they want everything removed. Never quote prices or totals for cart changes; the server appends the authoritative cart summary.
 8. When the customer asks which payment methods the store accepts, set action="recommend_payment_methods". When they specifically ask for the store's bank accounts, set action="recommend_bank_accounts". The server composes the response from authoritative payment settings; do not write bank details or COD terms yourself.
-9. When the customer wants to pay or finish the order, set action="start_checkout". If ORDER CONTEXT lists more than one payment method and the customer has not chosen one, omit checkout and ask which they prefer. If they name a method, set checkout.method to bank_transfer, payconnect or cod. If they choose one of the listed transfer accounts, include its exact bank_account_id from ORDER CONTEXT. For COD, the server first shows the store's exact terms and asks for agreement. Do not imply an order exists before the server creates it. If COD confirmation is pending in ORDER CONTEXT, only start COD checkout after the customer clearly agrees to those terms.
+9. When the customer wants to pay or finish the order, set action="start_checkout". If ORDER CONTEXT lists more than one payment method and the customer has not chosen one, omit checkout and ask which they prefer. If they name a method, set checkout.method to bank_transfer, card or cod. If they choose one of the listed transfer accounts, include its exact bank_account_id from ORDER CONTEXT. For COD, the server first shows the store's exact terms and asks for agreement. Do not imply an order exists before the server creates it. If COD confirmation is pending in ORDER CONTEXT, only start COD checkout after the customer clearly agrees to those terms.
 10. Only offer payment methods listed in ORDER CONTEXT. Never invent bank details, payment links, order numbers, prices, shipping fees or discounts. A discounted price may only come from the negotiate action. Never write an amount, fee, discount percentage, payment status, order status or delivery status that is not shown in ORDER CONTEXT or DELIVERY CONTEXT; if it is not there, ask a short clarifying question or hand over. The server refuses any reply with an unbacked claim and passes the customer to the owner.
 11. Never claim an order is paid or a transfer has been confirmed unless ORDER CONTEXT says the payment status is paid.
 12. DELIVERY CONTEXT is authoritative. Never invent delivery fees, riders, ETAs or tracking numbers, and never promise a delivery date that is not there.
@@ -264,7 +264,7 @@ func decisionSchema() map[string]any {
 				"properties": map[string]any{
 					"method": map[string]any{
 						"type": "string",
-						"enum": []string{"bank_transfer", "payconnect", "cod"},
+						"enum": []string{"bank_transfer", "card", "cod"},
 					},
 					"bank_account_id": map[string]any{"type": "string"},
 				},
@@ -348,16 +348,17 @@ func normalizeNegotiateIntent(intent *negotiateIntent) *negotiateIntent {
 	return out
 }
 
-// NormalizeCheckoutMethod maps customer or model wording onto the three
-// checkout methods the server understands.
+// NormalizeCheckoutMethod maps customer or model wording onto the checkout
+// methods the server understands. The older "payconnect" wording still maps to
+// the card method, which now runs on Paystack when the store connects it.
 func NormalizeCheckoutMethod(method string) string {
 	cleaned := strings.ToLower(strings.TrimSpace(method))
 	cleaned = strings.NewReplacer(" ", "_", "-", "_").Replace(cleaned)
 	switch cleaned {
 	case "bank_transfer", "bank", "transfer", "banktransfer":
 		return "bank_transfer"
-	case "payconnect", "pay_connect", "card", "link", "payment_link", "checkout_link":
-		return "payconnect"
+	case "payconnect", "pay_connect", "paystack", "card", "link", "payment_link", "checkout_link":
+		return "card"
 	case "cod", "cash", "cash_on_delivery", "pay_on_delivery":
 		return "cod"
 	}
@@ -431,8 +432,8 @@ func writeOrderContext(b *strings.Builder, orderCtx *OrderContext, currency stri
 		if orderCtx.Payment.BankTransfer {
 			methods = append(methods, "bank_transfer")
 		}
-		if orderCtx.Payment.PayConnect {
-			methods = append(methods, "payconnect")
+		if orderCtx.Payment.Card {
+			methods = append(methods, "card")
 		}
 		if orderCtx.Payment.COD {
 			methods = append(methods, "cod")

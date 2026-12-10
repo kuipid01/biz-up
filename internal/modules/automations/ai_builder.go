@@ -27,22 +27,22 @@ type FlowStep struct {
 
 // DeveloperSpec provides clean technical documentation for merchants to share with developers.
 type DeveloperSpec struct {
-	TriggerEvent     string         `json:"trigger_event"`
-	WebhookURL       string         `json:"webhook_url"`
-	PayloadSchema    map[string]any `json:"payload_schema"`
-	CurlExample      string         `json:"curl_example"`
-	ImplementationTip string        `json:"implementation_tip"`
+	TriggerEvent      string         `json:"trigger_event"`
+	WebhookURL        string         `json:"webhook_url"`
+	PayloadSchema     map[string]any `json:"payload_schema"`
+	CurlExample       string         `json:"curl_example"`
+	ImplementationTip string         `json:"implementation_tip"`
 }
 
 // AIGenerateResponse contains the parsed rule, visual steps, and developer payload.
 type AIGenerateResponse struct {
-	Name            string                    `json:"name"`
-	Description     string                    `json:"description"`
-	Confidence      string                    `json:"confidence"` // "high" | "medium"
-	Rule            CreateAutomationRuleInput `json:"rule"`
-	FlowSteps       []FlowStep                `json:"flow_steps"`
-	DeveloperSpec   DeveloperSpec             `json:"developer_spec"`
-	Suggestions     []string                  `json:"suggestions"`
+	Name          string                    `json:"name"`
+	Description   string                    `json:"description"`
+	Confidence    string                    `json:"confidence"` // "high" | "medium"
+	Rule          CreateAutomationRuleInput `json:"rule"`
+	FlowSteps     []FlowStep                `json:"flow_steps"`
+	DeveloperSpec DeveloperSpec             `json:"developer_spec"`
+	Suggestions   []string                  `json:"suggestions"`
 }
 
 // ParsePromptIntoAutomation translates natural language merchant prompts into structured automation workflows.
@@ -228,11 +228,11 @@ func ParsePromptIntoAutomation(businessID uuid.UUID, prompt string) AIGenerateRe
 			"business_id": businessID.String(),
 			"timestamp":   time.Now().UTC().Format(time.RFC3339),
 			"data": map[string]any{
-				"order_id":      "ord_example_123",
-				"customer_id":   "cust_example_456",
-				"total_minor":   5000000,
-				"currency":      "NGN",
-				"phone_number":  "+2348123456789",
+				"order_id":     "ord_example_123",
+				"customer_id":  "cust_example_456",
+				"total_minor":  5000000,
+				"currency":     "NGN",
+				"phone_number": "+2348123456789",
 			},
 		},
 		CurlExample: fmt.Sprintf(

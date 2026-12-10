@@ -13,7 +13,7 @@ import (
 )
 
 // OrderPaidHook is invoked when a successful payment webhook is processed.
-type OrderPaidHook func(ctx context.Context, businessID uuid.UUID, reference string) error
+type OrderPaidHook func(ctx context.Context, businessID uuid.UUID, reference string, amountMinor int64) error
 
 // Service contains the business logic for automations, shipping, payment, and PayConnect.
 type Service struct {
@@ -169,7 +169,11 @@ func (s *Service) paymentConfigResponse(ctx context.Context, businessID uuid.UUI
 	if err != nil {
 		return nil, err
 	}
-	return toPaymentConfigResponse(businessID, settings, accounts, connection), nil
+	paystack, err := s.repo.GetPaystackConnection(ctx, businessID)
+	if err != nil {
+		return nil, err
+	}
+	return toPaymentConfigResponse(businessID, settings, accounts, connection, paystack), nil
 }
 
 func (s *Service) ListBankAccounts(ctx context.Context, businessID uuid.UUID) ([]BankAccountResponse, error) {
@@ -434,7 +438,7 @@ func (s *Service) ProcessPayConnectWebhook(ctx context.Context, businessID uuid.
 		(paymentEvent && status == "succeeded") || status == "paid"
 	if succeeded {
 		if s.orderPaidHook != nil && event.Data.Reference != "" {
-			_ = s.orderPaidHook(ctx, businessID, event.Data.Reference)
+			_ = s.orderPaidHook(ctx, businessID, event.Data.Reference, event.Data.Amount)
 		}
 	}
 	return nil
@@ -509,7 +513,7 @@ func isValidTrigger(t TriggerType) bool {
 	return false
 }
 
-func toPaymentConfigResponse(businessID uuid.UUID, settings *PaymentSettings, accounts []BankAccount, connection *PayConnectConnection) *PaymentConfigResponse {
+func toPaymentConfigResponse(businessID uuid.UUID, settings *PaymentSettings, accounts []BankAccount, connection *PayConnectConnection, paystack *PaystackConnection) *PaymentConfigResponse {
 	methods := []string{}
 	codRules := map[string]any{}
 	responseID := ""
@@ -563,6 +567,11 @@ func toPaymentConfigResponse(businessID uuid.UUID, settings *PaymentSettings, ac
 		response.PayConnectConnected = connection.Connected
 		response.PayConnectBaseURL = connection.BaseURL
 		response.PayConnectPreferredProvider = connection.PreferredProvider
+	}
+	if paystack != nil && paystack.Connected && strings.TrimSpace(paystack.SecretKey) != "" {
+		response.PaystackConnected = true
+		response.PaystackKeyLast4 = paystack.KeyLast4
+		response.PaystackCurrency = paystack.Currency
 	}
 	return response
 }

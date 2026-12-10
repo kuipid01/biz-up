@@ -49,6 +49,8 @@ type Order struct {
 	PaymentStatus     PaymentStatus     `gorm:"type:varchar(32);not null;default:'pending'" json:"payment_status"`
 	FulfillmentStatus FulfillmentStatus `gorm:"type:varchar(32);not null;default:'unfulfilled'" json:"fulfillment_status"`
 	OrderStatus       OrderStatus       `gorm:"type:varchar(32);not null;default:'pending'" json:"order_status"`
+	DeliveryState     string            `gorm:"type:varchar(32);not null;default:''" json:"delivery_state"`
+	DeliveryQuoteID   *uuid.UUID        `gorm:"type:uuid" json:"delivery_quote_id,omitempty"`
 
 	Source string `gorm:"type:varchar(64);not null;default:'manual'" json:"source"`
 
