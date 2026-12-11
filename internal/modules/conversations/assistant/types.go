@@ -163,6 +163,7 @@ type DraftItem struct {
 type DraftOrder struct {
 	Items                      []DraftItem      `json:"items"`
 	Currency                   string           `json:"currency,omitempty"`
+	FulfillmentMode            string           `json:"fulfillment_mode,omitempty"`
 	ShippingFeeMinor           int64            `json:"shipping_fee_minor,omitempty"`
 	DiscountMinor              int64            `json:"discount_minor,omitempty"`
 	SubtotalMinor              int64            `json:"subtotal_minor,omitempty"`
@@ -213,6 +214,11 @@ type DeliveryQuote struct {
 	ZoneID   string `json:"zone_id,omitempty"`
 }
 
+type DeliveryZoneRef struct {
+	ID   string
+	Name string
+}
+
 // ShipmentContext describes a carrier booking linked to the order.
 type ShipmentContext struct {
 	Provider       string
@@ -229,6 +235,7 @@ type DeliveryContext struct {
 	FeeMinor   int64
 	ZoneName   string
 	ZoneID     string
+	CODZoneID  string
 	State      string
 	RiderName  string
 	RiderPhone string
@@ -405,6 +412,7 @@ type CheckoutRequest struct {
 	BusinessID       uuid.UUID
 	ConversationID   uuid.UUID
 	Method           string
+	FulfillmentMode  string
 	QuoteHash        string
 	BankAccountID    string
 	CustomerName     string

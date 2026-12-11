@@ -46,7 +46,13 @@ func (s *Service) Create(ctx context.Context, businessID uuid.UUID, actor *uuid.
 	if in.FeeMinor < 0 {
 		return nil, fmt.Errorf("delivery fee cannot be negative")
 	}
-	d := &Delivery{BusinessID: businessID, OrderID: in.OrderID, AddressID: in.AddressID, FeeMinor: in.FeeMinor}
+	// Carry the quoted distance when the caller has it, so history and the
+	// Hub dashboard can show how far the delivery travelled.
+	distance := in.DistanceKM
+	if distance < 0 {
+		distance = 0
+	}
+	d := &Delivery{BusinessID: businessID, OrderID: in.OrderID, AddressID: in.AddressID, FeeMinor: in.FeeMinor, DistanceKM: distance}
 	if err := s.repo.Create(ctx, d, actor, strings.TrimSpace(in.Note)); err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "duplicate key") || strings.Contains(strings.ToLower(err.Error()), "uq_order_deliveries_order") {
 			return nil, errDuplicateDelivery

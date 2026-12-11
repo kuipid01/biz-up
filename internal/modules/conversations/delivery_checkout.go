@@ -21,6 +21,7 @@ type CheckoutView struct {
 	Currency         string                     `json:"currency"`
 	Items            []CheckoutViewItem         `json:"items"`
 	SubtotalMinor    int64                      `json:"subtotal_minor"`
+	DiscountMinor    int64                      `json:"discount_minor"`
 	DeliveryFeeMinor int64                      `json:"delivery_fee_minor"`
 	TotalMinor       int64                      `json:"total_minor"`
 	DeliveryRequired bool                       `json:"delivery_required"`
@@ -33,6 +34,7 @@ type CheckoutView struct {
 	CustomerPhone    string                     `json:"customer_phone,omitempty"`
 	Quote            *deliveryhub.CheckoutQuote `json:"quote,omitempty"`
 	Mode             string                     `json:"mode,omitempty"`
+	FulfillmentMode  string                     `json:"fulfillment_mode,omitempty"`
 	DeliveryAllowed  bool                       `json:"delivery_allowed"`
 	PickupAllowed    bool                       `json:"pickup_allowed"`
 }
@@ -108,17 +110,30 @@ func (s *Service) CheckoutView(ctx context.Context, conv *Conversation) (*Checko
 		return nil, err
 	}
 	quote := s.deliveryQuote(ctx, conv.BusinessID, draft)
-	liveQuote := s.checkoutQuote(ctx, conv.BusinessID, draft)
-	feeMinor := draft.ShippingFeeMinor
-	if liveQuote != nil && liveQuote.OK {
-		feeMinor = liveQuote.FeeMinor
+	fulfillmentMode := draft.FulfillmentMode
+	if fulfillmentMode == "" {
+		fulfillmentMode = "delivery"
 	}
-	deliveryRequired := quote.Required
+	var liveQuote *deliveryhub.CheckoutQuote
 	var options *deliveryhub.CheckoutOptions
 	if s.deliveryHubQuote != nil {
-		if loaded, err := s.deliveryHubQuote.Options(ctx, conv.BusinessID); err == nil && loaded != nil {
-			options = loaded
-			deliveryRequired = loaded.DeliveryAllowed
+		loaded, err := s.deliveryHubQuote.Options(ctx, conv.BusinessID)
+		if err != nil {
+			return nil, fmt.Errorf("load Delivery Hub checkout options: %w", err)
+		}
+		options = loaded
+	}
+	if options != nil && !options.DeliveryAllowed && options.PickupAllowed {
+		fulfillmentMode = "pickup"
+	}
+	deliveryRequired := quote.Required && fulfillmentMode != "pickup"
+	feeMinor := int64(0)
+	if fulfillmentMode == "pickup" {
+		liveQuote = deliveryhub.PickupQuote(currency)
+	} else {
+		liveQuote = s.checkoutQuote(ctx, conv.BusinessID, draft)
+		if liveQuote != nil && liveQuote.OK {
+			feeMinor = liveQuote.FeeMinor
 		}
 	}
 
@@ -127,11 +142,13 @@ func (s *Service) CheckoutView(ctx context.Context, conv *Conversation) (*Checko
 		DeliveryRequired: deliveryRequired,
 		Items:            make([]CheckoutViewItem, 0, len(draft.Items)),
 		SubtotalMinor:    draft.SubtotalMinor,
+		DiscountMinor:    draft.DiscountMinor,
 		DeliveryFeeMinor: feeMinor,
 		TotalMinor:       draft.SubtotalMinor - draft.DiscountMinor + feeMinor,
 		DeliveryAddress:  draft.Delivery,
 		PaymentMethods:   s.paymentOptions(ctx, conv.BusinessID).AvailableMethods(),
 		Quote:            liveQuote,
+		FulfillmentMode:  fulfillmentMode,
 	}
 	if options != nil {
 		view.Mode = string(options.Mode)
@@ -153,6 +170,11 @@ func (s *Service) CheckoutView(ctx context.Context, conv *Conversation) (*Checko
 		if order, err := s.orderGateway.GetOrder(ctx, conv.BusinessID, *conv.ActiveOrderID); err == nil && order != nil {
 			view.OrderNumber = order.OrderNumber
 			view.Paid = order.PaymentStatus == orders.PaymentStatusPaid
+			if view.Paid {
+				view.DiscountMinor = order.Discount
+				view.DeliveryFeeMinor = order.DeliveryFee
+				view.TotalMinor = order.Total
+			}
 		}
 	}
 
@@ -199,27 +221,25 @@ func (s *Service) QuoteDelivery(ctx context.Context, conv *Conversation, input Q
 	if strings.EqualFold(strings.TrimSpace(input.Mode), "pickup") {
 		return deliveryhub.PickupQuote(currency), nil
 	}
-	if s.deliveryHubQuote != nil && validCoordinates(input.Latitude, input.Longitude) {
-		return s.deliveryHubQuote.OfferCheckoutQuote(ctx, conv.BusinessID,
-			deliveryhub.Point{Lat: input.Latitude, Lng: input.Longitude},
-			draft.SubtotalMinor-draft.DiscountMinor)
+	if !validCoordinates(input.Latitude, input.Longitude) {
+		return &deliveryhub.CheckoutQuote{
+			OK:       false,
+			Currency: currency,
+			Code:     deliveryhub.CodeInvalidAddress,
+			Message:  "Choose an exact location on the map to get a delivery price.",
+		}, nil
 	}
-	temp := draft
-	temp.Delivery = &assistant.DeliveryAddress{
-		Country: strings.TrimSpace(input.Country),
-		State:   strings.TrimSpace(input.State),
-		City:    strings.TrimSpace(input.City),
+	if s.deliveryHubQuote == nil {
+		return &deliveryhub.CheckoutQuote{
+			OK:       false,
+			Currency: currency,
+			Code:     deliveryhub.CodeDeliveryOff,
+			Message:  "Delivery pricing is unavailable for this store right now.",
+		}, nil
 	}
-	quote := s.deliveryQuote(ctx, conv.BusinessID, temp)
-	result := &deliveryhub.CheckoutQuote{
-		OK:       quote.Required,
-		FeeMinor: quote.FeeMinor,
-		Currency: currency,
-	}
-	if quote.ZoneName != "" {
-		result.Zone = &deliveryhub.ZoneRef{ID: quote.ZoneID, Name: quote.ZoneName}
-	}
-	return result, nil
+	return s.deliveryHubQuote.OfferCheckoutQuote(ctx, conv.BusinessID,
+		deliveryhub.Point{Lat: input.Latitude, Lng: input.Longitude},
+		draft.SubtotalMinor-draft.DiscountMinor)
 }
 
 func validCoordinates(lat, lng float64) bool {
@@ -252,6 +272,9 @@ func (s *Service) SaveDeliveryAddress(ctx context.Context, conv *Conversation, i
 	}
 	if strings.TrimSpace(input.Line1) == "" {
 		return nil, fmt.Errorf("a street address is required")
+	}
+	if !validCoordinates(input.Latitude, input.Longitude) {
+		return nil, fmt.Errorf("choose an exact location on the map before continuing")
 	}
 	if s.customerAddresses == nil {
 		return nil, fmt.Errorf("customer addresses are not configured")
@@ -389,6 +412,7 @@ func (s *Service) SaveDeliveryAddress(ctx context.Context, conv *Conversation, i
 
 	draft := decodeDraftOrder(conv.DraftOrder)
 	draft.Delivery = address
+	draft.FulfillmentMode = "delivery"
 	currency := s.businessCurrency(ctx, conv.BusinessID)
 	if currency == "" {
 		currency = draft.Currency
@@ -399,12 +423,10 @@ func (s *Service) SaveDeliveryAddress(ctx context.Context, conv *Conversation, i
 		if quote != nil && quote.OK {
 			draft.ShippingFeeMinor = quote.FeeMinor
 		} else {
-			// A failed quote must not charge a fee the customer did not see.
 			draft.ShippingFeeMinor = 0
 		}
 	} else {
-		quote := s.deliveryQuote(ctx, conv.BusinessID, draft)
-		draft.ShippingFeeMinor = quote.FeeMinor
+		draft.ShippingFeeMinor = 0
 	}
 	draft.Recalculate(currency)
 
@@ -416,7 +438,9 @@ func (s *Service) SaveDeliveryAddress(ctx context.Context, conv *Conversation, i
 		return nil, err
 	}
 
-	view, err := s.CheckoutView(ctx, conv)
+	updatedConversation := *conv
+	updatedConversation.DraftOrder = encodeDraftOrder(draft)
+	view, err := s.CheckoutView(ctx, &updatedConversation)
 	if err != nil {
 		return nil, err
 	}
@@ -444,7 +468,7 @@ func (s *Service) SaveDeliveryAddress(ctx context.Context, conv *Conversation, i
 
 // RunWebCheckout runs the same checkout the assistant uses, from the secure
 // page, and posts the resulting payment instructions to the conversation.
-func (s *Service) RunWebCheckout(ctx context.Context, conv *Conversation, method, quoteHash string) (string, bool, error) {
+func (s *Service) RunWebCheckout(ctx context.Context, conv *Conversation, method, fulfillmentMode, quoteHash string) (string, bool, error) {
 	name, phone := "", ""
 	if conv.Customer != nil {
 		name = customerDisplayName(conv.Customer)
@@ -453,12 +477,13 @@ func (s *Service) RunWebCheckout(ctx context.Context, conv *Conversation, method
 		}
 	}
 	result, err := s.checkout(ctx, assistant.CheckoutRequest{
-		BusinessID:     conv.BusinessID,
-		ConversationID: conv.ID,
-		Method:         method,
-		QuoteHash:      quoteHash,
-		CustomerName:   name,
-		CustomerPhone:  phone,
+		BusinessID:      conv.BusinessID,
+		ConversationID:  conv.ID,
+		Method:          method,
+		FulfillmentMode: fulfillmentMode,
+		QuoteHash:       quoteHash,
+		CustomerName:    name,
+		CustomerPhone:   phone,
 	})
 	if err != nil {
 		return "", false, err

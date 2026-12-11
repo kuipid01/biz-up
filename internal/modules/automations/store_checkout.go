@@ -289,6 +289,18 @@ func (s *Service) ResolveDeliveryQuote(ctx context.Context, businessID uuid.UUID
 	return quote, nil
 }
 
+func (s *Service) ResolveDeliveryZone(ctx context.Context, businessID uuid.UUID, country, state string) (*assistant.DeliveryZoneRef, error) {
+	zones, err := s.repo.ListShippingZones(ctx, businessID)
+	if err != nil {
+		return nil, err
+	}
+	if len(zones) == 0 {
+		return nil, nil
+	}
+	zone := selectShippingZone(zones, country, state)
+	return &assistant.DeliveryZoneRef{ID: zone.ID.String(), Name: zone.Name}, nil
+}
+
 func selectShippingZone(zones []ShippingZone, country, state string) ShippingZone {
 	country = strings.TrimSpace(country)
 	state = strings.TrimSpace(state)

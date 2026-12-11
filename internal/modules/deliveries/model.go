@@ -39,30 +39,34 @@ type Delivery struct {
 	Country            string     `gorm:"type:varchar(100);not null;default:''" json:"country"`
 	PostalCode         string     `gorm:"type:varchar(32);not null;default:''" json:"postal_code"`
 	FeeMinor           int64      `gorm:"not null;default:0" json:"fee_minor"`
-	AssignedBy         *uuid.UUID `gorm:"type:uuid" json:"assigned_by,omitempty"`
-	AssignedAt         *time.Time `gorm:"type:timestamptz" json:"assigned_at,omitempty"`
-	AcceptedAt         *time.Time `gorm:"type:timestamptz" json:"accepted_at,omitempty"`
-	ArrivedAt          *time.Time `gorm:"type:timestamptz" json:"arrived_at,omitempty"`
-	PickedUpAt         *time.Time `gorm:"type:timestamptz" json:"picked_up_at,omitempty"`
-	InTransitAt        *time.Time `gorm:"type:timestamptz" json:"in_transit_at,omitempty"`
-	DeliveredAt        *time.Time `gorm:"type:timestamptz" json:"delivered_at,omitempty"`
-	FailedAt           *time.Time `gorm:"type:timestamptz" json:"failed_at,omitempty"`
-	ReturnedAt         *time.Time `gorm:"type:timestamptz" json:"returned_at,omitempty"`
-	CancelledAt        *time.Time `gorm:"type:timestamptz" json:"cancelled_at,omitempty"`
-	CurrentLatitude    *float64   `gorm:"type:double precision" json:"current_latitude,omitempty"`
-	CurrentLongitude   *float64   `gorm:"type:double precision" json:"current_longitude,omitempty"`
-	LocationAccuracyM  *float64   `gorm:"type:double precision" json:"location_accuracy_m,omitempty"`
-	LocationUpdatedAt  *time.Time `gorm:"type:timestamptz" json:"location_updated_at,omitempty"`
-	ETAMinutes         *int       `gorm:"type:integer" json:"eta_minutes,omitempty"`
-	ETAUpdatedAt       *time.Time `gorm:"type:timestamptz" json:"eta_updated_at,omitempty"`
-	PickupProofURL     string     `gorm:"type:text;not null;default:''" json:"pickup_proof_url"`
-	PickupProofAt      *time.Time `gorm:"type:timestamptz" json:"pickup_proof_at,omitempty"`
-	DeliveryProofURL   string     `gorm:"type:text;not null;default:''" json:"delivery_proof_url"`
-	DeliveryProofAt    *time.Time `gorm:"type:timestamptz" json:"delivery_proof_at,omitempty"`
-	IssueReason        string     `gorm:"type:varchar(80);not null;default:''" json:"issue_reason"`
-	IssueNote          string     `gorm:"type:text;not null;default:''" json:"issue_note"`
-	CreatedAt          time.Time  `gorm:"not null;default:now()" json:"created_at"`
-	UpdatedAt          time.Time  `gorm:"not null;default:now()" json:"updated_at"`
+	// DistanceKM is the quoted store-to-customer distance. It is copied from
+	// the accepted Delivery Hub quote when the delivery is created after
+	// payment, so the dashboard can show how far each delivery went.
+	DistanceKM        float64    `gorm:"column:distance_km;type:numeric(8,2);not null;default:0" json:"distance_km"`
+	AssignedBy        *uuid.UUID `gorm:"type:uuid" json:"assigned_by,omitempty"`
+	AssignedAt        *time.Time `gorm:"type:timestamptz" json:"assigned_at,omitempty"`
+	AcceptedAt        *time.Time `gorm:"type:timestamptz" json:"accepted_at,omitempty"`
+	ArrivedAt         *time.Time `gorm:"type:timestamptz" json:"arrived_at,omitempty"`
+	PickedUpAt        *time.Time `gorm:"type:timestamptz" json:"picked_up_at,omitempty"`
+	InTransitAt       *time.Time `gorm:"type:timestamptz" json:"in_transit_at,omitempty"`
+	DeliveredAt       *time.Time `gorm:"type:timestamptz" json:"delivered_at,omitempty"`
+	FailedAt          *time.Time `gorm:"type:timestamptz" json:"failed_at,omitempty"`
+	ReturnedAt        *time.Time `gorm:"type:timestamptz" json:"returned_at,omitempty"`
+	CancelledAt       *time.Time `gorm:"type:timestamptz" json:"cancelled_at,omitempty"`
+	CurrentLatitude   *float64   `gorm:"type:double precision" json:"current_latitude,omitempty"`
+	CurrentLongitude  *float64   `gorm:"type:double precision" json:"current_longitude,omitempty"`
+	LocationAccuracyM *float64   `gorm:"type:double precision" json:"location_accuracy_m,omitempty"`
+	LocationUpdatedAt *time.Time `gorm:"type:timestamptz" json:"location_updated_at,omitempty"`
+	ETAMinutes        *int       `gorm:"type:integer" json:"eta_minutes,omitempty"`
+	ETAUpdatedAt      *time.Time `gorm:"type:timestamptz" json:"eta_updated_at,omitempty"`
+	PickupProofURL    string     `gorm:"type:text;not null;default:''" json:"pickup_proof_url"`
+	PickupProofAt     *time.Time `gorm:"type:timestamptz" json:"pickup_proof_at,omitempty"`
+	DeliveryProofURL  string     `gorm:"type:text;not null;default:''" json:"delivery_proof_url"`
+	DeliveryProofAt   *time.Time `gorm:"type:timestamptz" json:"delivery_proof_at,omitempty"`
+	IssueReason       string     `gorm:"type:varchar(80);not null;default:''" json:"issue_reason"`
+	IssueNote         string     `gorm:"type:text;not null;default:''" json:"issue_note"`
+	CreatedAt         time.Time  `gorm:"not null;default:now()" json:"created_at"`
+	UpdatedAt         time.Time  `gorm:"not null;default:now()" json:"updated_at"`
 
 	OrderNumber             string          `gorm:"-" json:"order_number"`
 	OrderTotal              int64           `gorm:"-" json:"order_total"`
@@ -98,11 +102,14 @@ type DeliveryEvent struct {
 
 func (DeliveryEvent) TableName() string { return "delivery_events" }
 
+// CreateDeliveryInput is the minimum a caller must supply. DistanceKM is
+// optional and only set when a quoted distance is known.
 type CreateDeliveryInput struct {
-	OrderID   uuid.UUID `json:"order_id"`
-	AddressID uuid.UUID `json:"address_id"`
-	FeeMinor  int64     `json:"fee_minor"`
-	Note      string    `json:"note"`
+	OrderID    uuid.UUID `json:"order_id"`
+	AddressID  uuid.UUID `json:"address_id"`
+	FeeMinor   int64     `json:"fee_minor"`
+	DistanceKM float64   `json:"distance_km,omitempty"`
+	Note       string    `json:"note"`
 }
 
 type AssignInput struct {
