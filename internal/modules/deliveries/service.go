@@ -160,12 +160,18 @@ func httpCode(err error) int {
 		return 409
 	case errors.Is(err, errProofKind):
 		return 400
-	case errors.Is(err, errRiderPhotoRequired):
+	// A rider who is not ready for jobs is a failed precondition, not a server
+	// fault, so the store gets the reason instead of a generic 500.
+	case errors.Is(err, errRiderPhotoRequired), errors.Is(err, errRiderNotVerified):
 		return 422
 	case errors.Is(err, errMissingAddress):
 		return 422
 	case errors.Is(err, errIssueReasonRequired), errors.Is(err, errNotCashOnDelivery), errors.Is(err, errCashAmountMismatch):
 		return 400
+	case errors.Is(err, errTrackingEmpty), errors.Is(err, errTrackingCoordinates), errors.Is(err, errTrackingAccuracy), errors.Is(err, errTrackingETA):
+		return 400
+	case errors.Is(err, errTrackingInactive):
+		return 409
 	case errors.Is(err, errCashAlreadyRecorded), errors.Is(err, errOrderAlreadyPaid), errors.Is(err, errNoRiderAssigned):
 		return 409
 	case errors.Is(err, errNotYourDelivery):
