@@ -42,7 +42,14 @@ type Delivery struct {
 	// DistanceKM is the quoted store-to-customer distance. It is copied from
 	// the accepted Delivery Hub quote when the delivery is created after
 	// payment, so the dashboard can show how far each delivery went.
-	DistanceKM        float64    `gorm:"column:distance_km;type:numeric(8,2);not null;default:0" json:"distance_km"`
+	DistanceKM float64 `gorm:"column:distance_km;type:numeric(8,2);not null;default:0" json:"distance_km"`
+	// RiderPayoutMinor is what the store owes the rider for this delivery. It is
+	// computed when the rider is assigned, from the rider's rule and the quoted
+	// distance, and stays fixed after that.
+	RiderPayoutMinor int64 `gorm:"column:rider_payout_minor;not null;default:0" json:"rider_payout_minor"`
+	// RiderPayoutRule names the rule that produced the amount, so the store can
+	// explain the figure later.
+	RiderPayoutRule   string     `gorm:"column:rider_payout_rule;type:varchar(16);not null;default:''" json:"rider_payout_rule"`
 	AssignedBy        *uuid.UUID `gorm:"type:uuid" json:"assigned_by,omitempty"`
 	AssignedAt        *time.Time `gorm:"type:timestamptz" json:"assigned_at,omitempty"`
 	AcceptedAt        *time.Time `gorm:"type:timestamptz" json:"accepted_at,omitempty"`

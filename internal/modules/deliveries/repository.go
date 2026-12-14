@@ -226,11 +226,12 @@ type riderListRow struct {
 	ZoneIDs            []string   `gorm:"serializer:json" json:"zone_ids"`
 	Zones              []string   `gorm:"serializer:json" json:"zones"`
 	ActiveDeliveries   int64      `json:"active_deliveries"`
+	OwedMinor          int64      `json:"owed_minor"`
 }
 
 // riderViewSelect is the column list shared by the rider list and one rider, so
 // both always report the same fields.
-const riderViewSelect = `automation_riders.id, automation_riders.name, automation_riders.phone, automation_riders.email, automation_riders.photo_url, automation_riders.vehicle_type, automation_riders.vehicle_plate, automation_riders.vehicle_description, automation_riders.is_active, automation_riders.is_available, automation_riders.fee_minor, automation_riders.verified_at, automation_riders.verification_sent_at, automation_riders.payout_rule, automation_riders.payout_flat_minor, automation_riders.payout_per_km_minor, automation_riders.zone_ids, automation_riders.zones, COUNT(order_deliveries.id) FILTER (WHERE order_deliveries.status IN ('assigned','accepted','arrived','picked_up','in_transit')) AS active_deliveries`
+const riderViewSelect = `automation_riders.id, automation_riders.name, automation_riders.phone, automation_riders.email, automation_riders.photo_url, automation_riders.vehicle_type, automation_riders.vehicle_plate, automation_riders.vehicle_description, automation_riders.is_active, automation_riders.is_available, automation_riders.fee_minor, automation_riders.verified_at, automation_riders.verification_sent_at, automation_riders.payout_rule, automation_riders.payout_flat_minor, automation_riders.payout_per_km_minor, automation_riders.zone_ids, automation_riders.zones, COUNT(order_deliveries.id) FILTER (WHERE order_deliveries.status IN ('assigned','accepted','arrived','picked_up','in_transit')) AS active_deliveries, COALESCE(SUM(order_deliveries.rider_payout_minor) FILTER (WHERE order_deliveries.status = 'delivered'), 0) AS owed_minor`
 
 // riderViewJoin loads the live delivery count for each rider.
 const riderViewJoin = "LEFT JOIN order_deliveries ON order_deliveries.rider_id = automation_riders.id AND order_deliveries.business_id = automation_riders.business_id"
@@ -247,7 +248,7 @@ func riderViews(rows []riderListRow) []RiderView {
 		if strings.TrimSpace(v.PhotoURL) != "" && v.IsActive && v.ActiveDeliveries > 0 {
 			availability = "delivering"
 		}
-		out[i] = RiderView{ID: v.ID, Name: v.Name, Phone: v.Phone, Email: v.Email, PhotoURL: v.PhotoURL, VehicleType: v.VehicleType, VehiclePlate: v.VehiclePlate, VehicleDescription: v.VehicleDescription, IsActive: v.IsActive, IsAvailable: v.IsAvailable, Availability: availability, FeeMinor: v.FeeMinor, VerifiedAt: v.VerifiedAt, VerificationSentAt: v.VerificationSentAt, PayoutRule: v.PayoutRule, PayoutFlatMinor: v.PayoutFlatMinor, PayoutPerKMMinor: v.PayoutPerKMMinor, ZoneIDs: v.ZoneIDs, Zones: v.Zones, ActiveDeliveries: v.ActiveDeliveries}
+		out[i] = RiderView{ID: v.ID, Name: v.Name, Phone: v.Phone, Email: v.Email, PhotoURL: v.PhotoURL, VehicleType: v.VehicleType, VehiclePlate: v.VehiclePlate, VehicleDescription: v.VehicleDescription, IsActive: v.IsActive, IsAvailable: v.IsAvailable, Availability: availability, FeeMinor: v.FeeMinor, VerifiedAt: v.VerifiedAt, VerificationSentAt: v.VerificationSentAt, PayoutRule: v.PayoutRule, PayoutFlatMinor: v.PayoutFlatMinor, PayoutPerKMMinor: v.PayoutPerKMMinor, ZoneIDs: v.ZoneIDs, Zones: v.Zones, ActiveDeliveries: v.ActiveDeliveries, OwedMinor: v.OwedMinor}
 	}
 	return out
 }
@@ -280,6 +281,9 @@ type RiderView struct {
 	ZoneIDs            []string   `json:"zone_ids"`
 	Zones              []string   `json:"zones"`
 	ActiveDeliveries   int64      `json:"active_deliveries"`
+	// OwedMinor is the payout of this rider's delivered jobs. The store has no
+	// settlement record yet, so every delivered job is still owed.
+	OwedMinor int64 `json:"owed_minor"`
 }
 
 func (r *Repository) Overview(ctx context.Context, businessID uuid.UUID, now time.Time) (Overview, error) {
@@ -358,12 +362,15 @@ func (r *Repository) Assign(ctx context.Context, businessID, deliveryID, riderID
 			return err
 		}
 		var rider struct {
-			ID          uuid.UUID
-			BusinessID  uuid.UUID
-			IsActive    bool
-			IsAvailable bool
-			PhotoURL    string
-			VerifiedAt  *time.Time
+			ID               uuid.UUID
+			BusinessID       uuid.UUID
+			IsActive         bool
+			IsAvailable      bool
+			PhotoURL         string
+			VerifiedAt       *time.Time
+			PayoutRule       string `gorm:"column:payout_rule"`
+			PayoutFlatMinor  int64  `gorm:"column:payout_flat_minor"`
+			PayoutPerKMMinor int64  `gorm:"column:payout_per_km_minor"`
 		}
 		if err := tx.Table("automation_riders").Clauses(clause.Locking{Strength: "UPDATE"}).Where("id=? AND business_id=? AND deleted_at IS NULL", riderID, businessID).Take(&rider).Error; err != nil {
 			return err
@@ -400,7 +407,9 @@ func (r *Repository) Assign(ctx context.Context, businessID, deliveryID, riderID
 		}
 		d.IssueReason = ""
 		d.IssueNote = ""
-		if err := tx.Model(&Delivery{}).Where("id=? AND business_id=?", d.ID, businessID).Updates(map[string]any{"rider_id": riderID, "status": d.Status, "assigned_by": actor, "assigned_at": d.AssignedAt, "issue_reason": "", "issue_note": "", "updated_at": now}).Error; err != nil {
+		// Record what this job pays the rider, so the store can see what it owes.
+		payout := RiderPayout(rider.PayoutRule, rider.PayoutFlatMinor, rider.PayoutPerKMMinor, d.DistanceKM)
+		if err := tx.Model(&Delivery{}).Where("id=? AND business_id=?", d.ID, businessID).Updates(map[string]any{"rider_id": riderID, "status": d.Status, "assigned_by": actor, "assigned_at": d.AssignedAt, "issue_reason": "", "issue_note": "", "rider_payout_minor": payout, "rider_payout_rule": rider.PayoutRule, "updated_at": now}).Error; err != nil {
 			return err
 		}
 		// Remember when this rider last took a job, so round robin stays fair.
