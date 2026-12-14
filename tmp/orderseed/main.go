@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
-	"log/slog"
 	"os"
 	"time"
 
@@ -19,8 +18,6 @@ import (
 	"github.com/kuipid01/bizup/internal/modules/customers"
 	"github.com/kuipid01/bizup/internal/modules/deliveries"
 	"github.com/kuipid01/bizup/internal/modules/orders"
-	usersRepo "github.com/kuipid01/bizup/internal/modules/users/repository"
-	"github.com/kuipid01/bizup/internal/modules/workflows"
 )
 
 const stateFile = "/tmp/bizup-proof-ui.json"
@@ -137,15 +134,14 @@ func main() {
 	if err := db.WithContext(ctx).Model(&orders.Order{}).Where("id = ?", order.ID).Updates(map[string]any{"payment_status": "paid", "order_status": "processing"}).Error; err != nil {
 		log.Fatal(err)
 	}
-	workflowSvc := workflows.NewService(workflows.NewRepository(db), usersRepo.New(db), workflows.NewDBDeps(db, nil), slog.Default())
-	rider, err := workflowSvc.CreateRider(ctx, business.ID, workflows.CreateRiderInput{
+	deliverySvc := deliveries.NewService(deliveries.NewRepository(db))
+	rider, err := deliverySvc.CreateRider(ctx, business.ID, deliveries.RiderInput{
 		Name: "Tunde Bakare", Phone: "+2348133333333", Email: "tunde@example.com",
 		PhotoURL: "https://i.pravatar.cc/240?img=12", VehicleType: "motorcycle", VehiclePlate: "LAG-482-QR", VehicleDescription: "Blue Honda motorcycle", FeeMinor: 50000,
 	})
 	if err != nil {
 		log.Fatal(err)
 	}
-	deliverySvc := deliveries.NewService(deliveries.NewRepository(db))
 	link, err := deliverySvc.CreateRiderAccessLink(ctx, business.ID, rider.ID, &user.ID)
 	if err != nil {
 		log.Fatal(err)

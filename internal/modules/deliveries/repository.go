@@ -205,36 +205,43 @@ func (r *Repository) Candidates(ctx context.Context, businessID uuid.UUID, limit
 	return out, total, nil
 }
 
-func (r *Repository) Riders(ctx context.Context, businessID uuid.UUID) ([]RiderView, error) {
-	type row struct {
-		ID                 uuid.UUID  `json:"id"`
-		Name               string     `json:"name"`
-		Phone              string     `json:"phone"`
-		Email              string     `json:"email"`
-		PhotoURL           string     `json:"photo_url"`
-		VehicleType        string     `json:"vehicle_type"`
-		VehiclePlate       string     `json:"vehicle_plate"`
-		VehicleDescription string     `json:"vehicle_description"`
-		IsActive           bool       `json:"is_active"`
-		IsAvailable        bool       `json:"is_available"`
-		FeeMinor           int64      `json:"fee_minor"`
-		VerifiedAt         *time.Time `json:"verified_at"`
-		VerificationSentAt *time.Time `json:"verification_sent_at"`
-		PayoutRule         string     `json:"payout_rule"`
-		PayoutFlatMinor    int64      `json:"payout_flat_minor"`
-		PayoutPerKMMinor   int64      `json:"payout_per_km_minor"`
-		ZoneIDs            []string   `gorm:"serializer:json" json:"zone_ids"`
-		Zones              []string   `gorm:"serializer:json" json:"zones"`
-		ActiveDeliveries   int64      `json:"active_deliveries"`
-	}
-	var rows []row
-	err := r.db.WithContext(ctx).Table("automation_riders").Select(`automation_riders.id, automation_riders.name, automation_riders.phone, automation_riders.email, automation_riders.photo_url, automation_riders.vehicle_type, automation_riders.vehicle_plate, automation_riders.vehicle_description, automation_riders.is_active, automation_riders.is_available, automation_riders.fee_minor, automation_riders.verified_at, automation_riders.verification_sent_at, automation_riders.payout_rule, automation_riders.payout_flat_minor, automation_riders.payout_per_km_minor, automation_riders.zone_ids, automation_riders.zones, COUNT(order_deliveries.id) FILTER (WHERE order_deliveries.status IN ('assigned','accepted','arrived','picked_up','in_transit')) AS active_deliveries`).Joins("LEFT JOIN order_deliveries ON order_deliveries.rider_id = automation_riders.id AND order_deliveries.business_id = automation_riders.business_id").Where("automation_riders.business_id = ? AND automation_riders.deleted_at IS NULL", businessID).Group("automation_riders.id").Order("automation_riders.created_at ASC").Scan(&rows).Error
+// riderListRow is one rider record plus the number of jobs in progress.
+type riderListRow struct {
+	ID                 uuid.UUID  `json:"id"`
+	Name               string     `json:"name"`
+	Phone              string     `json:"phone"`
+	Email              string     `json:"email"`
+	PhotoURL           string     `json:"photo_url"`
+	VehicleType        string     `json:"vehicle_type"`
+	VehiclePlate       string     `json:"vehicle_plate"`
+	VehicleDescription string     `json:"vehicle_description"`
+	IsActive           bool       `json:"is_active"`
+	IsAvailable        bool       `json:"is_available"`
+	FeeMinor           int64      `json:"fee_minor"`
+	VerifiedAt         *time.Time `json:"verified_at"`
+	VerificationSentAt *time.Time `json:"verification_sent_at"`
+	PayoutRule         string     `json:"payout_rule"`
+	PayoutFlatMinor    int64      `json:"payout_flat_minor"`
+	PayoutPerKMMinor   int64      `json:"payout_per_km_minor"`
+	ZoneIDs            []string   `gorm:"serializer:json" json:"zone_ids"`
+	Zones              []string   `gorm:"serializer:json" json:"zones"`
+	ActiveDeliveries   int64      `json:"active_deliveries"`
+}
+
+// riderViewSelect is the column list shared by the rider list and one rider, so
+// both always report the same fields.
+const riderViewSelect = `automation_riders.id, automation_riders.name, automation_riders.phone, automation_riders.email, automation_riders.photo_url, automation_riders.vehicle_type, automation_riders.vehicle_plate, automation_riders.vehicle_description, automation_riders.is_active, automation_riders.is_available, automation_riders.fee_minor, automation_riders.verified_at, automation_riders.verification_sent_at, automation_riders.payout_rule, automation_riders.payout_flat_minor, automation_riders.payout_per_km_minor, automation_riders.zone_ids, automation_riders.zones, COUNT(order_deliveries.id) FILTER (WHERE order_deliveries.status IN ('assigned','accepted','arrived','picked_up','in_transit')) AS active_deliveries`
+
+// riderViewJoin loads the live delivery count for each rider.
+const riderViewJoin = "LEFT JOIN order_deliveries ON order_deliveries.rider_id = automation_riders.id AND order_deliveries.business_id = automation_riders.business_id"
+
+// riderViews maps rider rows to the view the screen reads. A rider without a
+// photo is offline, because the customer confirms the rider by that photo.
+func riderViews(rows []riderListRow) []RiderView {
 	out := make([]RiderView, len(rows))
 	for i, v := range rows {
 		availability := "offline"
-		if strings.TrimSpace(v.PhotoURL) == "" {
-			availability = "offline"
-		} else if v.IsActive && v.IsAvailable && v.ActiveDeliveries == 0 {
+		if strings.TrimSpace(v.PhotoURL) != "" && v.IsActive && v.IsAvailable && v.ActiveDeliveries == 0 {
 			availability = "available"
 		}
 		if strings.TrimSpace(v.PhotoURL) != "" && v.IsActive && v.ActiveDeliveries > 0 {
@@ -242,7 +249,13 @@ func (r *Repository) Riders(ctx context.Context, businessID uuid.UUID) ([]RiderV
 		}
 		out[i] = RiderView{ID: v.ID, Name: v.Name, Phone: v.Phone, Email: v.Email, PhotoURL: v.PhotoURL, VehicleType: v.VehicleType, VehiclePlate: v.VehiclePlate, VehicleDescription: v.VehicleDescription, IsActive: v.IsActive, IsAvailable: v.IsAvailable, Availability: availability, FeeMinor: v.FeeMinor, VerifiedAt: v.VerifiedAt, VerificationSentAt: v.VerificationSentAt, PayoutRule: v.PayoutRule, PayoutFlatMinor: v.PayoutFlatMinor, PayoutPerKMMinor: v.PayoutPerKMMinor, ZoneIDs: v.ZoneIDs, Zones: v.Zones, ActiveDeliveries: v.ActiveDeliveries}
 	}
-	return out, err
+	return out
+}
+
+func (r *Repository) Riders(ctx context.Context, businessID uuid.UUID) ([]RiderView, error) {
+	var rows []riderListRow
+	err := r.db.WithContext(ctx).Table("automation_riders").Select(riderViewSelect).Joins(riderViewJoin).Where("automation_riders.business_id = ? AND automation_riders.deleted_at IS NULL", businessID).Group("automation_riders.id").Order("automation_riders.created_at ASC").Scan(&rows).Error
+	return riderViews(rows), err
 }
 
 type RiderView struct {

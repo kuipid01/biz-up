@@ -12,6 +12,45 @@ const (
 	riderCookiePath    = "/api/v1/public/rider"
 )
 
+// CreateRider adds a rider to this store. The rider stays unverified until they
+// tap the WhatsApp invite.
+func (h *Handler) CreateRider(c fiber.Ctx) error {
+	b, err := businessID(c)
+	if err != nil {
+		return err
+	}
+	var in RiderInput
+	if err := c.Bind().JSON(&in); err != nil {
+		return fiber.NewError(http.StatusBadRequest, "invalid request body")
+	}
+	rider, err := h.service.CreateRider(c.Context(), b, in)
+	if err != nil {
+		return fail(err)
+	}
+	return c.Status(http.StatusCreated).JSON(rider)
+}
+
+// UpdateRider changes the fields that were sent and keeps the rest.
+func (h *Handler) UpdateRider(c fiber.Ctx) error {
+	b, err := businessID(c)
+	if err != nil {
+		return err
+	}
+	riderID, err := paramID(c, "riderID")
+	if err != nil {
+		return err
+	}
+	var in RiderUpdate
+	if err := c.Bind().JSON(&in); err != nil {
+		return fiber.NewError(http.StatusBadRequest, "invalid request body")
+	}
+	rider, err := h.service.UpdateRider(c.Context(), b, riderID, in)
+	if err != nil {
+		return fail(err)
+	}
+	return c.JSON(rider)
+}
+
 func (h *Handler) RiderAccessLink(c fiber.Ctx) error {
 	b, err := businessID(c)
 	if err != nil {

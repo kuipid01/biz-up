@@ -11,7 +11,11 @@ import (
 func RegisterRoutes(router fiber.Router, h *Handler) {
 	g := router.Group("/deliveries")
 	g.Get("/overview", h.Overview)
+	// Rider management lives here: list, create, edit, invite, access link,
+	// photo and delete all use this module and one table.
 	g.Get("/riders", h.Riders)
+	g.Post("/riders", h.CreateRider)
+	g.Patch("/riders/:riderID", h.UpdateRider)
 	g.Post("/riders/:riderID/access-link", h.RiderAccessLink)
 	g.Delete("/riders/:riderID/access-link", h.RevokeRiderAccess)
 	g.Post("/riders/:riderID/photo", h.UploadRiderPhoto)
