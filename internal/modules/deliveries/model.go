@@ -49,7 +49,15 @@ type Delivery struct {
 	RiderPayoutMinor int64 `gorm:"column:rider_payout_minor;not null;default:0" json:"rider_payout_minor"`
 	// RiderPayoutRule names the rule that produced the amount, so the store can
 	// explain the figure later.
-	RiderPayoutRule   string     `gorm:"column:rider_payout_rule;type:varchar(16);not null;default:''" json:"rider_payout_rule"`
+	RiderPayoutRule string `gorm:"column:rider_payout_rule;type:varchar(16);not null;default:''" json:"rider_payout_rule"`
+	// CashCollectedAt is set when the rider or the store confirms the cash for a
+	// cash-on-delivery job. CashCollectedBy says who confirmed it.
+	CashCollectedAt    *time.Time `gorm:"type:timestamptz" json:"cash_collected_at,omitempty"`
+	CashCollectedMinor int64      `gorm:"not null;default:0" json:"cash_collected_minor"`
+	CashCollectedBy    string     `gorm:"type:varchar(16);not null;default:''" json:"cash_collected_by"`
+	// CODAmountMinor is the cash the rider must take from the customer. It is
+	// zero for a paid order or an order that is not cash on delivery.
+	CODAmountMinor    int64      `gorm:"-" json:"cod_amount_minor"`
 	AssignedBy        *uuid.UUID `gorm:"type:uuid" json:"assigned_by,omitempty"`
 	AssignedAt        *time.Time `gorm:"type:timestamptz" json:"assigned_at,omitempty"`
 	AcceptedAt        *time.Time `gorm:"type:timestamptz" json:"accepted_at,omitempty"`
@@ -122,6 +130,12 @@ type CreateDeliveryInput struct {
 type AssignInput struct {
 	RiderID uuid.UUID `json:"rider_id"`
 	Note    string    `json:"note"`
+}
+
+// CashInput is the body for recording cash. A zero amount means the full order
+// total, which is the normal case.
+type CashInput struct {
+	AmountMinor int64 `json:"amount_minor"`
 }
 
 type TransitionInput struct {

@@ -27,7 +27,7 @@ import (
 type OrderGateway interface {
 	CreateOrder(ctx context.Context, businessID uuid.UUID, dto orders.CreateOrderDTO) (*orders.Order, error)
 	GetOrder(ctx context.Context, businessID, orderID uuid.UUID) (*orders.Order, error)
-	UpdatePendingOrderItems(ctx context.Context, businessID, orderID uuid.UUID, items []orders.CreateOrderItemDTO, discount, deliveryFee, tax int64) (*orders.Order, error)
+	UpdatePendingOrderItems(ctx context.Context, businessID, orderID uuid.UUID, items []orders.CreateOrderItemDTO, discount, deliveryFee, tax int64, paymentMethod string) (*orders.Order, error)
 	SetDeliveryState(ctx context.Context, businessID, orderID uuid.UUID, state string) error
 	SyncDeliveryFee(ctx context.Context, businessID, orderID uuid.UUID, fee int64) (*orders.Order, error)
 }
@@ -847,7 +847,7 @@ func (s *Service) checkout(ctx context.Context, req assistant.CheckoutRequest) (
 		}, nil
 	}
 
-	order, err := s.ensurePendingOrder(ctx, conv, draft)
+	order, err := s.ensurePendingOrder(ctx, conv, draft, method)
 	if err != nil {
 		return nil, err
 	}
@@ -971,7 +971,7 @@ func cashOnDeliveryConfirmationText(draft assistant.DraftOrder, options assistan
 
 // ensurePendingOrder reuses the conversation's pending order (repricing its
 // items) or creates a new WhatsApp order.
-func (s *Service) ensurePendingOrder(ctx context.Context, conv *Conversation, draft assistant.DraftOrder) (*orders.Order, error) {
+func (s *Service) ensurePendingOrder(ctx context.Context, conv *Conversation, draft assistant.DraftOrder, method string) (*orders.Order, error) {
 	if s.orderGateway == nil {
 		return nil, fmt.Errorf("order service is not configured")
 	}
@@ -984,7 +984,7 @@ func (s *Service) ensurePendingOrder(ctx context.Context, conv *Conversation, dr
 			existing.OrderStatus != orders.OrderStatusCancelled {
 			return s.orderGateway.UpdatePendingOrderItems(
 				ctx, conv.BusinessID, existing.ID, items,
-				draft.DiscountMinor, draft.ShippingFeeMinor, 0,
+				draft.DiscountMinor, draft.ShippingFeeMinor, 0, method,
 			)
 		}
 	}
@@ -995,6 +995,7 @@ func (s *Service) ensurePendingOrder(ctx context.Context, conv *Conversation, dr
 		Discount:       draft.DiscountMinor,
 		DeliveryFee:    draft.ShippingFeeMinor,
 		Source:         "whatsapp",
+		PaymentMethod:  method,
 		ConversationID: &conv.ID,
 		Items:          items,
 	})

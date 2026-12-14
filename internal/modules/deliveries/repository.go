@@ -30,6 +30,7 @@ type joinedDelivery struct {
 	RiderVehicleType        string     `gorm:"column:rider_vehicle_type"`
 	RiderVehiclePlate       string     `gorm:"column:rider_vehicle_plate"`
 	RiderVehicleDescription string     `gorm:"column:rider_vehicle_description"`
+	CODAmountMinor          int64      `gorm:"column:cod_amount_minor"`
 }
 
 const deliverySelect = `order_deliveries.*, orders.order_number, orders.total AS order_total, orders.currency, orders.conversation_id,
@@ -37,7 +38,8 @@ COALESCE(NULLIF(trim(customers.first_name || ' ' || customers.last_name), ''), '
 COALESCE(customers.phone, '') AS customer_phone, COALESCE(automation_riders.name, '') AS rider_name,
 COALESCE(automation_riders.phone, '') AS rider_phone, COALESCE(automation_riders.photo_url, '') AS rider_photo_url,
 COALESCE(automation_riders.vehicle_type, '') AS rider_vehicle_type, COALESCE(automation_riders.vehicle_plate, '') AS rider_vehicle_plate,
-COALESCE(automation_riders.vehicle_description, '') AS rider_vehicle_description`
+COALESCE(automation_riders.vehicle_description, '') AS rider_vehicle_description,
+CASE WHEN orders.payment_method = 'cod' AND orders.payment_status = 'pending' THEN orders.total ELSE 0 END AS cod_amount_minor`
 const deliveryJoins = `JOIN orders ON orders.id = order_deliveries.order_id
 LEFT JOIN customers ON customers.id = orders.customer_id
 LEFT JOIN automation_riders ON automation_riders.id = order_deliveries.rider_id`
@@ -98,6 +100,7 @@ func attachView(d *Delivery, row joinedDelivery) {
 	d.ConversationID = row.ConversationID
 	d.RiderPhotoURL, d.RiderVehicleType = row.RiderPhotoURL, row.RiderVehicleType
 	d.RiderVehiclePlate, d.RiderVehicleDescription = row.RiderVehiclePlate, row.RiderVehicleDescription
+	d.CODAmountMinor = row.CODAmountMinor
 }
 
 func (r *Repository) Get(ctx context.Context, businessID, deliveryID uuid.UUID) (*Delivery, error) {
@@ -354,6 +357,12 @@ var errProofInactive = errors.New("proof can only be added to an active delivery
 var errProofRequired = errors.New("a proof photo is required")
 var errRiderPhotoRequired = errors.New("add a rider photo before assigning this rider")
 var errRiderNotVerified = errors.New("this rider must accept the WhatsApp invite before taking jobs")
+var errNoRiderAssigned = errors.New("assign a rider before recording cash")
+var errNotYourDelivery = errors.New("this delivery is not assigned to you")
+var errNotCashOnDelivery = errors.New("this order is not cash on delivery, so there is no cash to collect")
+var errCashAlreadyRecorded = errors.New("cash is already recorded for this delivery")
+var errCashAmountMismatch = errors.New("the cash amount must match the order total")
+var errOrderAlreadyPaid = errors.New("this order is already paid")
 
 func (r *Repository) Assign(ctx context.Context, businessID, deliveryID, riderID, actor uuid.UUID, note string) (*Delivery, error) {
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {

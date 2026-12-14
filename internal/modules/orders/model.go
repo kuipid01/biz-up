@@ -24,6 +24,14 @@ const (
 	PaymentStatusRefunded PaymentStatus = "refunded"
 )
 
+// Payment method constants. A cash-on-delivery order stays unpaid until the
+// rider or the store records the cash.
+const (
+	PaymentMethodCOD          = "cod"
+	PaymentMethodBankTransfer = "bank_transfer"
+	PaymentMethodCard         = "card"
+)
+
 type FulfillmentStatus string
 
 const (
@@ -47,6 +55,7 @@ type Order struct {
 	Total       int64 `gorm:"not null;default:0" json:"total"`
 
 	PaymentStatus     PaymentStatus     `gorm:"type:varchar(32);not null;default:'pending'" json:"payment_status"`
+	PaymentMethod     string            `gorm:"type:varchar(32);not null;default:''" json:"payment_method"`
 	FulfillmentStatus FulfillmentStatus `gorm:"type:varchar(32);not null;default:'unfulfilled'" json:"fulfillment_status"`
 	OrderStatus       OrderStatus       `gorm:"type:varchar(32);not null;default:'pending'" json:"order_status"`
 	DeliveryState     string            `gorm:"type:varchar(32);not null;default:''" json:"delivery_state"`

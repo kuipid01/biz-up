@@ -33,6 +33,9 @@ func RegisterRoutes(router fiber.Router, h *Handler) {
 	g.Post("/:deliveryID/auto-assign", h.AutoAssign)
 	g.Post("/:deliveryID/transition", h.Transition)
 	g.Post("/:deliveryID/proof", h.MerchantProof)
+	// Cash on delivery: the store can mark the cash received on behalf of the
+	// rider, for example when the rider has no phone signal.
+	g.Post("/:deliveryID/collect-cash", h.CollectCash)
 	// Contact rider: one WhatsApp message or automated call, plus its history.
 	g.Post("/:deliveryID/ping", h.SendPing)
 	g.Get("/:deliveryID/pings", h.Pings)
@@ -49,4 +52,5 @@ func RegisterPublicRoutes(api fiber.Router, h *Handler) {
 	public.Post("/deliveries/:deliveryID/tracking", middleware.RateLimit(180, time.Minute), h.RequireRider, h.RiderTracking)
 	public.Post("/deliveries/:deliveryID/transition", middleware.RateLimit(60, time.Minute), h.RequireRider, h.RiderTransition)
 	public.Post("/deliveries/:deliveryID/proof", middleware.RateLimit(60, time.Minute), h.RequireRider, h.RiderProof)
+	public.Post("/deliveries/:deliveryID/collect-cash", middleware.RateLimit(60, time.Minute), h.RequireRider, h.RiderCollectCash)
 }

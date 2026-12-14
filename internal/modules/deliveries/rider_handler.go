@@ -189,6 +189,29 @@ func (h *Handler) RiderProof(c fiber.Ctx) error {
 	return c.Status(http.StatusCreated).JSON(d)
 }
 
+// RiderCollectCash lets the rider confirm the cash for their own delivery.
+func (h *Handler) RiderCollectCash(c fiber.Ctx) error {
+	identity, ok := c.Locals("rider_identity").(*RiderIdentity)
+	if !ok || identity.Session == nil {
+		return fail(authenticationRequired())
+	}
+	deliveryID, err := paramID(c, "deliveryID")
+	if err != nil {
+		return err
+	}
+	var in CashInput
+	if len(c.Body()) > 0 {
+		if err := c.Bind().JSON(&in); err != nil {
+			return fiber.NewError(400, "invalid request body")
+		}
+	}
+	d, err := h.service.CollectRiderCash(c.Context(), identity, deliveryID, in.AmountMinor)
+	if err != nil {
+		return fail(err)
+	}
+	return c.JSON(d)
+}
+
 func (h *Handler) setRiderCookie(c fiber.Ctx, token string, expires time.Time) {
 	c.Cookie(&fiber.Cookie{
 		Name: riderSessionCookie, Value: token, Path: riderCookiePath, HTTPOnly: true,

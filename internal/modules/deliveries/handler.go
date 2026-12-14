@@ -168,6 +168,34 @@ func (h *Handler) Assign(c fiber.Ctx) error {
 	return c.JSON(d)
 }
 
+// CollectCash records the cash the rider took for a cash-on-delivery job. The
+// body may leave the amount out; the order total is then used.
+func (h *Handler) CollectCash(c fiber.Ctx) error {
+	b, err := businessID(c)
+	if err != nil {
+		return err
+	}
+	id, err := paramID(c, "deliveryID")
+	if err != nil {
+		return err
+	}
+	var in CashInput
+	if len(c.Body()) > 0 {
+		if err := c.Bind().JSON(&in); err != nil {
+			return fiber.NewError(400, "invalid request body")
+		}
+	}
+	actor := actorID(c)
+	if actor == nil {
+		return fail(authenticationRequired())
+	}
+	d, err := h.service.CollectCash(c.Context(), b, id, CashCollectedMerchant, *actor, in.AmountMinor)
+	if err != nil {
+		return fail(err)
+	}
+	return c.JSON(d)
+}
+
 // SendRiderInvite sends the one-time WhatsApp opt-in to a rider.
 func (h *Handler) SendRiderInvite(c fiber.Ctx) error {
 	b, err := businessID(c)

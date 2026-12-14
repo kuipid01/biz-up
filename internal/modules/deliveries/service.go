@@ -25,6 +25,9 @@ type Service struct {
 	// voicePriceMinor is the wallet charge for one automated call. Zero means
 	// the platform absorbs the cost.
 	voicePriceMinor int64
+	// orderSettler marks an order paid when cash is collected. Nil turns the
+	// cash step into a clear setup error.
+	orderSettler orderSettler
 }
 
 func NewService(repo *Repository) *Service { return &Service{repo: repo} }
@@ -161,8 +164,12 @@ func httpCode(err error) int {
 		return 422
 	case errors.Is(err, errMissingAddress):
 		return 422
-	case errors.Is(err, errIssueReasonRequired):
+	case errors.Is(err, errIssueReasonRequired), errors.Is(err, errNotCashOnDelivery), errors.Is(err, errCashAmountMismatch):
 		return 400
+	case errors.Is(err, errCashAlreadyRecorded), errors.Is(err, errOrderAlreadyPaid), errors.Is(err, errNoRiderAssigned):
+		return 409
+	case errors.Is(err, errNotYourDelivery):
+		return 403
 	default:
 		msg := strings.ToLower(err.Error())
 		if strings.Contains(msg, "required") || strings.Contains(msg, "unknown delivery status") || strings.Contains(msg, "negative") {

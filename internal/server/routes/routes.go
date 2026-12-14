@@ -251,6 +251,9 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 	deliveries.RegisterPublicRoutes(api, deliveryHandler)
 	orderService.SetDeliveryCanceller(deliveryService)
 	orderService.SetDeliveryFeeUpdater(deliveryService)
+	// Collecting cash marks the order paid, so the order module keeps its own
+	// paid event and status rules.
+	deliveryService.SetOrderSettler(orderService)
 
 	whatsappRepo := whatsapp.NewRepository(db)
 	whatsappService := whatsapp.NewService(whatsappRepo)
