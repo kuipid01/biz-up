@@ -100,6 +100,7 @@ type Service struct {
 	now               func() time.Time
 	hub               *Hub
 	publicWebURL      string
+	orderLinkSecret   string
 }
 
 func NewService(repo ConversationRepository, customerFinder CustomerFinder, whatsappSender WhatsAppMessageSender) *Service {
@@ -115,6 +116,12 @@ func NewService(repo ConversationRepository, customerFinder CustomerFinder, what
 // SetPublicWebURL sets the customer-facing origin used in secure chat links.
 func (s *Service) SetPublicWebURL(value string) {
 	s.publicWebURL = strings.TrimRight(strings.TrimSpace(value), "/")
+}
+
+// OrderPageURLFor is exported for the orders module's progress posts: it
+// mints the same signed customer order-page link the automatic messages use.
+func (s *Service) OrderPageURLFor(businessID, orderID uuid.UUID) string {
+	return s.orderPageURL(businessID, orderID)
 }
 
 // SetAssistantCheckout wires the order, payment and delivery gateways the AI

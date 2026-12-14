@@ -36,11 +36,20 @@ type DeliveryFeeUpdater interface {
 	UpdateFeeForOrder(ctx context.Context, businessID, orderID uuid.UUID, feeMinor int64) error
 }
 
+// ProgressNotifier posts a server-composed WhatsApp message with the order
+// page link when the store adds progress media. It is implemented by the
+// conversations service; keeping it as an interface avoids a package cycle.
+// A nil notifier (tests, bots) simply skips the customer message.
+type ProgressNotifier interface {
+	NotifyProgressMedia(ctx context.Context, businessID, orderID, mediaID uuid.UUID, kind, caption string) error
+}
+
 type Service struct {
 	repo               *Repository
 	sink               EventSink
 	deliveryCanceller  DeliveryCanceller
 	deliveryFeeUpdater DeliveryFeeUpdater
+	progressNotifier   ProgressNotifier
 	logger             *slog.Logger
 }
 
@@ -65,6 +74,12 @@ func (s *Service) SetDeliveryCanceller(canceller DeliveryCanceller) {
 
 func (s *Service) SetDeliveryFeeUpdater(updater DeliveryFeeUpdater) {
 	s.deliveryFeeUpdater = updater
+}
+
+// SetProgressNotifier wires the customer message sent when the store posts a
+// progress photo or video. It must be called once during application wiring.
+func (s *Service) SetProgressNotifier(notifier ProgressNotifier) {
+	s.progressNotifier = notifier
 }
 
 func (s *Service) emit(ctx context.Context, businessID uuid.UUID, eventType string, order *Order) {

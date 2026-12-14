@@ -443,3 +443,14 @@ func (h *Handler) PublicProduct(c fiber.Ctx) error {
 	}
 	return c.JSON(product)
 }
+
+// PublicOrder serves one customer order page from its signed token. An
+// invalid, expired or tampered token gets a plain not-found: the page never
+// reveals which part of the link was wrong.
+func (h *Handler) PublicOrder(c fiber.Ctx) error {
+	view, err := h.service.PublicOrder(c.Context(), c.Params("token"))
+	if err != nil || view == nil {
+		return apperrors.NotFound(fmt.Errorf("order not found"))
+	}
+	return c.JSON(view)
+}

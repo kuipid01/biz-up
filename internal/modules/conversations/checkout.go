@@ -127,6 +127,7 @@ func (s *Service) buildOrderContext(ctx context.Context, conv *Conversation, dra
 	if conv.ActiveOrderID != nil && s.orderGateway != nil {
 		if order, err := s.orderGateway.GetOrder(ctx, conv.BusinessID, *conv.ActiveOrderID); err == nil && order != nil {
 			out.ActiveOrder = orderSummary(order)
+			out.OrderPageURL = s.orderPageURL(conv.BusinessID, order.ID)
 		}
 	}
 	out.Delivery = s.deliveryContext(ctx, conv, draft)

@@ -16,9 +16,12 @@ import (
 // deterministic (delivery + status), so a retry or a repeated transition
 // posts the message once. A conversation a merchant already holds is left
 // alone, matching the paid-order confirmation.
+//
+// The signed order-page link is appended here, on the status-change message
+// only. Ordinary replies and non-status messages never carry it.
 func (s *Service) NotifyDeliveryStatus(
 	ctx context.Context,
-	businessID, conversationID, deliveryID uuid.UUID,
+	businessID, conversationID, deliveryID, orderID uuid.UUID,
 	orderNumber, status, riderName, riderPhone, vehicle string,
 ) error {
 	if s == nil || conversationID == uuid.Nil || deliveryID == uuid.Nil {
@@ -34,6 +37,9 @@ func (s *Service) NotifyDeliveryStatus(
 	text := deliveryStatusText(orderNumber, status, riderName, riderPhone, vehicle)
 	if strings.TrimSpace(text) == "" {
 		return nil
+	}
+	if link := s.orderPageURL(businessID, orderID); link != "" {
+		text += "\n\nSee your order and the delivery progress here: " + link
 	}
 	_, err = s.AssistantStore().SendAssistantReply(ctx, assistant.ReplyRequest{
 		BusinessID:     businessID,

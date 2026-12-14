@@ -324,6 +324,9 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 	if len(cfg.CORSAllowedOrigins) > 0 {
 		conversationService.SetPublicWebURL(cfg.CORSAllowedOrigins[0])
 	}
+	// Signed customer order-page links (status messages, tracking replies and
+	// progress posts) are signed with the same secret as API tokens.
+	conversationService.SetOrderLinkSecret(cfg.JWTSecret)
 	conversationHandler := conversations.NewHandler(conversationService)
 	conversationHandler.SetMediaStore(mediaStore)
 	conversationHandler.SetSecureCookies(cfg.Environment == "production")
@@ -535,6 +538,9 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 	// conversation with no model call. The deterministic client id keeps a
 	// retried status change from posting twice.
 	deliveryService.SetCustomerNotifier(conversationService)
+	// Progress post: the media lives on the order page, the customer gets a
+	// WhatsApp message with the page link.
+	orderService.SetProgressNotifier(conversationService)
 	conversationService.SetCustomerAddresses(customerService)
 	conversationService.SetDeliveryHubQuote(deliveryHubService)
 	// Discounts go through the same policy engine the dashboard configures, so

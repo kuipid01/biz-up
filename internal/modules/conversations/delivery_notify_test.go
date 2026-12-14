@@ -57,15 +57,15 @@ func (r *notifyRepo) UpdateMessage(ctx context.Context, msg *ConversationMessage
 // one server-written message with a deterministic client id, no model,
 // and rider contact only while the job is moving.
 func TestNotifyDeliveryStatusPostsCustomerMessage(t *testing.T) {
-	bizID, convID, delID := uuid.New(), uuid.New(), uuid.New()
+	bizID, convID, delID, orderID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	repo := &notifyRepo{}
 	repo.dispatchRepo.conv = &Conversation{
 		ID: convID, BusinessID: bizID, Status: ConversationStatusAssistant,
 		Channel: "web",
 	}
-	svc := &Service{repo: repo, now: time.Now, hub: NewHub()}
+	svc := &Service{repo: repo, now: time.Now, hub: NewHub(), orderLinkSecret: "test-secret-test-secret-test-secret"}
 
-	err := svc.NotifyDeliveryStatus(context.Background(), bizID, convID, delID, "ORD-5", "picked_up", "Musa", "+2348000000000", "motorbike - ABC-123")
+	err := svc.NotifyDeliveryStatus(context.Background(), bizID, convID, delID, orderID, "ORD-5", "picked_up", "Musa", "+2348000000000", "motorbike - ABC-123")
 	if err != nil {
 		t.Fatalf("notify: %v", err)
 	}
@@ -77,7 +77,7 @@ func TestNotifyDeliveryStatusPostsCustomerMessage(t *testing.T) {
 	if msg.ClientID != wantClient {
 		t.Fatalf("client id = %q, want %q", msg.ClientID, wantClient)
 	}
-	for _, want := range []string{"ORD-5", "picked up", "Musa", "+2348000000000"} {
+	for _, want := range []string{"ORD-5", "picked up", "Musa", "+2348000000000", "/order/v1."} {
 		if !strings.Contains(msg.Text, want) {
 			t.Fatalf("message missing %q: %s", want, msg.Text)
 		}
@@ -85,7 +85,8 @@ func TestNotifyDeliveryStatusPostsCustomerMessage(t *testing.T) {
 
 	// After delivery the rider's phone must not be repeated.
 	repo.sent = nil
-	err = svc.NotifyDeliveryStatus(context.Background(), bizID, convID, delID, "ORD-5", "delivered", "Musa", "+2348000000000", "motorbike - ABC-123")
+	repo.byClient = map[string]*ConversationMessage{}
+	err = svc.NotifyDeliveryStatus(context.Background(), bizID, convID, delID, orderID, "ORD-5", "delivered", "Musa", "+2348000000000", "motorbike - ABC-123")
 	if err != nil {
 		t.Fatalf("notify delivered: %v", err)
 	}
@@ -99,7 +100,7 @@ func TestNotifyDeliveryStatusPostsCustomerMessage(t *testing.T) {
 // status sends the same saved message on the next try, and a third call
 // does not send it a second time.
 func TestNotifyDeliveryStatusRedeliveryAfterFailedSend(t *testing.T) {
-	bizID, convID, delID := uuid.New(), uuid.New(), uuid.New()
+	bizID, convID, delID, orderID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	connID := uuid.New()
 	phone := "+2348011112222"
 	repo := &notifyRepo{}
@@ -112,14 +113,14 @@ func TestNotifyDeliveryStatusRedeliveryAfterFailedSend(t *testing.T) {
 	sender := &flakySender{}
 	svc := &Service{repo: repo, whatsappSender: sender, now: time.Now, hub: NewHub()}
 	ctx := context.Background()
-	args := func() (uuid.UUID, uuid.UUID, uuid.UUID, string, string, string, string, string) {
-		return bizID, convID, delID, "ORD-9", "in_transit", "Musa", "+2348000000000", "motorbike - ABC-123"
+	args := func() (uuid.UUID, uuid.UUID, uuid.UUID, uuid.UUID, string, string, string, string, string) {
+		return bizID, convID, delID, orderID, "ORD-9", "in_transit", "Musa", "+2348000000000", "motorbike - ABC-123"
 	}
-	b, c, d, number, status, name, riderPhone, vehicle := args()
+	b, c, d, oid, number, status, name, riderPhone, vehicle := args()
 
 	// First attempt: provider fails. The caller gets the error and the saved
 	// row is left failed, not claimed as sent.
-	if err := svc.NotifyDeliveryStatus(ctx, b, c, d, number, status, name, riderPhone, vehicle); err == nil {
+	if err := svc.NotifyDeliveryStatus(ctx, b, c, d, oid, number, status, name, riderPhone, vehicle); err == nil {
 		t.Fatal("first attempt must report the provider failure")
 	}
 	if len(repo.sent) != 1 || repo.sent[0].Status != "failed" {
@@ -131,7 +132,7 @@ func TestNotifyDeliveryStatusRedeliveryAfterFailedSend(t *testing.T) {
 
 	// Redelivery: the same status is delivered again. It must send the
 	// customer the message now, reusing the saved row and its text.
-	if err := svc.NotifyDeliveryStatus(ctx, b, c, d, number, status, name, riderPhone, vehicle); err != nil {
+	if err := svc.NotifyDeliveryStatus(ctx, b, c, d, oid, number, status, name, riderPhone, vehicle); err != nil {
 		t.Fatalf("redelivery must succeed: %v", err)
 	}
 	if len(sender.calls) != 2 {
@@ -145,7 +146,7 @@ func TestNotifyDeliveryStatusRedeliveryAfterFailedSend(t *testing.T) {
 	}
 
 	// Third call: the customer already has it. No new send.
-	if err := svc.NotifyDeliveryStatus(ctx, b, c, d, number, status, name, riderPhone, vehicle); err != nil {
+	if err := svc.NotifyDeliveryStatus(ctx, b, c, d, oid, number, status, name, riderPhone, vehicle); err != nil {
 		t.Fatalf("third call: %v", err)
 	}
 	if len(sender.calls) != 2 {
@@ -174,14 +175,14 @@ func (s *flakySender) SendMessage(ctx context.Context, req whatsapp.SendMessageR
 // TestNotifyDeliveryStatusSkipsMerchantConversation proves a merchant-held
 // conversation gets no automatic assistant message.
 func TestNotifyDeliveryStatusSkipsMerchantConversation(t *testing.T) {
-	bizID, convID, delID := uuid.New(), uuid.New(), uuid.New()
+	bizID, convID, delID, orderID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	repo := &notifyRepo{}
 	repo.dispatchRepo.conv = &Conversation{
 		ID: convID, BusinessID: bizID, Status: ConversationStatusYou, Channel: "whatsapp",
 	}
 	svc := &Service{repo: repo, now: time.Now, hub: NewHub()}
 
-	if err := svc.NotifyDeliveryStatus(context.Background(), bizID, convID, delID, "ORD-5", "assigned", "Musa", "+2348000000000", ""); err != nil {
+	if err := svc.NotifyDeliveryStatus(context.Background(), bizID, convID, delID, orderID, "ORD-5", "assigned", "Musa", "+2348000000000", ""); err != nil {
 		t.Fatalf("notify: %v", err)
 	}
 	if len(repo.sent) != 0 {

@@ -17,17 +17,26 @@ func TrackOrderText(orderCtx *OrderContext) string {
 	}
 	order := orderCtx.ActiveOrder
 	d := orderCtx.Delivery
+	// The customer asked about this order, so this reply carries the order
+	// page link. Ordinary replies never do. It is appended at the end, after
+	// every fact, so withholding it never changes the tracking wording.
+	pageLine := ""
+	if link := strings.TrimSpace(orderCtx.OrderPageURL); link != "" {
+		pageLine = "\n\nSee your order, the store's progress photos and videos, and the live delivery stage here: " + link
+	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "Order %s (payment %s, status %s).\n\n", order.OrderNumber, order.PaymentStatus, order.OrderStatus)
 
 	if !d.Required && d.State == "" && d.Shipment == nil {
 		b.WriteString("This order is for pickup, so there is no delivery to track.")
+		b.WriteString(pageLine)
 		return strings.TrimSpace(b.String())
 	}
 
 	state := strings.ToLower(strings.TrimSpace(d.State))
 	if state == "" {
 		b.WriteString("The delivery is not booked yet. We'll let you know as soon as it is.")
+		b.WriteString(pageLine)
 		return strings.TrimSpace(b.String())
 	}
 
@@ -127,6 +136,7 @@ func TrackOrderText(orderCtx *OrderContext) string {
 		}
 	}
 
+	b.WriteString(pageLine)
 	return strings.TrimSpace(b.String())
 }
 

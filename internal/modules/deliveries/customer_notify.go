@@ -13,7 +13,7 @@ import (
 // deliveries module never talks to the model and never reaches into the
 // conversations module directly. Implementations must stay idempotent.
 type CustomerNotifier interface {
-	NotifyDeliveryStatus(ctx context.Context, businessID, conversationID, deliveryID uuid.UUID, orderNumber, status, riderName, riderPhone, vehicle string) error
+	NotifyDeliveryStatus(ctx context.Context, businessID, conversationID, deliveryID, orderID uuid.UUID, orderNumber, status, riderName, riderPhone, vehicle string) error
 }
 
 // customerNotifiableStatuses are the delivery states the customer hears about
@@ -56,7 +56,7 @@ func (s *Service) notifyCustomer(ctx context.Context, d *Delivery) {
 		vehicle += " - " + strings.TrimSpace(d.RiderVehiclePlate)
 	}
 	if err := s.customerNotifier.NotifyDeliveryStatus(
-		ctx, d.BusinessID, *d.ConversationID, d.ID, d.OrderNumber, status, d.RiderName, d.RiderPhone, vehicle,
+		ctx, d.BusinessID, *d.ConversationID, d.ID, d.OrderID, d.OrderNumber, status, d.RiderName, d.RiderPhone, vehicle,
 	); err != nil {
 		slog.Default().Warn("could not send the automatic delivery message",
 			"delivery_id", d.ID.String(), "status", status, "error", err)

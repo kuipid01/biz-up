@@ -434,6 +434,10 @@ type OrderContext struct {
 	ActiveOrder *OrderSummary
 	Delivery    DeliveryContext
 	Pricing     PricingContext
+	// OrderPageURL is the signed customer order-page link. It is written
+	// into the tracking reply only when the customer asks about the order;
+	// ordinary replies never carry it.
+	OrderPageURL string
 }
 
 // CartItemInput is one requested cart line. The SKU must exist in the active

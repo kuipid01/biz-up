@@ -209,6 +209,28 @@ func (r *Repository) GetOrderByReferenceOrNumber(ctx context.Context, businessID
 	return &order, nil
 }
 
+// CreateProgressMedia inserts one store progress photo or video on an order.
+func (r *Repository) CreateProgressMedia(ctx context.Context, row *OrderProgressMedia) error {
+	if err := r.db.WithContext(ctx).Create(row).Error; err != nil {
+		return fmt.Errorf("create order progress media: %w", err)
+	}
+	return nil
+}
+
+// ListProgressMedia returns one order's progress media, oldest first, so the
+// customer page shows the work in the order it happened.
+func (r *Repository) ListProgressMedia(ctx context.Context, businessID, orderID uuid.UUID) ([]OrderProgressMedia, error) {
+	var rows []OrderProgressMedia
+	err := r.db.WithContext(ctx).
+		Where("business_id = ? AND order_id = ?", businessID, orderID).
+		Order("created_at ASC").
+		Find(&rows).Error
+	if err != nil {
+		return nil, fmt.Errorf("list order progress media: %w", err)
+	}
+	return rows, nil
+}
+
 // UpdateDeliveryState records where the order is in the delivery flow.
 func (r *Repository) UpdateDeliveryState(ctx context.Context, businessID, orderID uuid.UUID, state string) error {
 	result := r.db.WithContext(ctx).
