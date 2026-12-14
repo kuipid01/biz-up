@@ -152,7 +152,18 @@ func (r *Repository) GetOrderByID(ctx context.Context, businessID, orderID uuid.
 }
 
 func (r *Repository) UpdateOrder(ctx context.Context, order *Order) error {
-	if err := r.db.WithContext(ctx).Save(order).Error; err != nil {
+	// Read paths preload the linked customer for display. Save must never
+	// write that association back (GORM would upsert the stale copy and could
+	// clobber the customer's current name), so clear it before saving and
+	// restore it afterwards for the caller's response.
+	customer := order.Customer
+	order.Customer = nil
+	if customer != nil && order.CustomerID == nil {
+		order.CustomerID = &customer.ID
+	}
+	err := r.db.WithContext(ctx).Save(order).Error
+	order.Customer = customer
+	if err != nil {
 		return fmt.Errorf("update order: %w", err)
 	}
 	return nil
