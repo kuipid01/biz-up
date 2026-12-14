@@ -206,6 +206,22 @@ func (r *Repository) UpdateConversation(ctx context.Context, conv *Conversation)
 	return nil
 }
 
+// UpdateMessage saves provider result fields (or a failed marker) on one
+// already-saved message row. It updates only those columns, so the text and
+// client id stay untouched.
+func (r *Repository) UpdateMessage(ctx context.Context, msg *ConversationMessage) error {
+	if err := r.db.WithContext(ctx).Model(&ConversationMessage{}).
+		Where("id = ?", msg.ID).
+		Updates(map[string]any{
+			"provider_message_id": msg.ProviderMessageID,
+			"status":              msg.Status,
+			"updated_at":          time.Now().UTC(),
+		}).Error; err != nil {
+		return fmt.Errorf("update conversation message: %w", err)
+	}
+	return nil
+}
+
 func (r *Repository) CreateMessage(ctx context.Context, msg *ConversationMessage) error {
 	if msg.ID == uuid.Nil {
 		msg.ID = uuid.New()

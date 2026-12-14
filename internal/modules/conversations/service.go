@@ -24,6 +24,8 @@ type ConversationRepository interface {
 	ListConversations(ctx context.Context, businessID uuid.UUID, filter ConversationFilter) ([]ConversationListItem, int64, ConversationCounts, error)
 	UpdateConversation(ctx context.Context, conv *Conversation) error
 	CreateMessage(ctx context.Context, msg *ConversationMessage) error
+	UpdateMessage(ctx context.Context, msg *ConversationMessage) error
+
 	CreateMessageWithAttachments(ctx context.Context, msg *ConversationMessage, attachmentIDs []uuid.UUID) error
 	ListMessages(ctx context.Context, conversationID uuid.UUID, limit, offset int) ([]ConversationMessage, error)
 	MarkAsRead(ctx context.Context, businessID, convID uuid.UUID) error

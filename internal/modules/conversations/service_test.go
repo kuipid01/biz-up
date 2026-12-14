@@ -86,6 +86,17 @@ func (m *mockConversationRepo) CreateMessage(ctx context.Context, msg *Conversat
 	return nil
 }
 
+func (m *mockConversationRepo) UpdateMessage(ctx context.Context, msg *ConversationMessage) error {
+	for _, existing := range m.messages[msg.ConversationID] {
+		if existing.ID == msg.ID {
+			existing.Status = msg.Status
+			existing.ProviderMessageID = msg.ProviderMessageID
+			return nil
+		}
+	}
+	return nil
+}
+
 func (m *mockConversationRepo) ListMessages(ctx context.Context, conversationID uuid.UUID, limit, offset int) ([]ConversationMessage, error) {
 	var result []ConversationMessage
 	for _, msg := range m.messages[conversationID] {
