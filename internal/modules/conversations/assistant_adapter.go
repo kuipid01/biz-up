@@ -12,6 +12,7 @@ import (
 
 	"github.com/kuipid01/bizup/internal/database/models"
 	"github.com/kuipid01/bizup/internal/modules/conversations/assistant"
+	"github.com/kuipid01/bizup/internal/modules/customers"
 	"github.com/kuipid01/bizup/internal/modules/integrations/whatsapp"
 )
 
@@ -47,7 +48,14 @@ func (a *assistantStoreAdapter) GetConversation(ctx context.Context, businessID,
 		LastMessageAt:       conv.LastMessageAt,
 	}
 	if conv.Customer != nil {
-		info.CustomerName = strings.TrimSpace(conv.Customer.FirstName + " " + conv.Customer.LastName)
+		// Only a real person's name is shown to the model. A phone-as-name
+		// placeholder (or the WhatsApp test placeholder) reads as "no name
+		// known", so the assistant asks for the name once instead of
+		// greeting the buyer by their number.
+		if conv.Customer.HasRealName() && !customers.IsPlaceholderName(conv.Customer.DisplayName(), conv.Customer.CustomerPhoneString()) && !strings.EqualFold(conv.Customer.DisplayName(), "WhatsApp Lead") {
+			info.CustomerName = conv.Customer.DisplayName()
+			info.CustomerNameKnown = true
+		}
 		if conv.Customer.Phone != nil {
 			info.CustomerPhone = strings.TrimSpace(*conv.Customer.Phone)
 		}

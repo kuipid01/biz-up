@@ -126,7 +126,7 @@ func (s *Service) processEvent(ctx context.Context, businessID uuid.UUID, outbox
 			"business_id", businessID, "send_id", send.ID, "provider", s.cfg.Provider)
 		return
 	}
-	s.deliver(ctx, send, order.CustomerEmail, subject, result.HTML, settings)
+	s.deliver(ctx, send, order.CustomerEmail, subject, result, settings)
 }
 
 // SendTest renders a template with sample order data and sends it to the
@@ -178,7 +178,7 @@ func (s *Service) SendTest(ctx context.Context, businessID, templateID, userID u
 		return nil, err
 	}
 	if live {
-		s.deliver(ctx, send, recipient, subject, result.HTML, settings)
+		s.deliver(ctx, send, recipient, subject, result, settings)
 	}
 	stored, err := s.delivery.GetSend(ctx, businessID, send.ID)
 	if err != nil {
@@ -192,7 +192,7 @@ func (s *Service) SendTest(ctx context.Context, businessID, templateID, userID u
 	return &dto, nil
 }
 
-func (s *Service) deliver(ctx context.Context, send *Send, recipient, subject, body string, settings *Settings) {
+func (s *Service) deliver(ctx context.Context, send *Send, recipient, subject string, result RenderResult, settings *Settings) {
 	// The merchant's default sender, when they have one, is the address the
 	// customer sees. It is only ever a provider-verified address; otherwise the
 	// platform address is used.
@@ -204,10 +204,18 @@ func (s *Service) deliver(ctx context.Context, send *Send, recipient, subject, b
 		}
 	}
 	message := email.Message{
-		To: recipient, Subject: subject, HTML: body, Text: plainText(body),
+		To: recipient, Subject: subject, HTML: result.HTML, Text: result.Text,
 		ReplyTo:     strings.TrimSpace(settings.ReplyTo),
 		From:        fromName,
 		FromAddress: fromAddress,
+	}
+	// Marketing mail carries the system unsubscribe address where the
+	// provider supports the header. The rendered footer is the source of
+	// truth: only campaign and welcome templates render the link, so its
+	// presence here means this send is marketing mail. Transactional order
+	// mail never renders it and never gets the header.
+	if url := unsubscribeURLFromHTML(result.HTML); url != "" && email.IsSafeURL(url) {
+		message.ListUnsubscribe = url
 	}
 	messageID, err := s.sender.SendWithID(ctx, message)
 	if err != nil {
@@ -335,6 +343,30 @@ func sendKey(businessID uuid.UUID, eventKey, entityID string, version int) strin
 }
 
 var tagPattern = regexp.MustCompile(`<[^>]*>`)
+
+// unsubscribeURLFromHTML reads the system unsubscribe address back out of
+// the rendered footer link, so the header and the visible link always match.
+func unsubscribeURLFromHTML(document string) string {
+	const marker = `href="`
+	idx := strings.Index(document, marker+"http")
+	// Find the unsubscribe anchor by its link text position instead: search
+	// for the href that precedes >Unsubscribe<.
+	anchor := strings.Index(document, ">Unsubscribe</a>")
+	if anchor < 0 {
+		return ""
+	}
+	start := strings.LastIndex(document[:anchor], marker)
+	if start < 0 {
+		return ""
+	}
+	start += len(marker)
+	end := strings.Index(document[start:], `"`)
+	if end < 0 {
+		return ""
+	}
+	_ = idx
+	return document[start : start+end]
+}
 
 // plainText is the fallback body for clients that refuse HTML.
 func plainText(document string) string {

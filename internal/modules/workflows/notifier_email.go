@@ -32,10 +32,19 @@ func (n EmailNotifier) Send(ctx context.Context, businessID uuid.UUID, channel, 
 	if n.Sender == nil {
 		return "", fmt.Errorf("email delivery is not configured on this server")
 	}
+	body := strings.TrimSpace(text)
+	subject := emailSubject(body)
+	htmlBody := email.Document(email.DocumentInput{
+		Title:      "Biztika",
+		Preheader:  firstLine(body, 140),
+		Sections:   []string{email.Paragraph(body, "left")},
+		FooterNote: "You received this email from Biztika.",
+	})
 	message := email.Message{
 		To:      strings.TrimSpace(recipient),
-		Subject: emailSubject(text),
-		Text:    text,
+		Subject: subject,
+		HTML:    htmlBody,
+		Text:    body,
 	}
 	messageID := ""
 	if sender, ok := n.Sender.(interface {
@@ -70,6 +79,18 @@ func emailSubject(text string) string {
 	}
 	if len(line) > 120 {
 		line = line[:120]
+	}
+	return line
+}
+
+// firstLine returns the first line of text, capped for a preview line.
+func firstLine(text string, limit int) string {
+	line := strings.TrimSpace(text)
+	if idx := strings.IndexByte(line, '\n'); idx >= 0 {
+		line = strings.TrimSpace(line[:idx])
+	}
+	if len(line) > limit {
+		line = line[:limit]
 	}
 	return line
 }

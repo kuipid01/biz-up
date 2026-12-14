@@ -87,6 +87,12 @@ type ConversationInfo struct {
 	CustomerName        string
 	CustomerPhone       string
 	LastMessageAt       time.Time
+	// CustomerNameKnown is true only when the linked customer carries a real
+	// person's name. WhatsApp customers start with their phone number as a
+	// placeholder name; those must still be asked for their name before they
+	// can check out. CustomerName is empty in that case, so the model never
+	// greets a buyer by their phone number or by a placeholder.
+	CustomerNameKnown bool
 }
 
 // ChatMessage is a single turn in the conversation history passed as context.
@@ -505,6 +511,10 @@ type assistantDecision struct {
 	// Catalog is the model's live look-up request. The server runs it against
 	// the live shop and adds the results before the model writes a reply.
 	Catalog *catalogQuery `json:"catalog,omitempty"`
+	// CustomerName is the buyer's real name when the latest message gives one
+	// (for example "my name is Tunde Bakare"). The server validates it and
+	// saves it to the customer record once; an empty value asks for a name.
+	CustomerName string `json:"customer_name,omitempty"`
 }
 
 // catalogQuery is one live product look-up. Queries are short search phrases;

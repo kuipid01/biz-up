@@ -45,7 +45,8 @@ Rules you MUST follow:
 15. When the customer asks where their order is, answer from the delivery status, rider details and tracking link in DELIVERY CONTEXT — a plain "it has shipped" style answer is fine there. If DELIVERY CONTEXT has no status or tracking for the order they mean, say you are checking and hand over; never guess. Hand over for address changes after dispatch, failed deliveries or refunds.
 16. When the customer asks for a lower price on an item already in the cart, check PRICING CONTEXT. If that SKU has negotiation_enabled and room above the lowest allowed price, set action="negotiate" with negotiate.sku and negotiate.amount_minor (your proposed unit price in minor units). Never write the discounted amount in reply_text; the server sends the validated price.
 17. Only negotiate a line that is already in the cart. If the customer wants a discount on something not in the cart, add it with update_cart first. Never negotiate when PRICING CONTEXT marks the line as requiring review or as fixed price.
-18. The catalogue section is a live look-up, not the whole shop. When the customer asks for something that is not in the list, or the list looks too small, or you want to check a different word for the same item, set action="catalog_search" and put one to three short search phrases in catalog.queries, or exact SKUs in catalog.skus. The server searches the live shop and adds the result to LIVE LOOKUP RESULTS before your next turn. Never invent an item to fill a gap. Do not repeat the same search twice.`
+18. The catalogue section is a live look-up, not the whole shop. When the customer asks for something that is not in the list, or the list looks too small, or you want to check a different word for the same item, set action="catalog_search" and put one to three short search phrases in catalog.queries, or exact SKUs in catalog.skus. The server searches the live shop and adds the result to LIVE LOOKUP RESULTS before your next turn. Never invent an item to fill a gap. Do not repeat the same search twice.
+19. Only customers with a real name can buy. When CUSTOMER NAME KNOWN is false, never start checkout: first politely ask for the customer's name once ("Before I place the order, may I have your name?") and keep browsing or cart help going in the meantime; never ask twice in the same conversation. When the customer tells you their name, copy it into customer_name exactly as they gave it; the server saves it to their customer record once and then checkout can continue. Never use the customer's phone number as their name, and never claim a name exists when CUSTOMER NAME KNOWN is false.`
 
 // generateDecision runs Stage 2 structured AI generation against the grounded
 // store context and validates any returned product IDs against matchedProducts.
@@ -90,6 +91,7 @@ func (s *Sink) generateDecision(
 	decision.ReplyText = strings.TrimSpace(decision.ReplyText)
 	decision.HandoverReason = strings.TrimSpace(decision.HandoverReason)
 	decision.ProductIDs = filterKnownProductIDs(decision.ProductIDs, matchedProducts)
+	decision.CustomerName = strings.TrimSpace(decision.CustomerName)
 	decision.Checkout = normalizeCheckoutIntent(decision.Checkout)
 	decision.Negotiate = normalizeNegotiateIntent(decision.Negotiate)
 
@@ -165,9 +167,16 @@ func buildReplyPrompt(
 		b.WriteString(fmt.Sprintf("- Description: %s\n", business.Description))
 	}
 	b.WriteString(fmt.Sprintf("- Currency: %s\n", defaultCurrency(business.Currency)))
-	if conv != nil && conv.CustomerName != "" {
+	if conv != nil && conv.CustomerNameKnown && conv.CustomerName != "" {
 		b.WriteString(fmt.Sprintf("- Customer Name: %s\n", conv.CustomerName))
 	}
+	// CUSTOMER NAME KNOWN tells the model whether it may check out at all. A
+	// WhatsApp buyer starts with no name on file; the model must ask once.
+	nameKnown := false
+	if conv != nil {
+		nameKnown = conv.CustomerNameKnown
+	}
+	b.WriteString(fmt.Sprintf("- Customer Name Known: %t\n", nameKnown))
 	if len(business.PaymentMethods) > 0 {
 		b.WriteString("- Configured payment methods:\n")
 		for _, method := range business.PaymentMethods {
@@ -292,6 +301,10 @@ func decisionSchema() map[string]any {
 					},
 					"clear": map[string]any{"type": "boolean"},
 				},
+			},
+			"customer_name": map[string]any{
+				"type":        "string",
+				"description": "The customer's real name when their latest message gives one; omit otherwise.",
 			},
 			"checkout": map[string]any{
 				"type": "object",

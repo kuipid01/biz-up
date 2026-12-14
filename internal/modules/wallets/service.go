@@ -407,13 +407,34 @@ func (s *Service) notifyFunding(ctx context.Context, businessID uuid.UUID, amoun
 		name = businessID.String()
 	}
 	subject := fmt.Sprintf("Wallet funded: %s", formatMinor(amountMinor, currency))
-	text := fmt.Sprintf(
-		"%s funded their Biztika service wallet.\n\nAmount: %s\nNew balance: %s\nReference: %s\nBusiness: %s",
-		name, formatMinor(amountMinor, currency), formatMinor(balanceMinor, currency), reference, businessID,
-	)
+	intro := name + " funded their Biztika service wallet."
+	rows := []email.KeyValue{
+		{Label: "Amount", Value: formatMinor(amountMinor, currency)},
+		{Label: "New balance", Value: formatMinor(balanceMinor, currency)},
+		{Label: "Reference", Value: reference},
+		{Label: "Business", Value: businessID.String()},
+	}
+	htmlBody := email.Document(email.DocumentInput{
+		StoreKind:  true,
+		StoreName:  name,
+		Title:      "Biztika wallet",
+		Preheader:  intro,
+		FooterNote: "You received this email because you asked for Biztika wallet funding alerts.",
+		Sections: []string{
+			email.Heading("Wallet funded", 24, "left"),
+			email.Paragraph(intro, "left"),
+			email.KeyValueTable(rows),
+		},
+	})
+	text := email.TextDocument(email.TextInput{
+		Heading:    "Wallet funded",
+		Paragraphs: []string{intro},
+		KeyValues:  rows,
+		FooterNote: "You received this email because you asked for Biztika wallet funding alerts.",
+	})
 	alertCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	if err := s.sender.Send(alertCtx, email.Message{To: s.cfg.AlertEmail, Subject: subject, Text: text}); err != nil {
+	if err := s.sender.Send(alertCtx, email.Message{To: s.cfg.AlertEmail, Subject: subject, HTML: htmlBody, Text: text}); err != nil {
 		s.logger.Error("wallet funding alert failed", "business_id", businessID, "error", err)
 	}
 }

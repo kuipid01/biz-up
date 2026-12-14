@@ -103,6 +103,13 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 		registerDevMailOutbox(app, demoSender, logger)
 	}
 	mailSender := email.NewMailer(mailTransport, logger, cfg.MailSendLive)
+	// The shared email brand: Biztika logo images and site address, read
+	// once from configuration so every rendered email carries them.
+	email.ConfigureBrand(email.Brand{
+		SiteURL:     cfg.PublicWebURL,
+		LogoURL:     cfg.EmailLogoURL,
+		LogoDarkURL: cfg.EmailLogoDarkURL,
+	})
 	users := userrepository.New(db)
 	authRepository := authrepository.New(db)
 	authService := authservice.New(
@@ -367,10 +374,7 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 	billingHandler.SetWalletService(walletService)
 	businesses.SetWorkspacePolicy(billingService)
 
-	staffFrontendURL := ""
-	if len(cfg.CORSAllowedOrigins) > 0 {
-		staffFrontendURL = cfg.CORSAllowedOrigins[0]
-	}
+	staffFrontendURL := cfg.PublicWebURL
 	staffHandler := staff.NewHandler(staff.New(
 		staff.NewRepository(db),
 		billingService,
@@ -446,10 +450,7 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 	workflows.RegisterShippingRoutes(protectedCatalogue, workflowHandler)
 	workflows.RegisterDeliveryWebhookRoutes(api, workflowHandler)
 
-	storeBaseURL := ""
-	if len(cfg.CORSAllowedOrigins) > 0 {
-		storeBaseURL = cfg.CORSAllowedOrigins[0]
-	}
+	storeBaseURL := cfg.PublicWebURL
 	emailStudio := emailstudio.NewService(
 		emailstudio.NewRepository(db),
 		mailSender,
@@ -740,6 +741,12 @@ func connectMetaTestNumber(
 // registerDevMailOutbox exposes the captured development mail so a live test
 // can assert what the app would have emailed.
 func registerDevMailOutbox(app *fiber.App, sender *email.DemoSender, logger *slog.Logger) {
+	// Development-only preview of every email template with sample data.
+	// This sender only exists outside production, so this page cannot
+	// exist on a production server.
+	app.Get("/dev/email-preview", func(c fiber.Ctx) error {
+		return c.Type("html").SendString(devEmailPreviewPage())
+	})
 	app.Get("/dev/mail", func(c fiber.Ctx) error {
 		messages := sender.Messages()
 		return c.JSON(fiber.Map{"messages": messages, "total": len(messages)})
@@ -858,4 +865,34 @@ func newMediaStore(cfg *config.Config) (media.Store, string, error) {
 	default:
 		return nil, "", fmt.Errorf("unsupported MEDIA_PROVIDER %q", provider)
 	}
+}
+
+// devEmailPreviewPage renders every email template sample with sample data
+// for visual review. It is only reachable through the development mail
+// outbox route, which production never registers.
+func devEmailPreviewPage() string {
+	var b strings.Builder
+	b.WriteString("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Email preview (dev)</title><style>body{margin:0;font-family:system-ui,sans-serif;background:#f6f1e8;color:#1c1b19}header{padding:20px 24px}header p{color:#665f54}section{margin:0 auto 40px;max-width:640px;padding:0 12px}h2{font-size:16px}iframe{width:100%;height:640px;border:1px solid #e2d9c8;border-radius:16px;background:#fff}pre{white-space:pre-wrap;background:#fff;border:1px solid #e2d9c8;border-radius:12px;padding:16px;font-size:13px}details{margin-top:8px}</style></head><body>")
+	b.WriteString("<header><h1 style=\"font-size:24px;margin:0\">Email preview</h1><p>Development only. Every template rendered with sample data. No email is sent.</p></header>")
+	for _, sample := range email.PreviewSamples() {
+		b.WriteString("<section><h2>" + sample.Title + " (" + sample.Kind + ")</h2>")
+		b.WriteString("<p>Subject: " + sample.Subject + "</p>")
+		b.WriteString("<iframe title=\"" + sample.Title + "\" sandbox=\"\" srcdoc=\"" + htmlAttr(sample.HTML) + "\"></iframe>")
+		b.WriteString("<details><summary>Plain text</summary><pre>" + htmlText(sample.Text) + "</pre></details>")
+		b.WriteString("</section>")
+	}
+	b.WriteString("</body></html>")
+	return b.String()
+}
+
+// htmlAttr escapes a value for a double-quoted HTML attribute.
+func htmlAttr(value string) string {
+	r := strings.NewReplacer("&", "&amp;", "\"", "&quot;", "<", "&lt;", ">", "&gt;")
+	return r.Replace(value)
+}
+
+// htmlText escapes a value for HTML text content.
+func htmlText(value string) string {
+	r := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
+	return r.Replace(value)
 }

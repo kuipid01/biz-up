@@ -225,6 +225,7 @@ func (s *Service) sendWhatsAppPing(ctx context.Context, ping *DeliveryPing, busi
 		})
 	}
 	if err != nil {
+		fmt.Println("sendWhatsAppPing failed:", err)
 		fail(err.Error())
 		return
 	}

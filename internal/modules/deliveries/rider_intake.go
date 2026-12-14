@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/kuipid01/bizup/internal/modules/integrations/whatsapp"
 	apperrors "github.com/kuipid01/bizup/internal/platform/errors"
 )
 
@@ -31,14 +32,38 @@ func (s *Service) SendRiderInvite(ctx context.Context, businessID, riderID uuid.
 	}
 	buttonID := "rider:verify:" + businessID.String()
 	text := RiderInviteText(rider.Name, storeName)
-	if _, err := s.messenger.SendRiderMessage(ctx, businessID, rider.Phone, text, []RiderButton{
-		{ID: buttonID, Title: "Yes, I am " + firstName(rider.Name)},
-	}); err != nil {
+	if _, err := s.messenger.SendRiderMessage(
+		ctx,
+		businessID,
+		rider.Phone,
+		text,
+		[]RiderButton{
+			{ID: buttonID, Title: "Yes, I am " + firstName(rider.Name)},
+		},
+	); err != nil {
+
 		if errors.Is(err, ErrRiderWindowClosed) {
 			return nil, apperrors.Conflict(fmt.Errorf(
-				"ask %s to send “Hi” to your WhatsApp number, then send the invite again", firstName(rider.Name)))
+				"ask %s to send “Hi” to your WhatsApp number, then send the invite again",
+				firstName(rider.Name),
+			))
 		}
-		return nil, apperrors.Conflict(fmt.Errorf("could not send the invite: %w", err))
+
+		if errors.Is(err, whatsapp.ErrWhatsAppNotConnected) {
+			return nil, apperrors.Conflict(fmt.Errorf(
+				"connect a WhatsApp number for this store first",
+			))
+		}
+
+		if errors.Is(err, whatsapp.ErrWhatsAppTokenExpired) {
+			return nil, apperrors.Unauthorized(fmt.Errorf(
+				"your WhatsApp connection has expired; reconnect your WhatsApp number to send invites",
+			))
+		}
+
+		return nil, apperrors.Internal(fmt.Errorf(
+			"could not send the invite: %w", err,
+		))
 	}
 	if err := s.repo.markVerificationSent(ctx, businessID, riderID, time.Now().UTC()); err != nil {
 		return nil, err

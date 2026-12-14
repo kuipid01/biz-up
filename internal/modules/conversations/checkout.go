@@ -16,6 +16,7 @@ import (
 
 	"github.com/kuipid01/bizup/internal/database/models"
 	"github.com/kuipid01/bizup/internal/modules/conversations/assistant"
+	"github.com/kuipid01/bizup/internal/modules/customers"
 	"github.com/kuipid01/bizup/internal/modules/deliveries"
 	"github.com/kuipid01/bizup/internal/modules/deliveryhub"
 	"github.com/kuipid01/bizup/internal/modules/orders"
@@ -512,6 +513,68 @@ func (s *Service) resolveCartItems(ctx context.Context, businessID uuid.UUID, in
 	return items, nil
 }
 
+// ensureCustomerName enforces "only customers with names can make purchases".
+// When the conversation's customer already has a real name it reports
+// blocked=false. When the request itself carries a new real name (from the
+// AI, or already typed as the delivery recipient on the web page) it saves
+// that name once and reports blocked=false. Otherwise it returns a friendly
+// result asking for the name once, with blocked=true, and no order, address
+// link or payment instruction is produced.
+func (s *Service) ensureCustomerName(ctx context.Context, conv *Conversation, req assistant.CheckoutRequest) (*assistant.CheckoutResult, bool, error) {
+	if conv == nil {
+		return nil, false, nil
+	}
+	phone := ""
+	if conv.Customer != nil {
+		phone = conv.Customer.CustomerPhoneString()
+	}
+	if phone == "" {
+		phone = strings.TrimSpace(req.CustomerPhone)
+	}
+
+	if realCustomerNameKnown(conv, phone) {
+		return nil, false, nil
+	}
+
+	// A name carried by this request counts: the AI passes the name the
+	// customer just gave, and the web checkout passes the recipient typed on
+	// the address form. Save it once, then continue checkout.
+	candidate := strings.TrimSpace(req.CustomerName)
+	if !customers.IsPlaceholderName(candidate, phone) && conv.CustomerID != nil && s.customerFinder != nil {
+		if err := s.customerFinder.SetCustomerName(ctx, conv.BusinessID, *conv.CustomerID, candidate); err == nil {
+			if conv.Customer != nil {
+				first, last := customers.SplitName(candidate)
+				conv.Customer.FirstName = first
+				conv.Customer.LastName = last
+			}
+			return nil, false, nil
+		}
+		// Saving failed (for example the finder is not configured in a test):
+		// fall through and ask, rather than checking out a nameless customer.
+	}
+
+	return &assistant.CheckoutResult{
+		Message: "Before I place your order, may I have your name? I need it once so I can set up your order and delivery.",
+	}, true, nil
+}
+
+// realCustomerNameKnown reports whether the conversation's customer carries a
+// real person's name. The phone-as-name placeholder and the WhatsApp test
+// placeholder ("WhatsApp Lead") are not real names.
+func realCustomerNameKnown(conv *Conversation, phone string) bool {
+	if conv == nil || conv.Customer == nil {
+		return false
+	}
+	name := conv.Customer.DisplayName()
+	if name == "" || strings.EqualFold(name, "WhatsApp Lead") {
+		return false
+	}
+	if !conv.Customer.HasRealName() {
+		return false
+	}
+	return !customers.IsPlaceholderName(name, phone)
+}
+
 // checkout creates or refreshes the pending order for the current cart and
 // returns the payment instructions for one enabled method.
 func (s *Service) checkout(ctx context.Context, req assistant.CheckoutRequest) (*assistant.CheckoutResult, error) {
@@ -525,6 +588,16 @@ func (s *Service) checkout(ctx context.Context, req assistant.CheckoutRequest) (
 	repo, ok := s.checkoutRepository()
 	if !ok {
 		return nil, fmt.Errorf("conversation repository does not support draft orders")
+	}
+
+	// Only customers with a real name can buy. A WhatsApp customer starts with
+	// their phone number as a placeholder name; ask once, save the name they
+	// give, and only then continue. The gate runs before any address link or
+	// order is produced, so nothing is created for a nameless customer.
+	if result, blocked, err := s.ensureCustomerName(ctx, conv, req); err != nil {
+		return nil, err
+	} else if blocked {
+		return result, nil
 	}
 
 	draft := decodeDraftOrder(conv.DraftOrder)

@@ -4,6 +4,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/kuipid01/bizup/internal/modules/customers"
 )
 
 type OrderStatus string
@@ -66,6 +68,11 @@ type Order struct {
 	ConversationID *uuid.UUID `gorm:"type:uuid" json:"conversation_id,omitempty"`
 
 	Items []OrderItem `gorm:"foreignKey:OrderID;constraint:OnUpdate:CASCADE,OnDelete:CASCADE;" json:"items,omitempty"`
+
+	// Customer is the linked buyer record. It is loaded by repository read
+	// paths so the order payloads carry the real name and phone, not only the
+	// customer_id.
+	Customer *customers.Customer `gorm:"foreignKey:CustomerID" json:"customer,omitempty"`
 
 	CreatedAt time.Time `gorm:"not null;default:now()" json:"created_at"`
 	UpdatedAt time.Time `gorm:"not null;default:now()" json:"updated_at"`

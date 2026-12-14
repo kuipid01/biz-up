@@ -179,6 +179,34 @@ func (r *Repository) CreateIdentity(ctx context.Context, identity *CustomerIdent
 	return r.db.WithContext(ctx).Clauses(clause.OnConflict{DoNothing: true}).Create(identity).Error
 }
 
+// SetCustomerName stores a collected real name on a customer record, split
+// into first and last parts. It reports ErrRecordNotFound when the customer
+// does not belong to the business.
+func (r *Repository) SetCustomerName(ctx context.Context, businessID, customerID uuid.UUID, fullName string) error {
+	first, last := SplitName(fullName)
+	if first == "" {
+		return fmt.Errorf("customer name is required")
+	}
+	return r.UpdateCustomerName(ctx, businessID, customerID, first, last)
+}
+
+// UpdateCustomerName replaces a customer's name with a collected real name.
+// It only writes the name columns, so it cannot clobber other fields, and it
+// reports ErrRecordNotFound when the customer does not belong to the business.
+func (r *Repository) UpdateCustomerName(ctx context.Context, businessID, customerID uuid.UUID, firstName, lastName string) error {
+	result := r.db.WithContext(ctx).
+		Model(&Customer{}).
+		Where("id = ? AND business_id = ?", customerID, businessID).
+		Updates(map[string]any{"first_name": firstName, "last_name": lastName})
+	if result.Error != nil {
+		return fmt.Errorf("update customer name: %w", result.Error)
+	}
+	if result.RowsAffected == 0 {
+		return gorm.ErrRecordNotFound
+	}
+	return nil
+}
+
 func (r *Repository) CreateIdentityTx(ctx context.Context, tx *gorm.DB, identity *CustomerIdentity) error {
 	if identity.ID == uuid.Nil {
 		identity.ID = uuid.New()

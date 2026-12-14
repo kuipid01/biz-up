@@ -27,6 +27,10 @@ type Message struct {
 	// FromAddress is a merchant sender the provider has verified. When empty
 	// the transport's configured platform address is used.
 	FromAddress string
+	// ListUnsubscribe, when set to a safe absolute https address, is sent as
+	// the List-Unsubscribe mail header. The system mail layer adds it for
+	// marketing mail only; transactional mail never carries it.
+	ListUnsubscribe string
 }
 
 // IDTransport is implemented by providers that return the id they assigned to
@@ -109,6 +113,7 @@ type DemoMessage struct {
 	To      string    `json:"to"`
 	Subject string    `json:"subject"`
 	Text    string    `json:"text"`
+	HTML    string    `json:"html"`
 	SentAt  time.Time `json:"sent_at"`
 }
 
@@ -147,7 +152,7 @@ func (sender *DemoSender) SendWithID(ctx context.Context, message Message) (stri
 	)
 	sender.mu.Lock()
 	sender.outbox = append(sender.outbox, DemoMessage{
-		To: message.To, Subject: message.Subject, Text: message.Text, SentAt: time.Now().UTC(),
+		To: message.To, Subject: message.Subject, Text: message.Text, HTML: message.HTML, SentAt: time.Now().UTC(),
 	})
 	if len(sender.outbox) > demoOutboxLimit {
 		sender.outbox = append([]DemoMessage(nil), sender.outbox[len(sender.outbox)-demoOutboxLimit:]...)
@@ -225,6 +230,13 @@ func (sender *BrevoSender) SendWithID(ctx context.Context, message Message) (str
 	}
 	if message.HTML != "" {
 		payload.Headers = map[string]string{"X-Mailin-custom": "biztika-email-studio"}
+	}
+	if IsSafeURL(message.ListUnsubscribe) {
+		if payload.Headers == nil {
+			payload.Headers = map[string]string{}
+		}
+		payload.Headers["List-Unsubscribe"] = "<" + strings.TrimSpace(message.ListUnsubscribe) + ">"
+		payload.Headers["List-Unsubscribe-Post"] = "List-Unsubscribe=One-Click"
 	}
 	if replyTo := strings.TrimSpace(message.ReplyTo); replyTo != "" {
 		payload.ReplyTo = &struct {

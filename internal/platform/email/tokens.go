@@ -60,8 +60,11 @@ func DarkTokens() Tokens {
 	}
 }
 
-// Pair holds a tone colour with its soft background and border line.
+// Pair holds a tone colour with its soft background and border line. Name
+// is the CSS tone name ("success", "warning", "danger", "info") so the
+// dark-mode style block can override the light inline colours.
 type Pair struct {
+	Name string
 	Fg   string
 	Soft string
 	Line string
@@ -69,21 +72,23 @@ type Pair struct {
 
 // SuccessPair returns the success tone pair for a token set.
 func SuccessPair(t Tokens) Pair {
-	return Pair{Fg: t.Success, Soft: t.SuccessSoft, Line: t.SuccessLine}
+	return Pair{Name: "success", Fg: t.Success, Soft: t.SuccessSoft, Line: t.SuccessLine}
 }
 
 // WarningPair returns the warning tone pair for a token set.
 func WarningPair(t Tokens) Pair {
-	return Pair{Fg: t.Warning, Soft: t.WarningSoft, Line: t.WarningLine}
+	return Pair{Name: "warning", Fg: t.Warning, Soft: t.WarningSoft, Line: t.WarningLine}
 }
 
 // DangerPair returns the danger tone pair for a token set.
 func DangerPair(t Tokens) Pair {
-	return Pair{Fg: t.Danger, Soft: t.DangerSoft, Line: t.DangerLine}
+	return Pair{Name: "danger", Fg: t.Danger, Soft: t.DangerSoft, Line: t.DangerLine}
 }
 
 // InfoPair returns the info tone pair for a token set.
-func InfoPair(t Tokens) Pair { return Pair{Fg: t.Info, Soft: t.InfoSoft, Line: t.InfoLine} }
+func InfoPair(t Tokens) Pair {
+	return Pair{Name: "info", Fg: t.Info, Soft: t.InfoSoft, Line: t.InfoLine}
+}
 
 // FontStack is the email font stack: IBM Plex Sans first, then safe system
 // fonts. Email clients cannot load the app web font, so this is the closest
@@ -114,6 +119,18 @@ img{border:0;outline:none;text-decoration:none;-ms-interpolation-mode:bicubic;}
 .em-accent{color:` + t.AccentInk + ` !important;}
 .em-accentsoft{background:` + t.AccentSoft + ` !important;}
 .em-btn{background:` + t.Ink + ` !important;color:` + t.Canvas + ` !important;}
+.em-success{color:` + t.Success + ` !important;}
+.em-success-soft{background:` + t.SuccessSoft + ` !important;}
+.em-success-line{border-color:` + t.SuccessLine + ` !important;}
+.em-warning{color:` + t.Warning + ` !important;}
+.em-warning-soft{background:` + t.WarningSoft + ` !important;}
+.em-warning-line{border-color:` + t.WarningLine + ` !important;}
+.em-danger{color:` + t.Danger + ` !important;}
+.em-danger-soft{background:` + t.DangerSoft + ` !important;}
+.em-danger-line{border-color:` + t.DangerLine + ` !important;}
+.em-info{color:` + t.Info + ` !important;}
+.em-info-soft{background:` + t.InfoSoft + ` !important;}
+.em-info-line{border-color:` + t.InfoLine + ` !important;}
 @media only screen and (max-width:620px){
 .container{width:100% !important;}
 .px{padding-left:20px !important;padding-right:20px !important;}
@@ -132,6 +149,18 @@ body{background:` + d.Canvas + ` !important;}
 .em-accent{color:` + d.AccentInk + ` !important;}
 .em-accentsoft{background:` + d.AccentSoft + ` !important;}
 .em-btn{background:` + d.Ink + ` !important;color:` + d.Canvas + ` !important;}
+.em-success{color:` + d.Success + ` !important;}
+.em-success-soft{background:` + d.SuccessSoft + ` !important;}
+.em-success-line{border-color:` + d.SuccessLine + ` !important;}
+.em-warning{color:` + d.Warning + ` !important;}
+.em-warning-soft{background:` + d.WarningSoft + ` !important;}
+.em-warning-line{border-color:` + d.WarningLine + ` !important;}
+.em-danger{color:` + d.Danger + ` !important;}
+.em-danger-soft{background:` + d.DangerSoft + ` !important;}
+.em-danger-line{border-color:` + d.DangerLine + ` !important;}
+.em-info{color:` + d.Info + ` !important;}
+.em-info-soft{background:` + d.InfoSoft + ` !important;}
+.em-info-line{border-color:` + d.InfoLine + ` !important;}
 .em-logo-light{display:none !important;}
 .em-logo-dark{display:block !important;}
 }

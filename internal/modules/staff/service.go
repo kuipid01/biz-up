@@ -822,12 +822,34 @@ func (s *Service) sendInvitation(ctx context.Context, invitationID, businessID u
 		return err
 	}
 	link := s.frontendURL + "/invite/" + token
-	text := fmt.Sprintf(
-		"%s invited you to join %s on Biztika as %s.\n\nOpen this link to accept:\n%s\n\nThis invitation expires in 7 days.",
-		strings.TrimSpace(user.FirstName+" "+user.LastName), businessName, role, link,
-	)
+	inviter := strings.TrimSpace(user.FirstName + " " + user.LastName)
+	intro := inviter + " invited you to join " + businessName + " on Biztika as " + string(role) + "."
+	expiryLine := "This invitation expires in 7 days."
+	footerNote := "You received this email because you were invited to " + businessName + "."
+	htmlBody := email.Document(email.DocumentInput{
+		StoreKind:  true,
+		StoreName:  businessName,
+		Title:      businessName,
+		Preheader:  intro,
+		FooterNote: footerNote,
+		Sections: []string{
+			email.Heading("You are invited to "+businessName, 24, "left"),
+			email.Paragraph(intro, "left"),
+			email.Button("Accept invitation", link, "left"),
+			email.Paragraph(expiryLine, "left"),
+		},
+	})
+	links := []email.TextLink{}
+	if email.IsSafeURL(link) {
+		links = append(links, email.TextLink{Label: "Accept invitation", URL: link})
+	}
 	if err := s.mailer.Send(ctx, email.Message{
-		To: user.Email, Subject: "You are invited to " + businessName + " on Biztika", Text: text,
+		To: user.Email, Subject: "You are invited to " + businessName + " on Biztika",
+		HTML: htmlBody,
+		Text: email.TextDocument(email.TextInput{
+			Heading:    "You are invited to " + businessName,
+			Paragraphs: []string{intro, expiryLine}, Links: links, FooterNote: footerNote,
+		}),
 	}); err != nil {
 		return fmt.Errorf("send staff invitation: %w", err)
 	}

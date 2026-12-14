@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 
 	"github.com/google/uuid"
@@ -59,37 +60,102 @@ func (m *WhatsAppRiderMessenger) RiderMessagingReady(ctx context.Context, busine
 
 // SendRiderMessage sends text or reply buttons to the rider and returns the
 // provider message id.
-func (m *WhatsAppRiderMessenger) SendRiderMessage(ctx context.Context, businessID uuid.UUID, phone, text string, buttons []RiderButton) (string, error) {
+
+func (m *WhatsAppRiderMessenger) SendRiderMessage(
+	ctx context.Context,
+	businessID uuid.UUID,
+	phone, text string,
+	buttons []RiderButton,
+) (string, error) {
+
+	logger := slog.Default().With(
+		"business_id", businessID,
+		"recipient", phone,
+		"message_length", len(text),
+		"button_count", len(buttons),
+	)
+
+	logger.Info("Sending WhatsApp rider message")
+
 	connection, err := m.connection(ctx, businessID)
 	if err != nil {
+		logger.Error("Failed to retrieve WhatsApp connection",
+			"error", err,
+		)
 		return "", err
 	}
+
+	logger.Info("WhatsApp connection retrieved",
+		"connection_id", connection.ID,
+	)
+
 	request := whatsapp.SendMessageRequest{
 		ConnectionID: connection.ID,
 		Recipient:    phone,
 		Text:         text,
 	}
+
 	if len(buttons) > 0 {
 		if len(buttons) > 3 {
+			logger.Warn("Button count exceeds WhatsApp limit; truncating",
+				"original_count", len(buttons),
+				"allowed_count", 3,
+			)
 			buttons = buttons[:3]
 		}
-		interactive := &meta.InteractiveMessage{Type: "button", Body: text}
-		for _, button := range buttons {
-			interactive.Buttons = append(interactive.Buttons, meta.InteractiveButton{
-				ID:    button.ID,
-				Title: button.Title,
-			})
+
+		interactive := &meta.InteractiveMessage{
+			Type: "button",
+			Body: text,
 		}
+
+		for _, button := range buttons {
+			logger.Debug("Adding interactive button",
+				"button_id", button.ID,
+				"button_title", button.Title,
+			)
+
+			interactive.Buttons = append(
+				interactive.Buttons,
+				meta.InteractiveButton{
+					ID:    button.ID,
+					Title: button.Title,
+				},
+			)
+		}
+
 		request.Interactive = interactive
 		request.Text = ""
+
+		logger.Info("Prepared interactive WhatsApp message",
+			"button_count", len(interactive.Buttons),
+		)
+	} else {
+		logger.Info("Prepared plain text WhatsApp message")
 	}
+
+	logger.Info("Calling WhatsApp messaging service")
+
 	sent, err := m.service.SendMessage(ctx, request)
 	if err != nil {
 		if isWhatsAppWindowClosed(err) {
+			logger.Warn("WhatsApp messaging window is closed",
+				"error", err,
+			)
 			return "", ErrRiderWindowClosed
 		}
+
+		logger.Error("WhatsApp provider failed to send rider message",
+			"error", err,
+		)
+
 		return "", fmt.Errorf("send rider message: %w", err)
 	}
+
+	logger.Info("WhatsApp rider message sent successfully",
+		"provider_message_id", sent.ProviderMessageID,
+	)
+
 	return sent.ProviderMessageID, nil
 }
 

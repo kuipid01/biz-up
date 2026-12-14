@@ -110,7 +110,7 @@ func (r *Repository) ListOrders(ctx context.Context, businessID uuid.UUID, filte
 		limit = 100
 	}
 
-	err := query.Preload("Items").
+	err := query.Preload("Items").Preload("Customer").
 		Order("created_at DESC").
 		Limit(limit).
 		Offset(filter.Offset).
@@ -139,6 +139,7 @@ func (r *Repository) GetOrderByID(ctx context.Context, businessID, orderID uuid.
 	var order Order
 	err := r.db.WithContext(ctx).
 		Preload("Items").
+		Preload("Customer").
 		Where("id = ? AND business_id = ?", orderID, businessID).
 		First(&order).Error
 	if err != nil {
@@ -180,7 +181,7 @@ func (r *Repository) DeleteOrder(ctx context.Context, businessID, orderID uuid.U
 
 func (r *Repository) GetOrderByReferenceOrNumber(ctx context.Context, businessID uuid.UUID, ref string) (*Order, error) {
 	var order Order
-	query := r.db.WithContext(ctx).Preload("Items").Where("business_id = ?", businessID)
+	query := r.db.WithContext(ctx).Preload("Items").Preload("Customer").Where("business_id = ?", businessID)
 
 	if id, err := uuid.Parse(ref); err == nil {
 		query = query.Where("id = ? OR order_number = ?", id, ref)

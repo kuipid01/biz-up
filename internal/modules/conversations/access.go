@@ -358,6 +358,14 @@ func customerDisplayName(customer *customers.Customer) string {
 	if customer == nil {
 		return "Web visitor"
 	}
+	// A placeholder phone-as-name is not a name to show anywhere (checkout
+	// page, access links); show the phone itself instead.
+	if !customer.HasRealName() {
+		if customer.Phone != nil && strings.TrimSpace(*customer.Phone) != "" {
+			return strings.TrimSpace(*customer.Phone)
+		}
+		return "Customer"
+	}
 	name := strings.TrimSpace(customer.FirstName + " " + customer.LastName)
 	if name != "" {
 		return name

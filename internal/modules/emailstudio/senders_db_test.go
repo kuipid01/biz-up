@@ -523,7 +523,7 @@ func TestDeliveryUsesDefaultSenderAddress(t *testing.T) {
 	// deliver is the single place a message reaches the provider, so asserting
 	// here proves the chosen address travels with the email.
 	send := &Send{BusinessID: fixture.businessID, Subject: "Receipt", Recipient: fixture.email}
-	service.deliver(ctx, send, fixture.email, "Receipt", "<p>Thanks</p>", settings)
+	service.deliver(ctx, send, fixture.email, "Receipt", RenderResult{HTML: "<p>Thanks</p>", Text: "Thanks"}, settings)
 
 	if len(capture.messages) != 1 {
 		t.Fatalf("expected one message, got %d", len(capture.messages))
@@ -541,7 +541,7 @@ func TestDeliveryUsesDefaultSenderAddress(t *testing.T) {
 		t.Fatalf("clear default: %v", err)
 	}
 	service.deliver(ctx, &Send{BusinessID: fixture.businessID, Subject: "Receipt 2", Recipient: fixture.email},
-		fixture.email, "Receipt 2", "<p>Thanks</p>", settings)
+		fixture.email, "Receipt 2", RenderResult{HTML: "<p>Thanks</p>", Text: "Thanks"}, settings)
 	if capture.messages[1].FromAddress != "" {
 		t.Fatalf("platform fallback should not override the address, got %q", capture.messages[1].FromAddress)
 	}

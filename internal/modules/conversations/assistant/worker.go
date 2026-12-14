@@ -341,6 +341,12 @@ func (s *Sink) executeNegotiation(
 	s.sendReply(ctx, log, conv, clientID, text, started)
 }
 
+// executeCheckout runs the server checkout for a start_checkout decision.
+// Only customers with a real name can buy: when no name is known and the
+// customer's latest message gives none, the assistant asks for the name once
+// and does not call checkout at all. When the message does give a name, it is
+// passed through so the server saves it to the customer record once and then
+// continues checkout.
 func (s *Sink) executeCheckout(
 	ctx context.Context,
 	log *slog.Logger,
@@ -350,6 +356,16 @@ func (s *Sink) executeCheckout(
 	latestText string,
 	started time.Time,
 ) {
+	customerName := strings.TrimSpace(conv.CustomerName)
+	if !conv.CustomerNameKnown {
+		customerName = strings.TrimSpace(decision.CustomerName)
+	}
+	if !conv.CustomerNameKnown && customerName == "" {
+		s.sendReply(ctx, log, conv, clientID,
+			"Before I place your order, may I have your name? I need it once so I can set up your order and delivery.",
+			started)
+		return
+	}
 	method := ""
 	if decision.Checkout != nil {
 		method = decision.Checkout.Method
@@ -360,7 +376,7 @@ func (s *Sink) executeCheckout(
 		ConversationID:   conv.ID,
 		Method:           method,
 		BankAccountID:    checkoutBankAccountID(decision.Checkout),
-		CustomerName:     conv.CustomerName,
+		CustomerName:     customerName,
 		CustomerPhone:    conv.CustomerPhone,
 		ConfirmationText: latestText,
 	})

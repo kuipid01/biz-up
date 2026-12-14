@@ -54,6 +54,9 @@ type ConversationRepository interface {
 
 type CustomerFinder interface {
 	FindOrCreateByPhone(ctx context.Context, businessID uuid.UUID, phone string) (*customers.Customer, error)
+	// SetCustomerName stores a collected real name on the customer record.
+	// It is implemented by customers.Repository.
+	SetCustomerName(ctx context.Context, businessID, customerID uuid.UUID, fullName string) error
 }
 
 // CustomerAddressGateway is the customer-address surface used by conversational

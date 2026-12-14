@@ -72,6 +72,7 @@ func VariablesFor(emailType string) []Variable {
 		}
 	}
 	out = append(out, linkVariables...)
+	_ = campaignLinkVariables
 	return out
 }
 
@@ -191,6 +192,11 @@ func EmptyData() map[string]any {
 	}
 	return data
 }
+
+// campaignLinkVariables are the link values a campaign or welcome email may
+// use. They are already covered by the link group, so this note only marks
+// where a future per-recipient token would join.
+var campaignLinkVariables = []string{"links.unsubscribe_url"}
 
 // SampleData is the deterministic fixture used by previews and the editor.
 func SampleData(emailType string) map[string]any {

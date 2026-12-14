@@ -107,6 +107,14 @@ type Config struct {
 	// Zero means the platform absorbs the cost.
 	TermiiVoicePriceMinor int64  `json:"-"`
 	PublicAPIBaseURL      string `json:"-"`
+	// PublicWebURL is the public web address used in email links and for the
+	// Biztika logo images. It defaults to the first CORS origin in dev.
+	PublicWebURL string `json:"-"`
+	// EmailLogoURL and EmailLogoDarkURL are the absolute https addresses of
+	// the Biztika logo images in every email. They may point at Cloudinary
+	// or at files served from the web app; empty means a text fallback.
+	EmailLogoURL     string `json:"-"`
+	EmailLogoDarkURL string `json:"-"`
 	// PlatformAdminEmails bootstraps internal billing/pricing administrators.
 	PlatformAdminEmails []string `json:"-"`
 	DatabaseConfig      DbConfig `json:"database_config"`
@@ -242,6 +250,9 @@ func Load() (*Config, error) {
 		TermiiBaseURL:              GetEnv(strings.TrimSpace(os.Getenv("TERMII_BASE_URL")), "https://api.ng.termii.com"),
 		TermiiVoicePriceMinor:      termiiVoicePrice(),
 		PublicAPIBaseURL:           strings.TrimRight(strings.TrimSpace(os.Getenv("PUBLIC_API_BASE_URL")), "/"),
+		PublicWebURL:               publicWebURL(os.Getenv("PUBLIC_WEB_URL"), corsOrigins),
+		EmailLogoURL:               strings.TrimSpace(os.Getenv("EMAIL_LOGO_URL")),
+		EmailLogoDarkURL:           strings.TrimSpace(os.Getenv("EMAIL_LOGO_DARK_URL")),
 		PlatformAdminEmails:        splitList(os.Getenv("PLATFORM_ADMIN_EMAILS")),
 		DatabaseConfig: DbConfig{
 			Host:     GetEnv(os.Getenv("DB_HOST"), "localhost"),
@@ -506,6 +517,19 @@ func parseCORSOrigins(value string) ([]string, error) {
 		origins = append(origins, origin)
 	}
 	return origins, nil
+}
+
+// publicWebURL returns the explicit PUBLIC_WEB_URL when set, otherwise the
+// first CORS origin. It is only a fallback default for development; a
+// production deployment should set PUBLIC_WEB_URL.
+func publicWebURL(explicit string, corsOrigins []string) string {
+	if value := strings.TrimRight(strings.TrimSpace(explicit), "/"); value != "" {
+		return value
+	}
+	if len(corsOrigins) > 0 {
+		return strings.TrimRight(corsOrigins[0], "/")
+	}
+	return ""
 }
 
 // parseDuration reads a Go duration ("24h", "15m") and falls back when blank
