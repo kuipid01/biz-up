@@ -13,9 +13,25 @@ import (
 	apperrors "github.com/kuipid01/bizup/internal/platform/errors"
 )
 
-type Service struct{ repo *Repository }
+type Service struct {
+	repo *Repository
+	// messenger sends rider chat messages. It is nil until the server wires it,
+	// and a nil messenger turns rider sends into a clear setup error.
+	messenger RiderMessenger
+	// caller places automated voice calls to riders. Nil means calls are off.
+	caller RiderCaller
+	// walletCharger debits the store wallet before an automated call.
+	walletCharger WalletCharger
+	// voicePriceMinor is the wallet charge for one automated call. Zero means
+	// the platform absorbs the cost.
+	voicePriceMinor int64
+}
 
 func NewService(repo *Repository) *Service { return &Service{repo: repo} }
+
+// SetMessenger wires the rider messenger. Tests pass the stub, the server
+// passes the WhatsApp adapter.
+func (s *Service) SetMessenger(messenger RiderMessenger) { s.messenger = messenger }
 
 func (s *Service) List(ctx context.Context, businessID uuid.UUID, f ListFilter) (Page, error) {
 	return s.repo.List(ctx, businessID, f)

@@ -167,6 +167,81 @@ func (h *Handler) Assign(c fiber.Ctx) error {
 	}
 	return c.JSON(d)
 }
+
+// SendRiderInvite sends the one-time WhatsApp opt-in to a rider.
+func (h *Handler) SendRiderInvite(c fiber.Ctx) error {
+	b, err := businessID(c)
+	if err != nil {
+		return err
+	}
+	riderID, err := paramID(c, "riderID")
+	if err != nil {
+		return err
+	}
+	rider, err := h.service.SendRiderInvite(c.Context(), b, riderID)
+	if err != nil {
+		return fail(err)
+	}
+	return c.JSON(rider)
+}
+
+// SendPing contacts the rider on WhatsApp or by automated call and returns the
+// stored ping. A failed send is still a 201: the screen shows the failure and
+// offers the phone fallback.
+func (h *Handler) SendPing(c fiber.Ctx) error {
+	b, err := businessID(c)
+	if err != nil {
+		return err
+	}
+	id, err := paramID(c, "deliveryID")
+	if err != nil {
+		return err
+	}
+	var in PingInput
+	if err := c.Bind().JSON(&in); err != nil {
+		return fiber.NewError(400, "invalid request body")
+	}
+	ping, err := h.service.SendPing(c.Context(), b, id, actorID(c), in)
+	if err != nil {
+		return fail(err)
+	}
+	return c.Status(fiber.StatusCreated).JSON(ping)
+}
+
+// Pings returns the contact history plus the cooldown and call-fallback flags.
+func (h *Handler) Pings(c fiber.Ctx) error {
+	b, err := businessID(c)
+	if err != nil {
+		return err
+	}
+	id, err := paramID(c, "deliveryID")
+	if err != nil {
+		return err
+	}
+	history, err := h.service.Pings(c.Context(), b, id)
+	if err != nil {
+		return fail(err)
+	}
+	return c.JSON(history)
+}
+
+// AutoAssign picks the rider with the store's assignment rule.
+func (h *Handler) AutoAssign(c fiber.Ctx) error {
+	b, err := businessID(c)
+	if err != nil {
+		return err
+	}
+	id, err := paramID(c, "deliveryID")
+	if err != nil {
+		return err
+	}
+	d, err := h.service.AssignBest(c.Context(), b, id, actorID(c))
+	if err != nil {
+		return fail(err)
+	}
+	return c.JSON(d)
+}
+
 func (h *Handler) Transition(c fiber.Ctx) error {
 	b, err := businessID(c)
 	if err != nil {

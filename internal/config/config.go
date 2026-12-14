@@ -100,7 +100,13 @@ type Config struct {
 	MetaWhatsAppBusinessID     string `json:"-"`
 	MetaEmbeddedSignupConfigID string `json:"-"`
 	MetaWhatsAppDisplayName    string `json:"-"`
-	PublicAPIBaseURL           string `json:"-"`
+	// Termii places automated voice calls to riders (ping channel "call").
+	TermiiAPIKey  string `json:"-"`
+	TermiiBaseURL string `json:"-"`
+	// TermiiVoicePriceMinor is the store-wallet debit for one call, in kobo.
+	// Zero means the platform absorbs the cost.
+	TermiiVoicePriceMinor int64  `json:"-"`
+	PublicAPIBaseURL      string `json:"-"`
 	// PlatformAdminEmails bootstraps internal billing/pricing administrators.
 	PlatformAdminEmails []string `json:"-"`
 	DatabaseConfig      DbConfig `json:"database_config"`
@@ -232,6 +238,9 @@ func Load() (*Config, error) {
 		MetaWhatsAppBusinessID:     strings.TrimSpace(os.Getenv("META_WHATSAPP_BUSINESS_ID")),
 		MetaEmbeddedSignupConfigID: strings.TrimSpace(os.Getenv("META_EMBEDDED_SIGNUP_CONFIG_ID")),
 		MetaWhatsAppDisplayName:    strings.TrimSpace(os.Getenv("META_WHATSAPP_DISPLAY_NAME")),
+		TermiiAPIKey:               strings.TrimSpace(os.Getenv("TERMII_API_KEY")),
+		TermiiBaseURL:              GetEnv(strings.TrimSpace(os.Getenv("TERMII_BASE_URL")), "https://api.ng.termii.com"),
+		TermiiVoicePriceMinor:      termiiVoicePrice(),
 		PublicAPIBaseURL:           strings.TrimRight(strings.TrimSpace(os.Getenv("PUBLIC_API_BASE_URL")), "/"),
 		PlatformAdminEmails:        splitList(os.Getenv("PLATFORM_ADMIN_EMAILS")),
 		DatabaseConfig: DbConfig{
@@ -422,6 +431,20 @@ func subscriptionCallbackURL(explicit, walletCallback string) string {
 	parsed.RawQuery = ""
 	parsed.Fragment = ""
 	return parsed.String()
+}
+
+// termiiVoicePrice reads the wallet price of one automated call. Blank or
+// invalid values mean the platform absorbs the cost (0).
+func termiiVoicePrice() int64 {
+	value := strings.TrimSpace(os.Getenv("TERMII_VOICE_PRICE_MINOR"))
+	if value == "" {
+		return 0
+	}
+	parsed, err := strconv.ParseInt(value, 10, 64)
+	if err != nil || parsed < 0 {
+		return 0
+	}
+	return parsed
 }
 
 func GetEnv(value, defaultValue string) string {

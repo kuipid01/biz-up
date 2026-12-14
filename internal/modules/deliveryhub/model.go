@@ -37,23 +37,26 @@ const (
 
 // Settings is the single delivery setup row for one store.
 type Settings struct {
-	ID             uuid.UUID    `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
-	BusinessID     uuid.UUID    `gorm:"type:uuid;not null;uniqueIndex"                 json:"business_id"`
-	Status         Status       `gorm:"type:varchar(20);not null;default:not_set_up"    json:"status"`
-	Mode           Mode         `gorm:"type:varchar(20);not null;default:delivery_pickup" json:"mode"`
-	OriginLat      *float64     `gorm:"type:double precision"                          json:"origin_lat,omitempty"`
-	OriginLng      *float64     `gorm:"type:double precision"                          json:"origin_lng,omitempty"`
-	OriginAddress  string       `gorm:"type:varchar(255);not null;default:''"          json:"origin_address"`
-	OriginPhone    string       `gorm:"type:varchar(50);not null;default:''"           json:"origin_phone"`
-	ActiveMethod   Method       `gorm:"type:varchar(20);not null;default:per_km"       json:"active_method"`
-	FallbackMethod Method       `gorm:"type:varchar(20);not null;default:''"           json:"fallback_method,omitempty"`
-	RoadFactor     float64      `gorm:"type:numeric(6,3);not null;default:1.3"         json:"road_factor"`
-	MaxDistanceKM  float64      `gorm:"type:numeric(8,2);not null;default:12"          json:"max_distance_km"`
-	MaxFeeMinor    int64        `gorm:"not null;default:400000"                        json:"max_fee_minor"`
-	FreeOverMinor  int64        `gorm:"not null;default:5000000"                       json:"free_over_minor"`
-	MinOrderMinor  int64        `gorm:"not null;default:0"                             json:"min_order_minor"`
-	RoundToMinor   int64        `gorm:"not null;default:5000"                          json:"round_to_minor"`
-	NearMissKM     float64      `gorm:"type:numeric(6,2);not null;default:0"           json:"near_miss_km"`
+	ID             uuid.UUID `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
+	BusinessID     uuid.UUID `gorm:"type:uuid;not null;uniqueIndex"                 json:"business_id"`
+	Status         Status    `gorm:"type:varchar(20);not null;default:not_set_up"    json:"status"`
+	Mode           Mode      `gorm:"type:varchar(20);not null;default:delivery_pickup" json:"mode"`
+	OriginLat      *float64  `gorm:"type:double precision"                          json:"origin_lat,omitempty"`
+	OriginLng      *float64  `gorm:"type:double precision"                          json:"origin_lng,omitempty"`
+	OriginAddress  string    `gorm:"type:varchar(255);not null;default:''"          json:"origin_address"`
+	OriginPhone    string    `gorm:"type:varchar(50);not null;default:''"           json:"origin_phone"`
+	ActiveMethod   Method    `gorm:"type:varchar(20);not null;default:per_km"       json:"active_method"`
+	FallbackMethod Method    `gorm:"type:varchar(20);not null;default:''"           json:"fallback_method,omitempty"`
+	RoadFactor     float64   `gorm:"type:numeric(6,3);not null;default:1.3"         json:"road_factor"`
+	MaxDistanceKM  float64   `gorm:"type:numeric(8,2);not null;default:12"          json:"max_distance_km"`
+	MaxFeeMinor    int64     `gorm:"not null;default:400000"                        json:"max_fee_minor"`
+	FreeOverMinor  int64     `gorm:"not null;default:5000000"                       json:"free_over_minor"`
+	MinOrderMinor  int64     `gorm:"not null;default:0"                             json:"min_order_minor"`
+	RoundToMinor   int64     `gorm:"not null;default:5000"                          json:"round_to_minor"`
+	NearMissKM     float64   `gorm:"type:numeric(6,2);not null;default:0"           json:"near_miss_km"`
+	// AssignmentRule picks the rider for a new delivery: round robin, nearest,
+	// or ask riders in order until one accepts.
+	AssignmentRule string       `gorm:"type:varchar(16);not null;default:round_robin" json:"assignment_rule"`
 	Hours          models.JSONB `gorm:"type:jsonb;not null;default:'{}'"               json:"hours"`
 	CreatedAt      time.Time    `gorm:"not null;default:now()"                         json:"created_at"`
 	UpdatedAt      time.Time    `gorm:"not null;default:now()"                         json:"updated_at"`

@@ -84,18 +84,25 @@ func (WorkflowVersion) TableName() string { return "automation_workflow_versions
 
 // Rider is a merchant-managed delivery resource.
 type Rider struct {
-	ID                 uuid.UUID      `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
-	BusinessID         uuid.UUID      `gorm:"type:uuid;not null;index" json:"business_id"`
-	Name               string         `gorm:"type:varchar(120);not null" json:"name"`
-	Phone              string         `gorm:"type:varchar(40);not null;default:''" json:"phone"`
-	Email              string         `gorm:"type:varchar(255);not null;default:''" json:"email"`
-	PhotoURL           string         `gorm:"type:text;not null;default:''" json:"photo_url"`
-	VehicleType        string         `gorm:"type:varchar(24);not null;default:'bike'" json:"vehicle_type"`
-	VehiclePlate       string         `gorm:"type:varchar(32);not null;default:''" json:"vehicle_plate"`
-	VehicleDescription string         `gorm:"type:varchar(120);not null;default:''" json:"vehicle_description"`
-	ZoneIDs            models.JSONB   `gorm:"type:jsonb;not null;default:'[]'" json:"-"`
-	Zones              models.JSONB   `gorm:"type:jsonb;not null;default:'[]'" json:"-"`
-	FeeMinor           int64          `gorm:"not null;default:0" json:"fee_minor"`
+	ID                 uuid.UUID    `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
+	BusinessID         uuid.UUID    `gorm:"type:uuid;not null;index" json:"business_id"`
+	Name               string       `gorm:"type:varchar(120);not null" json:"name"`
+	Phone              string       `gorm:"type:varchar(40);not null;default:''" json:"phone"`
+	Email              string       `gorm:"type:varchar(255);not null;default:''" json:"email"`
+	PhotoURL           string       `gorm:"type:text;not null;default:''" json:"photo_url"`
+	VehicleType        string       `gorm:"type:varchar(24);not null;default:'bike'" json:"vehicle_type"`
+	VehiclePlate       string       `gorm:"type:varchar(32);not null;default:''" json:"vehicle_plate"`
+	VehicleDescription string       `gorm:"type:varchar(120);not null;default:''" json:"vehicle_description"`
+	ZoneIDs            models.JSONB `gorm:"type:jsonb;not null;default:'[]'" json:"-"`
+	Zones              models.JSONB `gorm:"type:jsonb;not null;default:'[]'" json:"-"`
+	FeeMinor           int64        `gorm:"not null;default:0" json:"fee_minor"`
+	// PayoutRule is what the store pays this rider. It is separate from the
+	// customer fee and never affects a customer price.
+	PayoutRule         string         `gorm:"type:varchar(16);not null;default:'flat'" json:"payout_rule"`
+	PayoutFlatMinor    int64          `gorm:"not null;default:0" json:"payout_flat_minor"`
+	PayoutPerKMMinor   int64          `gorm:"not null;default:0" json:"payout_per_km_minor"`
+	VerifiedAt         *time.Time     `gorm:"type:timestamptz" json:"verified_at,omitempty"`
+	VerificationSentAt *time.Time     `gorm:"type:timestamptz" json:"verification_sent_at,omitempty"`
 	Channel            string         `gorm:"type:varchar(20);not null;default:'whatsapp'" json:"channel"`
 	IsActive           bool           `gorm:"not null;default:true" json:"is_active"`
 	IsAvailable        bool           `gorm:"not null;default:true" json:"is_available"`

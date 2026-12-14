@@ -207,23 +207,28 @@ func (r *Repository) Candidates(ctx context.Context, businessID uuid.UUID, limit
 
 func (r *Repository) Riders(ctx context.Context, businessID uuid.UUID) ([]RiderView, error) {
 	type row struct {
-		ID                 uuid.UUID `json:"id"`
-		Name               string    `json:"name"`
-		Phone              string    `json:"phone"`
-		Email              string    `json:"email"`
-		PhotoURL           string    `json:"photo_url"`
-		VehicleType        string    `json:"vehicle_type"`
-		VehiclePlate       string    `json:"vehicle_plate"`
-		VehicleDescription string    `json:"vehicle_description"`
-		IsActive           bool      `json:"is_active"`
-		IsAvailable        bool      `json:"is_available"`
-		FeeMinor           int64     `json:"fee_minor"`
-		ZoneIDs            []string  `gorm:"serializer:json" json:"zone_ids"`
-		Zones              []string  `gorm:"serializer:json" json:"zones"`
-		ActiveDeliveries   int64     `json:"active_deliveries"`
+		ID                 uuid.UUID  `json:"id"`
+		Name               string     `json:"name"`
+		Phone              string     `json:"phone"`
+		Email              string     `json:"email"`
+		PhotoURL           string     `json:"photo_url"`
+		VehicleType        string     `json:"vehicle_type"`
+		VehiclePlate       string     `json:"vehicle_plate"`
+		VehicleDescription string     `json:"vehicle_description"`
+		IsActive           bool       `json:"is_active"`
+		IsAvailable        bool       `json:"is_available"`
+		FeeMinor           int64      `json:"fee_minor"`
+		VerifiedAt         *time.Time `json:"verified_at"`
+		VerificationSentAt *time.Time `json:"verification_sent_at"`
+		PayoutRule         string     `json:"payout_rule"`
+		PayoutFlatMinor    int64      `json:"payout_flat_minor"`
+		PayoutPerKMMinor   int64      `json:"payout_per_km_minor"`
+		ZoneIDs            []string   `gorm:"serializer:json" json:"zone_ids"`
+		Zones              []string   `gorm:"serializer:json" json:"zones"`
+		ActiveDeliveries   int64      `json:"active_deliveries"`
 	}
 	var rows []row
-	err := r.db.WithContext(ctx).Table("automation_riders").Select(`automation_riders.id, automation_riders.name, automation_riders.phone, automation_riders.email, automation_riders.photo_url, automation_riders.vehicle_type, automation_riders.vehicle_plate, automation_riders.vehicle_description, automation_riders.is_active, automation_riders.is_available, automation_riders.fee_minor, automation_riders.zone_ids, automation_riders.zones, COUNT(order_deliveries.id) FILTER (WHERE order_deliveries.status IN ('assigned','accepted','arrived','picked_up','in_transit')) AS active_deliveries`).Joins("LEFT JOIN order_deliveries ON order_deliveries.rider_id = automation_riders.id AND order_deliveries.business_id = automation_riders.business_id").Where("automation_riders.business_id = ? AND automation_riders.deleted_at IS NULL", businessID).Group("automation_riders.id").Order("automation_riders.created_at ASC").Scan(&rows).Error
+	err := r.db.WithContext(ctx).Table("automation_riders").Select(`automation_riders.id, automation_riders.name, automation_riders.phone, automation_riders.email, automation_riders.photo_url, automation_riders.vehicle_type, automation_riders.vehicle_plate, automation_riders.vehicle_description, automation_riders.is_active, automation_riders.is_available, automation_riders.fee_minor, automation_riders.verified_at, automation_riders.verification_sent_at, automation_riders.payout_rule, automation_riders.payout_flat_minor, automation_riders.payout_per_km_minor, automation_riders.zone_ids, automation_riders.zones, COUNT(order_deliveries.id) FILTER (WHERE order_deliveries.status IN ('assigned','accepted','arrived','picked_up','in_transit')) AS active_deliveries`).Joins("LEFT JOIN order_deliveries ON order_deliveries.rider_id = automation_riders.id AND order_deliveries.business_id = automation_riders.business_id").Where("automation_riders.business_id = ? AND automation_riders.deleted_at IS NULL", businessID).Group("automation_riders.id").Order("automation_riders.created_at ASC").Scan(&rows).Error
 	out := make([]RiderView, len(rows))
 	for i, v := range rows {
 		availability := "offline"
@@ -235,7 +240,7 @@ func (r *Repository) Riders(ctx context.Context, businessID uuid.UUID) ([]RiderV
 		if strings.TrimSpace(v.PhotoURL) != "" && v.IsActive && v.ActiveDeliveries > 0 {
 			availability = "delivering"
 		}
-		out[i] = RiderView{ID: v.ID, Name: v.Name, Phone: v.Phone, Email: v.Email, PhotoURL: v.PhotoURL, VehicleType: v.VehicleType, VehiclePlate: v.VehiclePlate, VehicleDescription: v.VehicleDescription, IsActive: v.IsActive, IsAvailable: v.IsAvailable, Availability: availability, FeeMinor: v.FeeMinor, ZoneIDs: v.ZoneIDs, Zones: v.Zones, ActiveDeliveries: v.ActiveDeliveries}
+		out[i] = RiderView{ID: v.ID, Name: v.Name, Phone: v.Phone, Email: v.Email, PhotoURL: v.PhotoURL, VehicleType: v.VehicleType, VehiclePlate: v.VehiclePlate, VehicleDescription: v.VehicleDescription, IsActive: v.IsActive, IsAvailable: v.IsAvailable, Availability: availability, FeeMinor: v.FeeMinor, VerifiedAt: v.VerifiedAt, VerificationSentAt: v.VerificationSentAt, PayoutRule: v.PayoutRule, PayoutFlatMinor: v.PayoutFlatMinor, PayoutPerKMMinor: v.PayoutPerKMMinor, ZoneIDs: v.ZoneIDs, Zones: v.Zones, ActiveDeliveries: v.ActiveDeliveries}
 	}
 	return out, err
 }
@@ -253,9 +258,15 @@ type RiderView struct {
 	IsAvailable        bool      `json:"is_available"`
 	Availability       string    `json:"availability"`
 	FeeMinor           int64     `json:"fee_minor"`
-	ZoneIDs            []string  `json:"zone_ids"`
-	Zones              []string  `json:"zones"`
-	ActiveDeliveries   int64     `json:"active_deliveries"`
+	// VerifiedAt is the opt-in tap. A rider without it is not eligible for jobs.
+	VerifiedAt         *time.Time `json:"verified_at"`
+	VerificationSentAt *time.Time `json:"verification_sent_at"`
+	PayoutRule         string     `json:"payout_rule"`
+	PayoutFlatMinor    int64      `json:"payout_flat_minor"`
+	PayoutPerKMMinor   int64      `json:"payout_per_km_minor"`
+	ZoneIDs            []string   `json:"zone_ids"`
+	Zones              []string   `json:"zones"`
+	ActiveDeliveries   int64      `json:"active_deliveries"`
 }
 
 func (r *Repository) Overview(ctx context.Context, businessID uuid.UUID, now time.Time) (Overview, error) {
@@ -325,6 +336,7 @@ var errProofKind = errors.New("proof must be pickup or delivery")
 var errProofInactive = errors.New("proof can only be added to an active delivery")
 var errProofRequired = errors.New("a proof photo is required")
 var errRiderPhotoRequired = errors.New("add a rider photo before assigning this rider")
+var errRiderNotVerified = errors.New("this rider must accept the WhatsApp invite before taking jobs")
 
 func (r *Repository) Assign(ctx context.Context, businessID, deliveryID, riderID, actor uuid.UUID, note string) (*Delivery, error) {
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
@@ -338,6 +350,7 @@ func (r *Repository) Assign(ctx context.Context, businessID, deliveryID, riderID
 			IsActive    bool
 			IsAvailable bool
 			PhotoURL    string
+			VerifiedAt  *time.Time
 		}
 		if err := tx.Table("automation_riders").Clauses(clause.Locking{Strength: "UPDATE"}).Where("id=? AND business_id=? AND deleted_at IS NULL", riderID, businessID).Take(&rider).Error; err != nil {
 			return err
@@ -347,6 +360,9 @@ func (r *Repository) Assign(ctx context.Context, businessID, deliveryID, riderID
 		}
 		if strings.TrimSpace(rider.PhotoURL) == "" {
 			return errRiderPhotoRequired
+		}
+		if rider.VerifiedAt == nil {
+			return errRiderNotVerified
 		}
 		var active int64
 		if err := tx.Model(&Delivery{}).Where("business_id=? AND rider_id=? AND status IN ? AND id<>?", businessID, riderID, []string{StatusAssigned, StatusAccepted, StatusArrived, StatusPickedUp, StatusInTransit}, deliveryID).Count(&active).Error; err != nil {
@@ -372,6 +388,10 @@ func (r *Repository) Assign(ctx context.Context, businessID, deliveryID, riderID
 		d.IssueReason = ""
 		d.IssueNote = ""
 		if err := tx.Model(&Delivery{}).Where("id=? AND business_id=?", d.ID, businessID).Updates(map[string]any{"rider_id": riderID, "status": d.Status, "assigned_by": actor, "assigned_at": d.AssignedAt, "issue_reason": "", "issue_note": "", "updated_at": now}).Error; err != nil {
+			return err
+		}
+		// Remember when this rider last took a job, so round robin stays fair.
+		if err := tx.Table("automation_riders").Where("id=? AND business_id=?", riderID, businessID).Update("last_assigned_at", now).Error; err != nil {
 			return err
 		}
 		return tx.Create(&DeliveryEvent{DeliveryID: d.ID, BusinessID: businessID, PreviousStatus: prev, NewStatus: StatusAssigned, EventType: "assignment", ActorType: "merchant", ActorID: &actor, RiderID: &riderID, Note: note}).Error

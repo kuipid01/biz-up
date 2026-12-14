@@ -24,6 +24,7 @@ type UpdateSettingsInput struct {
 	MinOrderMinor  *int64   `json:"min_order_minor"`
 	RoundToMinor   *int64   `json:"round_to_minor"`
 	NearMissKM     *float64 `json:"near_miss_km"`
+	AssignmentRule *string  `json:"assignment_rule"`
 }
 
 type OriginView struct {
@@ -34,12 +35,13 @@ type OriginView struct {
 }
 
 type LimitsView struct {
-	MaxDistanceKM float64 `json:"max_distance_km"`
-	MaxFeeMinor   int64   `json:"max_fee_minor"`
-	FreeOverMinor int64   `json:"free_over_minor"`
-	MinOrderMinor int64   `json:"min_order_minor"`
-	RoundToMinor  int64   `json:"round_to_minor"`
-	NearMissKM    float64 `json:"near_miss_km"`
+	MaxDistanceKM  float64 `json:"max_distance_km"`
+	MaxFeeMinor    int64   `json:"max_fee_minor"`
+	FreeOverMinor  int64   `json:"free_over_minor"`
+	MinOrderMinor  int64   `json:"min_order_minor"`
+	RoundToMinor   int64   `json:"round_to_minor"`
+	NearMissKM     float64 `json:"near_miss_km"`
+	AssignmentRule string  `json:"assignment_rule"`
 }
 
 // ChecklistItem tells the merchant what still blocks Go live. Step is the

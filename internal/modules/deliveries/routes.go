@@ -15,6 +15,7 @@ func RegisterRoutes(router fiber.Router, h *Handler) {
 	g.Post("/riders/:riderID/access-link", h.RiderAccessLink)
 	g.Delete("/riders/:riderID/access-link", h.RevokeRiderAccess)
 	g.Post("/riders/:riderID/photo", h.UploadRiderPhoto)
+	g.Post("/riders/:riderID/invite", h.SendRiderInvite)
 	// The only rider-deletion route: it releases active deliveries first and
 	// keeps completed history intact.
 	g.Delete("/riders/:riderID", h.DeleteRider)
@@ -25,8 +26,12 @@ func RegisterRoutes(router fiber.Router, h *Handler) {
 	g.Post("/", h.Create)
 	g.Get("/:deliveryID", h.Get)
 	g.Post("/:deliveryID/assign", h.Assign)
+	g.Post("/:deliveryID/auto-assign", h.AutoAssign)
 	g.Post("/:deliveryID/transition", h.Transition)
 	g.Post("/:deliveryID/proof", h.MerchantProof)
+	// Contact rider: one WhatsApp message or automated call, plus its history.
+	g.Post("/:deliveryID/ping", h.SendPing)
+	g.Get("/:deliveryID/pings", h.Pings)
 }
 
 // RegisterPublicRoutes exposes the rider app without a merchant account. The

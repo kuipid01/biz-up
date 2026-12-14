@@ -18,6 +18,8 @@ const (
 
 	KindFunding        = "funding"
 	KindDeliveryCharge = "delivery_charge"
+	// KindVoiceCall is one automated rider call, charged before the call starts.
+	KindVoiceCall = "voice_call"
 	KindRefund         = "refund"
 	KindAdjustment     = "adjustment"
 

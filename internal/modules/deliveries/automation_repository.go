@@ -42,6 +42,7 @@ func (r *Repository) AssignForOrder(ctx context.Context, businessID, orderID, ri
 			IsActive    bool
 			IsAvailable bool
 			PhotoURL    string
+			VerifiedAt  *time.Time
 		}
 		if err := tx.Table("automation_riders").Clauses(clause.Locking{Strength: "UPDATE"}).
 			Where("id=? AND business_id=? AND deleted_at IS NULL", riderID, businessID).Take(&rider).Error; err != nil {
@@ -52,6 +53,9 @@ func (r *Repository) AssignForOrder(ctx context.Context, businessID, orderID, ri
 		}
 		if strings.TrimSpace(rider.PhotoURL) == "" {
 			return errRiderPhotoRequired
+		}
+		if rider.VerifiedAt == nil {
+			return errRiderNotVerified
 		}
 
 		var existing Delivery

@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/kuipid01/bizup/internal/database/models"
+	"github.com/kuipid01/bizup/internal/modules/deliveries"
 	apperrors "github.com/kuipid01/bizup/internal/platform/errors"
 	"github.com/kuipid01/bizup/internal/platform/observability"
 )
@@ -27,6 +28,13 @@ func (s *Service) CreateRider(ctx context.Context, businessID uuid.UUID, in Crea
 	if strings.TrimSpace(in.Phone) == "" {
 		return nil, apperrors.Invalid(fmt.Errorf("rider phone is required"))
 	}
+	// The payout rule decides what the store pays the rider. It never changes a
+	// customer price, so it is validated here and stored on the rider.
+	payoutRule, payoutFlat, payoutPerKM, err := deliveries.NormalizePayoutRule(
+		in.PayoutRule, in.PayoutFlatMinor, in.PayoutPerKMMinor)
+	if err != nil {
+		return nil, apperrors.Invalid(err)
+	}
 	rider := &Rider{
 		BusinessID: businessID, Name: strings.TrimSpace(in.Name),
 		Phone: strings.TrimSpace(in.Phone), Email: strings.TrimSpace(in.Email),
@@ -36,6 +44,7 @@ func (s *Service) CreateRider(ctx context.Context, businessID uuid.UUID, in Crea
 		VehicleDescription: strings.TrimSpace(in.VehicleDescription),
 		ZoneIDList:         in.ZoneIDs, ZoneNameList: in.Zones,
 		FeeMinor: in.FeeMinor, Channel: defaultString(in.Channel, "whatsapp"),
+		PayoutRule: payoutRule, PayoutFlatMinor: payoutFlat, PayoutPerKMMinor: payoutPerKM,
 		IsActive: true, IsAvailable: true,
 	}
 	if in.IsActive != nil {
@@ -83,6 +92,29 @@ func (s *Service) UpdateRider(ctx context.Context, businessID, riderID uuid.UUID
 	}
 	if in.FeeMinor != nil {
 		updates["fee_minor"] = *in.FeeMinor
+	}
+	if in.PayoutRule != nil || in.PayoutFlatMinor != nil || in.PayoutPerKMMinor != nil {
+		current, err := s.repo.GetRider(ctx, businessID, riderID)
+		if err != nil {
+			return nil, err
+		}
+		rule, flat, perKM := current.PayoutRule, current.PayoutFlatMinor, current.PayoutPerKMMinor
+		if in.PayoutRule != nil {
+			rule = *in.PayoutRule
+		}
+		if in.PayoutFlatMinor != nil {
+			flat = *in.PayoutFlatMinor
+		}
+		if in.PayoutPerKMMinor != nil {
+			perKM = *in.PayoutPerKMMinor
+		}
+		normalized, nextFlat, nextPerKM, err := deliveries.NormalizePayoutRule(rule, flat, perKM)
+		if err != nil {
+			return nil, apperrors.Invalid(err)
+		}
+		updates["payout_rule"] = normalized
+		updates["payout_flat_minor"] = nextFlat
+		updates["payout_per_km_minor"] = nextPerKM
 	}
 	if in.Channel != nil {
 		updates["channel"] = *in.Channel

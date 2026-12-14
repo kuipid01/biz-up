@@ -11,6 +11,9 @@ type CreateRiderInput struct {
 	ZoneIDs            []string `json:"zone_ids"`
 	Zones              []string `json:"zones"`
 	FeeMinor           int64    `json:"fee_minor"`
+	PayoutRule         string   `json:"payout_rule"`
+	PayoutFlatMinor    int64    `json:"payout_flat_minor"`
+	PayoutPerKMMinor   int64    `json:"payout_per_km_minor"`
 	Channel            string   `json:"channel"`
 	IsActive           *bool    `json:"is_active"`
 	IsAvailable        *bool    `json:"is_available"`
@@ -27,6 +30,9 @@ type UpdateRiderInput struct {
 	ZoneIDs            *[]string `json:"zone_ids"`
 	Zones              *[]string `json:"zones"`
 	FeeMinor           *int64    `json:"fee_minor"`
+	PayoutRule         *string   `json:"payout_rule"`
+	PayoutFlatMinor    *int64    `json:"payout_flat_minor"`
+	PayoutPerKMMinor   *int64    `json:"payout_per_km_minor"`
 	Channel            *string   `json:"channel"`
 	IsActive           *bool     `json:"is_active"`
 	IsAvailable        *bool     `json:"is_available"`

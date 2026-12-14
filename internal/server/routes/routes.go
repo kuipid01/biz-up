@@ -263,6 +263,9 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 	}
 	whatsappService.SetEncryptor(encryptor)
 	deliveryHubService.SetEncryptor(encryptor)
+	// Rider chat rides the store's own WhatsApp number. The adapter keeps the
+	// WhatsApp provider behind one interface, so tests can use a stub.
+	deliveryService.SetMessenger(deliveries.NewWhatsAppRiderMessenger(whatsappService))
 	whatsappService.SetLogger(logger)
 	migrated, err := crypto.MigratePlaintextCredentials(context.Background(), db, encryptor)
 	if err != nil {
@@ -340,6 +343,15 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 	walletHandler := wallets.NewHandler(walletService)
 	wallets.RegisterProtectedRoutes(protectedCatalogue, walletHandler)
 	wallets.RegisterPublicRoutes(api, walletHandler)
+
+	// Rider pings: Termii voice calls and the store-wallet debit are optional.
+	// Without a key the call ping explains how to enable it and the screen
+	// keeps the phone link. Receipts from WhatsApp feed each ping's status.
+	deliveryService.SetVoiceCaller(deliveries.NewTermiiCaller(cfg.TermiiAPIKey, cfg.TermiiBaseURL))
+	deliveryService.SetWalletCharger(walletService, cfg.TermiiVoicePriceMinor)
+	whatsappService.SetStatusHook(func(ctx context.Context, providerMessageID, status, failure string) error {
+		return deliveryService.RecordPingStatus(ctx, providerMessageID, status, failure)
+	})
 
 	billingRepo := billing.NewRepository(db)
 	billingService := billing.New(billingRepo, walletRepo, billing.Config{Currency: "NGN"})
@@ -527,6 +539,15 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 	// Inbound WhatsApp messages are saved to the conversation, then emitted as
 	// a message.received automation event so a workflow can answer the reply.
 	ingestInboundWhatsApp := func(ctx context.Context, msg *whatsapp.NormalizedInboundMessage) error {
+		// A registered rider who taps a status button is answered by the rider
+		// flow. Every other message keeps the customer path unchanged.
+		if msg.BusinessID != uuid.Nil {
+			if handled, err := deliveryService.HandleRiderInbound(ctx, msg.BusinessID, msg.From, msg.Text); err != nil {
+				logger.Warn("rider inbound message failed", "error", err, "business_id", msg.BusinessID)
+			} else if handled {
+				return nil
+			}
+		}
 		var connectionID *uuid.UUID
 		if msg.ConnectionID != uuid.Nil {
 			connectionID = &msg.ConnectionID

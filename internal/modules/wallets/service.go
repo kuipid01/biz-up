@@ -282,6 +282,20 @@ func (s *Service) ChargeDelivery(ctx context.Context, businessID uuid.UUID, amou
 	return wallet, nil
 }
 
+// ChargeVoiceCall debits the store wallet for one automated rider call. The
+// reference is the ping id, so a retried request cannot charge twice.
+func (s *Service) ChargeVoiceCall(ctx context.Context, businessID uuid.UUID, amountMinor int64, reference, description string) error {
+	wallet, err := s.ChargeDelivery(ctx, businessID, amountMinor, reference, description)
+	if err != nil {
+		if errors.Is(err, ErrInsufficientBalance) {
+			return fmt.Errorf("add money to the store wallet to make automated calls")
+		}
+		return err
+	}
+	_, _, _, _ = wallet, reference, description, amountMinor
+	return nil
+}
+
 // JanitorResult summarises one expiry pass.
 type JanitorResult struct {
 	Expired int `json:"expired"`
