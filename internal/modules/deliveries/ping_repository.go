@@ -49,6 +49,24 @@ func (r *Repository) lastPing(ctx context.Context, businessID, deliveryID uuid.U
 	return &ping, nil
 }
 
+// lastReachedPing returns the newest ping that actually reached the rider. A
+// failed send never starts the cooldown, because the store must be able to call
+// or retry at once.
+func (r *Repository) lastReachedPing(ctx context.Context, businessID, deliveryID uuid.UUID) (*DeliveryPing, error) {
+	var ping DeliveryPing
+	err := r.db.WithContext(ctx).
+		Where("business_id = ? AND delivery_id = ? AND status <> ?", businessID, deliveryID, PingStatusFailed).
+		Order("created_at DESC").
+		First(&ping).Error
+	if err == gorm.ErrRecordNotFound {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("load last reached ping: %w", err)
+	}
+	return &ping, nil
+}
+
 // pings lists the contact history for one delivery, newest first.
 func (r *Repository) pings(ctx context.Context, businessID, deliveryID uuid.UUID, limit int) ([]DeliveryPing, error) {
 	if limit <= 0 || limit > 100 {

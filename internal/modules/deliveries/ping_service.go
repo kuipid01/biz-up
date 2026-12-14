@@ -143,7 +143,9 @@ func (s *Service) SendPing(ctx context.Context, businessID, deliveryID uuid.UUID
 		}
 	}
 
-	last, err := s.repo.lastPing(ctx, businessID, deliveryID)
+	// Only a message that reached the rider starts the cooldown. After a failed
+	// send the store can retry or call the rider straight away.
+	last, err := s.repo.lastReachedPing(ctx, businessID, deliveryID)
 	if err != nil {
 		return nil, err
 	}
@@ -292,9 +294,10 @@ func (s *Service) Pings(ctx context.Context, businessID, deliveryID uuid.UUID) (
 		history.Items = append(history.Items, *s.view(ctx, businessID, &rows[i]))
 	}
 	history.CanContact, history.BlockReason = s.contactBlock(ctx, businessID, deliveryID)
-	if last := rows; len(last) > 0 {
-		left := pingCooldown - time.Since(last[0].CreatedAt)
-		if left > 0 {
+	// The cooldown follows the newest ping that reached the rider, so a failed
+	// send leaves the control usable.
+	if reached, err := s.repo.lastReachedPing(ctx, businessID, deliveryID); err == nil && reached != nil {
+		if left := pingCooldown - time.Since(reached.CreatedAt); left > 0 {
 			history.CooldownSeconds = int(left.Seconds()) + 1
 		}
 	}
@@ -384,9 +387,9 @@ func (s *Service) HandlePingReply(ctx context.Context, businessID uuid.UUID, pho
 
 	reply := string(command)
 	now := time.Now().UTC()
-	// The reply belongs to the most recent ping, so the screen shows the answer
-	// next to the message that asked for it.
-	if last, err := s.repo.lastPing(ctx, businessID, delivery.ID); err == nil && last != nil {
+	// The reply belongs to the most recent message the rider received, so the
+	// screen shows the answer next to the message that asked for it.
+	if last, err := s.repo.lastReachedPing(ctx, businessID, delivery.ID); err == nil && last != nil {
 		_ = s.repo.updatePing(ctx, last.ID, map[string]any{"reply": reply, "replied_at": now})
 	}
 
@@ -489,9 +492,12 @@ func (s *Service) view(ctx context.Context, businessID uuid.UUID, ping *Delivery
 			out.RiderName = rider.Name
 		}
 	}
-	left := pingCooldown - time.Since(ping.CreatedAt)
-	if left > 0 {
-		out.CooldownSeconds = int(left.Seconds()) + 1
+	// A failed ping never blocks the next attempt.
+	if ping.Status != PingStatusFailed {
+		left := pingCooldown - time.Since(ping.CreatedAt)
+		if left > 0 {
+			out.CooldownSeconds = int(left.Seconds()) + 1
+		}
 	}
 	out.CanPing = out.CooldownSeconds == 0
 	out.SuggestCall = suggestCall([]DeliveryPing{*ping}, time.Now().UTC())
