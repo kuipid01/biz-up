@@ -158,8 +158,9 @@ func (s *Sink) processJob(ctx context.Context, workerID int, job replyJob) {
 	}
 
 	// Step 6: Ask AI for a grounded decision (reply, products, cart edit, checkout
-	// or handover).
-	decision, err := s.generateDecision(runCtx, log, business, conv, history, products, orderCtx, job.text, job.mediaType)
+	// or handover). The model may search the live shop before it answers, so a
+	// big catalogue or an odd word never becomes a guessed answer.
+	decision, products, err := s.generateDecisionWithLookup(runCtx, log, business, conv, history, products, orderCtx, job.text, job.mediaType)
 	if err != nil {
 		log.Error("AI assistant reply generation failed",
 			"event", "assistant.ai.failed",
@@ -219,6 +220,8 @@ func (s *Sink) processJob(ctx context.Context, workerID int, job replyJob) {
 		s.sendReply(runCtx, log, conv, clientID, PaymentMethodsText(orderCtx.Payment, currency), started)
 	case "recommend_bank_accounts":
 		s.sendReply(runCtx, log, conv, clientID, BankAccountsText(orderCtx.Payment), started)
+	case trackOrderAction:
+		s.sendReply(runCtx, log, conv, clientID, TrackOrderText(orderCtx), started)
 	case "start_checkout":
 		s.executeCheckout(runCtx, log, conv, clientID, decision, job.text, started)
 	default:
@@ -340,6 +343,12 @@ func (s *Sink) executeNegotiation(
 	s.sendReply(ctx, log, conv, clientID, text, started)
 }
 
+// executeCheckout runs the server checkout for a start_checkout decision.
+// Only customers with a real name can buy: when no name is known and the
+// customer's latest message gives none, the assistant asks for the name once
+// and does not call checkout at all. When the message does give a name, it is
+// passed through so the server saves it to the customer record once and then
+// continues checkout.
 func (s *Sink) executeCheckout(
 	ctx context.Context,
 	log *slog.Logger,
@@ -349,6 +358,16 @@ func (s *Sink) executeCheckout(
 	latestText string,
 	started time.Time,
 ) {
+	customerName := strings.TrimSpace(conv.CustomerName)
+	if !conv.CustomerNameKnown {
+		customerName = strings.TrimSpace(decision.CustomerName)
+	}
+	if !conv.CustomerNameKnown && customerName == "" {
+		s.sendReply(ctx, log, conv, clientID,
+			"Before I place your order, may I have your name? I need it once so I can set up your order and delivery.",
+			started)
+		return
+	}
 	method := ""
 	if decision.Checkout != nil {
 		method = decision.Checkout.Method
@@ -359,7 +378,7 @@ func (s *Sink) executeCheckout(
 		ConversationID:   conv.ID,
 		Method:           method,
 		BankAccountID:    checkoutBankAccountID(decision.Checkout),
-		CustomerName:     conv.CustomerName,
+		CustomerName:     customerName,
 		CustomerPhone:    conv.CustomerPhone,
 		ConfirmationText: latestText,
 	})

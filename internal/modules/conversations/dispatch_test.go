@@ -30,6 +30,7 @@ func (r *dispatchRepo) FindMessageByClientID(context.Context, uuid.UUID, string)
 	return nil, nil
 }
 func (r *dispatchRepo) CreateMessage(context.Context, *ConversationMessage) error { return nil }
+func (r *dispatchRepo) UpdateMessage(context.Context, *ConversationMessage) error { return nil }
 func (r *dispatchRepo) UpdateConversation(context.Context, *Conversation) error   { return nil }
 func (r *dispatchRepo) CreateMessageWithAttachments(context.Context, *ConversationMessage, []uuid.UUID) error {
 	return nil
@@ -46,7 +47,7 @@ func (o *dispatchOrders) CreateOrder(context.Context, uuid.UUID, orders.CreateOr
 func (o *dispatchOrders) GetOrder(context.Context, uuid.UUID, uuid.UUID) (*orders.Order, error) {
 	return o.order, nil
 }
-func (o *dispatchOrders) UpdatePendingOrderItems(context.Context, uuid.UUID, uuid.UUID, []orders.CreateOrderItemDTO, int64, int64, int64) (*orders.Order, error) {
+func (o *dispatchOrders) UpdatePendingOrderItems(context.Context, uuid.UUID, uuid.UUID, []orders.CreateOrderItemDTO, int64, int64, int64, string) (*orders.Order, error) {
 	return nil, nil
 }
 func (o *dispatchOrders) SetDeliveryState(_ context.Context, _, _ uuid.UUID, state string) error {

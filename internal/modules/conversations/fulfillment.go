@@ -49,7 +49,7 @@ func (s *Service) confirmPaidOrder(ctx context.Context, businessID, orderID uuid
 	}
 
 	draft := decodeDraftOrder(conv.DraftOrder)
-	if s.deliveryGateway != nil && draft.Delivery != nil && draft.Delivery.AddressID != uuid.Nil {
+	if draft.FulfillmentMode != "pickup" && s.deliveryGateway != nil && draft.Delivery != nil && draft.Delivery.AddressID != uuid.Nil {
 		dispatched := false
 		var lastErr error
 		for attempt := 0; attempt < 3 && !dispatched; attempt++ {
@@ -57,11 +57,18 @@ func (s *Service) confirmPaidOrder(ctx context.Context, businessID, orderID uuid
 				dispatched = true
 				break
 			}
+			// The distance is geometry, not money, so it is safe to recount
+			// here and store it on the delivery for the dashboard.
+			distanceKM := 0.0
+			if live := s.checkoutQuote(ctx, businessID, draft); live != nil && live.OK {
+				distanceKM = live.DistanceKM
+			}
 			_, createErr := s.deliveryGateway.Create(ctx, businessID, nil, deliveries.CreateDeliveryInput{
-				OrderID:   order.ID,
-				AddressID: draft.Delivery.AddressID,
-				FeeMinor:  order.DeliveryFee,
-				Note:      "Created automatically after verified payment.",
+				OrderID:    order.ID,
+				AddressID:  draft.Delivery.AddressID,
+				FeeMinor:   order.DeliveryFee,
+				DistanceKM: distanceKM,
+				Note:       "Created automatically after verified payment.",
 			})
 			if createErr == nil || strings.Contains(strings.ToLower(createErr.Error()), "already has a delivery") {
 				dispatched = true

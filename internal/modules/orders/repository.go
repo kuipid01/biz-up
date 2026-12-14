@@ -110,7 +110,7 @@ func (r *Repository) ListOrders(ctx context.Context, businessID uuid.UUID, filte
 		limit = 100
 	}
 
-	err := query.Preload("Items").
+	err := query.Preload("Items").Preload("Customer").
 		Order("created_at DESC").
 		Limit(limit).
 		Offset(filter.Offset).
@@ -139,6 +139,7 @@ func (r *Repository) GetOrderByID(ctx context.Context, businessID, orderID uuid.
 	var order Order
 	err := r.db.WithContext(ctx).
 		Preload("Items").
+		Preload("Customer").
 		Where("id = ? AND business_id = ?", orderID, businessID).
 		First(&order).Error
 	if err != nil {
@@ -151,7 +152,18 @@ func (r *Repository) GetOrderByID(ctx context.Context, businessID, orderID uuid.
 }
 
 func (r *Repository) UpdateOrder(ctx context.Context, order *Order) error {
-	if err := r.db.WithContext(ctx).Save(order).Error; err != nil {
+	// Read paths preload the linked customer for display. Save must never
+	// write that association back (GORM would upsert the stale copy and could
+	// clobber the customer's current name), so clear it before saving and
+	// restore it afterwards for the caller's response.
+	customer := order.Customer
+	order.Customer = nil
+	if customer != nil && order.CustomerID == nil {
+		order.CustomerID = &customer.ID
+	}
+	err := r.db.WithContext(ctx).Save(order).Error
+	order.Customer = customer
+	if err != nil {
 		return fmt.Errorf("update order: %w", err)
 	}
 	return nil
@@ -180,7 +192,7 @@ func (r *Repository) DeleteOrder(ctx context.Context, businessID, orderID uuid.U
 
 func (r *Repository) GetOrderByReferenceOrNumber(ctx context.Context, businessID uuid.UUID, ref string) (*Order, error) {
 	var order Order
-	query := r.db.WithContext(ctx).Preload("Items").Where("business_id = ?", businessID)
+	query := r.db.WithContext(ctx).Preload("Items").Preload("Customer").Where("business_id = ?", businessID)
 
 	if id, err := uuid.Parse(ref); err == nil {
 		query = query.Where("id = ? OR order_number = ?", id, ref)
@@ -195,6 +207,28 @@ func (r *Repository) GetOrderByReferenceOrNumber(ctx context.Context, businessID
 		return nil, fmt.Errorf("get order by ref: %w", err)
 	}
 	return &order, nil
+}
+
+// CreateProgressMedia inserts one store progress photo or video on an order.
+func (r *Repository) CreateProgressMedia(ctx context.Context, row *OrderProgressMedia) error {
+	if err := r.db.WithContext(ctx).Create(row).Error; err != nil {
+		return fmt.Errorf("create order progress media: %w", err)
+	}
+	return nil
+}
+
+// ListProgressMedia returns one order's progress media, oldest first, so the
+// customer page shows the work in the order it happened.
+func (r *Repository) ListProgressMedia(ctx context.Context, businessID, orderID uuid.UUID) ([]OrderProgressMedia, error) {
+	var rows []OrderProgressMedia
+	err := r.db.WithContext(ctx).
+		Where("business_id = ? AND order_id = ?", businessID, orderID).
+		Order("created_at ASC").
+		Find(&rows).Error
+	if err != nil {
+		return nil, fmt.Errorf("list order progress media: %w", err)
+	}
+	return rows, nil
 }
 
 // UpdateDeliveryState records where the order is in the delivery flow.

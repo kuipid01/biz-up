@@ -12,6 +12,45 @@ const (
 	riderCookiePath    = "/api/v1/public/rider"
 )
 
+// CreateRider adds a rider to this store. The rider stays unverified until they
+// tap the WhatsApp invite.
+func (h *Handler) CreateRider(c fiber.Ctx) error {
+	b, err := businessID(c)
+	if err != nil {
+		return err
+	}
+	var in RiderInput
+	if err := c.Bind().JSON(&in); err != nil {
+		return fiber.NewError(http.StatusBadRequest, "invalid request body")
+	}
+	rider, err := h.service.CreateRider(c.Context(), b, in)
+	if err != nil {
+		return fail(err)
+	}
+	return c.Status(http.StatusCreated).JSON(rider)
+}
+
+// UpdateRider changes the fields that were sent and keeps the rest.
+func (h *Handler) UpdateRider(c fiber.Ctx) error {
+	b, err := businessID(c)
+	if err != nil {
+		return err
+	}
+	riderID, err := paramID(c, "riderID")
+	if err != nil {
+		return err
+	}
+	var in RiderUpdate
+	if err := c.Bind().JSON(&in); err != nil {
+		return fiber.NewError(http.StatusBadRequest, "invalid request body")
+	}
+	rider, err := h.service.UpdateRider(c.Context(), b, riderID, in)
+	if err != nil {
+		return fail(err)
+	}
+	return c.JSON(rider)
+}
+
 func (h *Handler) RiderAccessLink(c fiber.Ctx) error {
 	b, err := businessID(c)
 	if err != nil {
@@ -148,6 +187,29 @@ func (h *Handler) RiderProof(c fiber.Ctx) error {
 		return fail(err)
 	}
 	return c.Status(http.StatusCreated).JSON(d)
+}
+
+// RiderCollectCash lets the rider confirm the cash for their own delivery.
+func (h *Handler) RiderCollectCash(c fiber.Ctx) error {
+	identity, ok := c.Locals("rider_identity").(*RiderIdentity)
+	if !ok || identity.Session == nil {
+		return fail(authenticationRequired())
+	}
+	deliveryID, err := paramID(c, "deliveryID")
+	if err != nil {
+		return err
+	}
+	var in CashInput
+	if len(c.Body()) > 0 {
+		if err := c.Bind().JSON(&in); err != nil {
+			return fiber.NewError(400, "invalid request body")
+		}
+	}
+	d, err := h.service.CollectRiderCash(c.Context(), identity, deliveryID, in.AmountMinor)
+	if err != nil {
+		return fail(err)
+	}
+	return c.JSON(d)
 }
 
 func (h *Handler) setRiderCookie(c fiber.Ctx, token string, expires time.Time) {

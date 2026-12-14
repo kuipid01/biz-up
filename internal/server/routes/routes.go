@@ -103,6 +103,13 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 		registerDevMailOutbox(app, demoSender, logger)
 	}
 	mailSender := email.NewMailer(mailTransport, logger, cfg.MailSendLive)
+	// The shared email brand: Biztika logo images and site address, read
+	// once from configuration so every rendered email carries them.
+	email.ConfigureBrand(email.Brand{
+		SiteURL:     cfg.PublicWebURL,
+		LogoURL:     cfg.EmailLogoURL,
+		LogoDarkURL: cfg.EmailLogoDarkURL,
+	})
 	users := userrepository.New(db)
 	authRepository := authrepository.New(db)
 	authService := authservice.New(
@@ -239,18 +246,21 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 	orderService := orders.NewService(orderRepo)
 	orderHandler := orders.NewHandler(orderService)
 	orders.RegisterRoutes(protectedCatalogue, orderHandler)
+	deliveryHubService := deliveryhub.NewService(deliveryhub.NewRepository(db))
+	deliveryHubHandler := deliveryhub.NewHandler(deliveryHubService)
+	deliveryhub.RegisterRoutes(protectedCatalogue, deliveryHubHandler)
+	deliveryhub.RegisterPublicRoutes(api, deliveryHubHandler)
 	deliveryService := deliveries.NewService(deliveries.NewRepository(db))
 	deliveryHandler := deliveries.NewHandler(deliveryService)
 	deliveryHandler.SetSecureCookies(cfg.Environment == "production")
 	deliveryHandler.SetMediaStore(deliveryMediaStore)
 	deliveries.RegisterRoutes(protectedCatalogue, deliveryHandler)
 	deliveries.RegisterPublicRoutes(api, deliveryHandler)
-	deliveryHubService := deliveryhub.NewService(deliveryhub.NewRepository(db))
-	deliveryHubHandler := deliveryhub.NewHandler(deliveryHubService)
-	deliveryhub.RegisterRoutes(protectedCatalogue, deliveryHubHandler)
-	deliveryhub.RegisterPublicRoutes(api, deliveryHubHandler)
 	orderService.SetDeliveryCanceller(deliveryService)
 	orderService.SetDeliveryFeeUpdater(deliveryService)
+	// Collecting cash marks the order paid, so the order module keeps its own
+	// paid event and status rules.
+	deliveryService.SetOrderSettler(orderService)
 
 	whatsappRepo := whatsapp.NewRepository(db)
 	whatsappService := whatsapp.NewService(whatsappRepo)
@@ -263,6 +273,9 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 	}
 	whatsappService.SetEncryptor(encryptor)
 	deliveryHubService.SetEncryptor(encryptor)
+	// Rider chat rides the store's own WhatsApp number. The adapter keeps the
+	// WhatsApp provider behind one interface, so tests can use a stub.
+	deliveryService.SetMessenger(deliveries.NewWhatsAppRiderMessenger(whatsappService))
 	whatsappService.SetLogger(logger)
 	migrated, err := crypto.MigratePlaintextCredentials(context.Background(), db, encryptor)
 	if err != nil {
@@ -311,6 +324,9 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 	if len(cfg.CORSAllowedOrigins) > 0 {
 		conversationService.SetPublicWebURL(cfg.CORSAllowedOrigins[0])
 	}
+	// Signed customer order-page links (status messages, tracking replies and
+	// progress posts) are signed with the same secret as API tokens.
+	conversationService.SetOrderLinkSecret(cfg.JWTSecret)
 	conversationHandler := conversations.NewHandler(conversationService)
 	conversationHandler.SetMediaStore(mediaStore)
 	conversationHandler.SetSecureCookies(cfg.Environment == "production")
@@ -341,6 +357,15 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 	wallets.RegisterProtectedRoutes(protectedCatalogue, walletHandler)
 	wallets.RegisterPublicRoutes(api, walletHandler)
 
+	// Rider pings: Termii voice calls and the store-wallet debit are optional.
+	// Without a key the call ping explains how to enable it and the screen
+	// keeps the phone link. Receipts from WhatsApp feed each ping's status.
+	deliveryService.SetVoiceCaller(deliveries.NewTermiiCaller(cfg.TermiiAPIKey, cfg.TermiiBaseURL))
+	deliveryService.SetWalletCharger(walletService, cfg.TermiiVoicePriceMinor)
+	whatsappService.SetStatusHook(func(ctx context.Context, providerMessageID, status, failure string) error {
+		return deliveryService.RecordPingStatus(ctx, providerMessageID, status, failure)
+	})
+
 	billingRepo := billing.NewRepository(db)
 	billingService := billing.New(billingRepo, walletRepo, billing.Config{Currency: "NGN"})
 	billingService.ConfigureSubscriptionCheckout(gatewayRouter, cfg.SubscriptionCallbackURL)
@@ -352,10 +377,7 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 	billingHandler.SetWalletService(walletService)
 	businesses.SetWorkspacePolicy(billingService)
 
-	staffFrontendURL := ""
-	if len(cfg.CORSAllowedOrigins) > 0 {
-		staffFrontendURL = cfg.CORSAllowedOrigins[0]
-	}
+	staffFrontendURL := cfg.PublicWebURL
 	staffHandler := staff.NewHandler(staff.New(
 		staff.NewRepository(db),
 		billingService,
@@ -431,10 +453,7 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 	workflows.RegisterShippingRoutes(protectedCatalogue, workflowHandler)
 	workflows.RegisterDeliveryWebhookRoutes(api, workflowHandler)
 
-	storeBaseURL := ""
-	if len(cfg.CORSAllowedOrigins) > 0 {
-		storeBaseURL = cfg.CORSAllowedOrigins[0]
-	}
+	storeBaseURL := cfg.PublicWebURL
 	emailStudio := emailstudio.NewService(
 		emailstudio.NewRepository(db),
 		mailSender,
@@ -515,6 +534,13 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 	// then bank transfer or PayConnect instructions using the same services as
 	// the API. All of them are resolved lazily per assistant job.
 	conversationService.SetAssistantCheckout(orderService, automationsService, deliveryService)
+	// Automatic delivery updates go straight into the customer's WhatsApp
+	// conversation with no model call. The deterministic client id keeps a
+	// retried status change from posting twice.
+	deliveryService.SetCustomerNotifier(conversationService)
+	// Progress post: the media lives on the order page, the customer gets a
+	// WhatsApp message with the page link.
+	orderService.SetProgressNotifier(conversationService)
 	conversationService.SetCustomerAddresses(customerService)
 	conversationService.SetDeliveryHubQuote(deliveryHubService)
 	// Discounts go through the same policy engine the dashboard configures, so
@@ -527,6 +553,15 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 	// Inbound WhatsApp messages are saved to the conversation, then emitted as
 	// a message.received automation event so a workflow can answer the reply.
 	ingestInboundWhatsApp := func(ctx context.Context, msg *whatsapp.NormalizedInboundMessage) error {
+		// A registered rider who taps a status button is answered by the rider
+		// flow. Every other message keeps the customer path unchanged.
+		if msg.BusinessID != uuid.Nil {
+			if handled, err := deliveryService.HandleRiderInbound(ctx, msg.BusinessID, msg.From, msg.Text); err != nil {
+				logger.Warn("rider inbound message failed", "error", err, "business_id", msg.BusinessID)
+			} else if handled {
+				return nil
+			}
+		}
 		var connectionID *uuid.UUID
 		if msg.ConnectionID != uuid.Nil {
 			connectionID = &msg.ConnectionID
@@ -716,6 +751,12 @@ func connectMetaTestNumber(
 // registerDevMailOutbox exposes the captured development mail so a live test
 // can assert what the app would have emailed.
 func registerDevMailOutbox(app *fiber.App, sender *email.DemoSender, logger *slog.Logger) {
+	// Development-only preview of every email template with sample data.
+	// This sender only exists outside production, so this page cannot
+	// exist on a production server.
+	app.Get("/dev/email-preview", func(c fiber.Ctx) error {
+		return c.Type("html").SendString(devEmailPreviewPage())
+	})
 	app.Get("/dev/mail", func(c fiber.Ctx) error {
 		messages := sender.Messages()
 		return c.JSON(fiber.Map{"messages": messages, "total": len(messages)})
@@ -834,4 +875,34 @@ func newMediaStore(cfg *config.Config) (media.Store, string, error) {
 	default:
 		return nil, "", fmt.Errorf("unsupported MEDIA_PROVIDER %q", provider)
 	}
+}
+
+// devEmailPreviewPage renders every email template sample with sample data
+// for visual review. It is only reachable through the development mail
+// outbox route, which production never registers.
+func devEmailPreviewPage() string {
+	var b strings.Builder
+	b.WriteString("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Email preview (dev)</title><style>body{margin:0;font-family:system-ui,sans-serif;background:#f6f1e8;color:#1c1b19}header{padding:20px 24px}header p{color:#665f54}section{margin:0 auto 40px;max-width:640px;padding:0 12px}h2{font-size:16px}iframe{width:100%;height:640px;border:1px solid #e2d9c8;border-radius:16px;background:#fff}pre{white-space:pre-wrap;background:#fff;border:1px solid #e2d9c8;border-radius:12px;padding:16px;font-size:13px}details{margin-top:8px}</style></head><body>")
+	b.WriteString("<header><h1 style=\"font-size:24px;margin:0\">Email preview</h1><p>Development only. Every template rendered with sample data. No email is sent.</p></header>")
+	for _, sample := range email.PreviewSamples() {
+		b.WriteString("<section><h2>" + sample.Title + " (" + sample.Kind + ")</h2>")
+		b.WriteString("<p>Subject: " + sample.Subject + "</p>")
+		b.WriteString("<iframe title=\"" + sample.Title + "\" sandbox=\"\" srcdoc=\"" + htmlAttr(sample.HTML) + "\"></iframe>")
+		b.WriteString("<details><summary>Plain text</summary><pre>" + htmlText(sample.Text) + "</pre></details>")
+		b.WriteString("</section>")
+	}
+	b.WriteString("</body></html>")
+	return b.String()
+}
+
+// htmlAttr escapes a value for a double-quoted HTML attribute.
+func htmlAttr(value string) string {
+	r := strings.NewReplacer("&", "&amp;", "\"", "&quot;", "<", "&lt;", ">", "&gt;")
+	return r.Replace(value)
+}
+
+// htmlText escapes a value for HTML text content.
+func htmlText(value string) string {
+	r := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
+	return r.Replace(value)
 }

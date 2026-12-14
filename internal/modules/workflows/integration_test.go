@@ -69,11 +69,12 @@ func TestWorkflowEndToEnd(t *testing.T) {
 	deps.SetDeliveryAssigner(assigner)
 	svc := NewService(NewRepository(db), nil, deps, slog.Default())
 
-	// ── Resources: one rider covering Lekki.
-	rider, err := svc.CreateRider(ctx, businessID, CreateRiderInput{
-		Name: "Bola", Phone: "+2348011111111", Zones: []string{"Lekki"}, FeeMinor: 200000,
-	})
-	if err != nil {
+	// ── Resources: one rider covering Lekki. Rider management lives in the
+	// deliveries module, so the engine test writes the row it reads.
+	rider := Rider{ID: uuid.New(), BusinessID: businessID, Name: "Bola", Phone: "+2348011111111"}
+	if err := db.Exec(`INSERT INTO automation_riders (id, business_id, name, phone, zone_ids, zones, fee_minor, channel, is_active, is_available)
+VALUES (?, ?, ?, ?, '[]'::jsonb, '["Lekki"]'::jsonb, ?, 'whatsapp', true, true)`,
+		rider.ID, businessID, rider.Name, rider.Phone, 200000).Error; err != nil {
 		t.Fatalf("create rider: %v", err)
 	}
 	if rider.ID == uuid.Nil {

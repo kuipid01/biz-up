@@ -2,6 +2,7 @@ package conversations
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -82,6 +83,17 @@ func (m *mockConversationRepo) CreateMessage(ctx context.Context, msg *Conversat
 		msg.ID = uuid.New()
 	}
 	m.messages[msg.ConversationID] = append(m.messages[msg.ConversationID], msg)
+	return nil
+}
+
+func (m *mockConversationRepo) UpdateMessage(ctx context.Context, msg *ConversationMessage) error {
+	for _, existing := range m.messages[msg.ConversationID] {
+		if existing.ID == msg.ID {
+			existing.Status = msg.Status
+			existing.ProviderMessageID = msg.ProviderMessageID
+			return nil
+		}
+	}
 	return nil
 }
 
@@ -240,6 +252,20 @@ func (f *mockCustomerFinder) FindOrCreateByPhone(ctx context.Context, businessID
 	}
 	f.customers[phone] = cust
 	return cust, nil
+}
+
+// SetCustomerName stores the collected name on the mock customer so tests can
+// assert the AI saved a real name exactly once.
+func (f *mockCustomerFinder) SetCustomerName(ctx context.Context, businessID, customerID uuid.UUID, fullName string) error {
+	first, last := customers.SplitName(fullName)
+	for _, cust := range f.customers {
+		if cust.ID == customerID {
+			cust.FirstName = first
+			cust.LastName = last
+			return nil
+		}
+	}
+	return fmt.Errorf("customer not found")
 }
 
 type mockWhatsAppSender struct {

@@ -4,6 +4,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/kuipid01/bizup/internal/modules/customers"
 )
 
 type OrderStatus string
@@ -22,6 +24,14 @@ const (
 	PaymentStatusPaid     PaymentStatus = "paid"
 	PaymentStatusFailed   PaymentStatus = "failed"
 	PaymentStatusRefunded PaymentStatus = "refunded"
+)
+
+// Payment method constants. A cash-on-delivery order stays unpaid until the
+// rider or the store records the cash.
+const (
+	PaymentMethodCOD          = "cod"
+	PaymentMethodBankTransfer = "bank_transfer"
+	PaymentMethodCard         = "card"
 )
 
 type FulfillmentStatus string
@@ -47,6 +57,7 @@ type Order struct {
 	Total       int64 `gorm:"not null;default:0" json:"total"`
 
 	PaymentStatus     PaymentStatus     `gorm:"type:varchar(32);not null;default:'pending'" json:"payment_status"`
+	PaymentMethod     string            `gorm:"type:varchar(32);not null;default:''" json:"payment_method"`
 	FulfillmentStatus FulfillmentStatus `gorm:"type:varchar(32);not null;default:'unfulfilled'" json:"fulfillment_status"`
 	OrderStatus       OrderStatus       `gorm:"type:varchar(32);not null;default:'pending'" json:"order_status"`
 	DeliveryState     string            `gorm:"type:varchar(32);not null;default:''" json:"delivery_state"`
@@ -57,6 +68,11 @@ type Order struct {
 	ConversationID *uuid.UUID `gorm:"type:uuid" json:"conversation_id,omitempty"`
 
 	Items []OrderItem `gorm:"foreignKey:OrderID;constraint:OnUpdate:CASCADE,OnDelete:CASCADE;" json:"items,omitempty"`
+
+	// Customer is the linked buyer record. It is loaded by repository read
+	// paths so the order payloads carry the real name and phone, not only the
+	// customer_id.
+	Customer *customers.Customer `gorm:"foreignKey:CustomerID" json:"customer,omitempty"`
 
 	CreatedAt time.Time `gorm:"not null;default:now()" json:"created_at"`
 	UpdatedAt time.Time `gorm:"not null;default:now()" json:"updated_at"`

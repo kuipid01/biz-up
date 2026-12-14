@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -14,6 +15,8 @@ import (
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
+
+	apperrors "github.com/kuipid01/bizup/internal/platform/errors"
 )
 
 func hashRiderToken(token string) string {
@@ -45,6 +48,156 @@ func (r *Repository) RevokeRiderAccess(ctx context.Context, businessID, riderID 
 		}
 		return nil
 	})
+}
+
+// riderRecord is one fully resolved rider row to insert.
+type riderRecord struct {
+	Name               string
+	Phone              string
+	Email              string
+	PhotoURL           string
+	VehicleType        string
+	VehiclePlate       string
+	VehicleDescription string
+	ZoneIDs            []string
+	Zones              []string
+	FeeMinor           int64
+	PayoutRule         string
+	PayoutFlatMinor    int64
+	PayoutPerKMMinor   int64
+	Channel            string
+	IsActive           bool
+	IsAvailable        bool
+}
+
+// insertRider writes one rider and returns its id. JSON lists are cast in SQL,
+// so the jsonb columns always receive valid JSON.
+func (r *Repository) insertRider(ctx context.Context, businessID uuid.UUID, in riderRecord) (uuid.UUID, error) {
+	zoneIDs, err := json.Marshal(in.ZoneIDs)
+	if err != nil {
+		return uuid.Nil, fmt.Errorf("encode rider zones: %w", err)
+	}
+	zoneNames, err := json.Marshal(in.Zones)
+	if err != nil {
+		return uuid.Nil, fmt.Errorf("encode rider zone names: %w", err)
+	}
+	if in.ZoneIDs == nil {
+		zoneIDs = []byte("[]")
+	}
+	if in.Zones == nil {
+		zoneNames = []byte("[]")
+	}
+	// The id is read as text because a driver string does not scan straight into
+	// a uuid array.
+	var rawID string
+	err = r.db.WithContext(ctx).Raw(`INSERT INTO automation_riders
+(business_id, name, phone, email, photo_url, vehicle_type, vehicle_plate, vehicle_description,
+ zone_ids, zones, fee_minor, payout_rule, payout_flat_minor, payout_per_km_minor, channel, is_active, is_available)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?::jsonb, ?, ?, ?, ?, ?, ?, ?)
+RETURNING id`,
+		businessID, in.Name, in.Phone, in.Email, in.PhotoURL, in.VehicleType, in.VehiclePlate, in.VehicleDescription,
+		string(zoneIDs), string(zoneNames), in.FeeMinor, in.PayoutRule, in.PayoutFlatMinor, in.PayoutPerKMMinor,
+		in.Channel, in.IsActive, in.IsAvailable).Scan(&rawID).Error
+	if err != nil {
+		return uuid.Nil, fmt.Errorf("create rider: %w", err)
+	}
+	id, err := uuid.Parse(strings.TrimSpace(rawID))
+	if err != nil {
+		return uuid.Nil, fmt.Errorf("read new rider id: %w", err)
+	}
+	return id, nil
+}
+
+// updateRiderFields changes only the fields that were sent.
+func (r *Repository) updateRiderFields(ctx context.Context, businessID, riderID uuid.UUID, in RiderUpdate) error {
+	sets := []string{"updated_at = now()"}
+	args := []any{}
+	addText := func(column string, value *string) {
+		if value != nil {
+			sets = append(sets, column+" = ?")
+			args = append(args, strings.TrimSpace(*value))
+		}
+	}
+	addText("name", in.Name)
+	addText("phone", in.Phone)
+	addText("email", in.Email)
+	addText("photo_url", in.PhotoURL)
+	addText("vehicle_plate", in.VehiclePlate)
+	addText("vehicle_description", in.VehicleDescription)
+	addText("payout_rule", in.PayoutRule)
+	addText("channel", in.Channel)
+	if in.VehicleType != nil {
+		vehicle := strings.TrimSpace(*in.VehicleType)
+		if vehicle == "" {
+			vehicle = "bike"
+		}
+		sets = append(sets, "vehicle_type = ?")
+		args = append(args, vehicle)
+	}
+	addJSON := func(column string, value *[]string) error {
+		if value == nil {
+			return nil
+		}
+		encoded, err := json.Marshal(*value)
+		if err != nil {
+			return fmt.Errorf("encode %s: %w", column, err)
+		}
+		sets = append(sets, column+" = ?::jsonb")
+		args = append(args, string(encoded))
+		return nil
+	}
+	if err := addJSON("zone_ids", in.ZoneIDs); err != nil {
+		return err
+	}
+	if err := addJSON("zones", in.Zones); err != nil {
+		return err
+	}
+	if in.FeeMinor != nil {
+		sets = append(sets, "fee_minor = ?")
+		args = append(args, *in.FeeMinor)
+	}
+	if in.PayoutFlatMinor != nil {
+		sets = append(sets, "payout_flat_minor = ?")
+		args = append(args, *in.PayoutFlatMinor)
+	}
+	if in.PayoutPerKMMinor != nil {
+		sets = append(sets, "payout_per_km_minor = ?")
+		args = append(args, *in.PayoutPerKMMinor)
+	}
+	if in.IsActive != nil {
+		sets = append(sets, "is_active = ?")
+		args = append(args, *in.IsActive)
+	}
+	if in.IsAvailable != nil {
+		sets = append(sets, "is_available = ?")
+		args = append(args, *in.IsAvailable)
+	}
+	args = append(args, riderID, businessID)
+	res := r.db.WithContext(ctx).Exec("UPDATE automation_riders SET "+strings.Join(sets, ", ")+
+		" WHERE id = ? AND business_id = ? AND deleted_at IS NULL", args...)
+	if res.Error != nil {
+		return fmt.Errorf("update rider: %w", res.Error)
+	}
+	if res.RowsAffected == 0 {
+		return apperrors.NotFound(fmt.Errorf("rider not found"))
+	}
+	return nil
+}
+
+// riderViewByID reads one rider in the same shape as the rider list.
+func (r *Repository) riderViewByID(ctx context.Context, businessID, riderID uuid.UUID) (*RiderView, error) {
+	var rows []riderListRow
+	err := r.db.WithContext(ctx).Table("automation_riders").Select(riderViewSelect).Joins(riderViewJoin).
+		Where("automation_riders.business_id = ? AND automation_riders.deleted_at IS NULL AND automation_riders.id = ?", businessID, riderID).
+		Group("automation_riders.id").Scan(&rows).Error
+	if err != nil {
+		return nil, fmt.Errorf("load rider: %w", err)
+	}
+	if len(rows) == 0 {
+		return nil, apperrors.NotFound(fmt.Errorf("rider not found"))
+	}
+	views := riderViews(rows)
+	return &views[0], nil
 }
 
 func (r *Repository) CreateRiderAccessGrant(ctx context.Context, grant *RiderAccessGrant) error {

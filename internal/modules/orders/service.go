@@ -36,11 +36,20 @@ type DeliveryFeeUpdater interface {
 	UpdateFeeForOrder(ctx context.Context, businessID, orderID uuid.UUID, feeMinor int64) error
 }
 
+// ProgressNotifier posts a server-composed WhatsApp message with the order
+// page link when the store adds progress media. It is implemented by the
+// conversations service; keeping it as an interface avoids a package cycle.
+// A nil notifier (tests, bots) simply skips the customer message.
+type ProgressNotifier interface {
+	NotifyProgressMedia(ctx context.Context, businessID, orderID, mediaID uuid.UUID, kind, caption string) error
+}
+
 type Service struct {
 	repo               *Repository
 	sink               EventSink
 	deliveryCanceller  DeliveryCanceller
 	deliveryFeeUpdater DeliveryFeeUpdater
+	progressNotifier   ProgressNotifier
 	logger             *slog.Logger
 }
 
@@ -65,6 +74,12 @@ func (s *Service) SetDeliveryCanceller(canceller DeliveryCanceller) {
 
 func (s *Service) SetDeliveryFeeUpdater(updater DeliveryFeeUpdater) {
 	s.deliveryFeeUpdater = updater
+}
+
+// SetProgressNotifier wires the customer message sent when the store posts a
+// progress photo or video. It must be called once during application wiring.
+func (s *Service) SetProgressNotifier(notifier ProgressNotifier) {
+	s.progressNotifier = notifier
 }
 
 func (s *Service) emit(ctx context.Context, businessID uuid.UUID, eventType string, order *Order) {
@@ -160,6 +175,7 @@ func (s *Service) CreateOrder(ctx context.Context, businessID uuid.UUID, dto Cre
 		Tax:               dto.Tax,
 		Total:             total,
 		PaymentStatus:     PaymentStatusPending,
+		PaymentMethod:     strings.ToLower(strings.TrimSpace(dto.PaymentMethod)),
 		FulfillmentStatus: FulfillmentStatusUnfulfilled,
 		OrderStatus:       OrderStatusPending,
 		Source:            source,
@@ -178,7 +194,9 @@ func (s *Service) CreateOrder(ctx context.Context, businessID uuid.UUID, dto Cre
 // UpdatePendingOrderItems replaces the items of an unpaid order and recomputes
 // its totals. It is used when a WhatsApp customer changes the cart after an
 // order was created but before paying.
-func (s *Service) UpdatePendingOrderItems(ctx context.Context, businessID, orderID uuid.UUID, items []CreateOrderItemDTO, discount, deliveryFee, tax int64) (*Order, error) {
+// The payment method rides along, because a customer can switch between bank
+// transfer and cash on delivery while the order is still unpaid.
+func (s *Service) UpdatePendingOrderItems(ctx context.Context, businessID, orderID uuid.UUID, items []CreateOrderItemDTO, discount, deliveryFee, tax int64, paymentMethod string) (*Order, error) {
 	if len(items) == 0 {
 		return nil, apperrors.Invalid(fmt.Errorf("order must have at least one item"))
 	}
@@ -207,6 +225,9 @@ func (s *Service) UpdatePendingOrderItems(ctx context.Context, businessID, order
 		total = 0
 	}
 	order.Total = total
+	if method := strings.ToLower(strings.TrimSpace(paymentMethod)); method != "" {
+		order.PaymentMethod = method
+	}
 
 	if err := s.repo.ReplaceOrderItems(ctx, order); err != nil {
 		return nil, err

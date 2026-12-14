@@ -20,6 +20,7 @@ type CreateOrderDTO struct {
 	DeliveryFee    int64                `json:"delivery_fee,omitempty"`
 	Tax            int64                `json:"tax,omitempty"`
 	Source         string               `json:"source,omitempty"`
+	PaymentMethod  string               `json:"payment_method,omitempty"`
 	ConversationID *uuid.UUID           `json:"conversation_id,omitempty"`
 	Items          []CreateOrderItemDTO `json:"items"`
 }

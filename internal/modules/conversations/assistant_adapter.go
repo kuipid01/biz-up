@@ -12,6 +12,7 @@ import (
 
 	"github.com/kuipid01/bizup/internal/database/models"
 	"github.com/kuipid01/bizup/internal/modules/conversations/assistant"
+	"github.com/kuipid01/bizup/internal/modules/customers"
 	"github.com/kuipid01/bizup/internal/modules/integrations/whatsapp"
 )
 
@@ -47,7 +48,14 @@ func (a *assistantStoreAdapter) GetConversation(ctx context.Context, businessID,
 		LastMessageAt:       conv.LastMessageAt,
 	}
 	if conv.Customer != nil {
-		info.CustomerName = strings.TrimSpace(conv.Customer.FirstName + " " + conv.Customer.LastName)
+		// Only a real person's name is shown to the model. A phone-as-name
+		// placeholder (or the WhatsApp test placeholder) reads as "no name
+		// known", so the assistant asks for the name once instead of
+		// greeting the buyer by their number.
+		if conv.Customer.HasRealName() && !customers.IsPlaceholderName(conv.Customer.DisplayName(), conv.Customer.CustomerPhoneString()) && !strings.EqualFold(conv.Customer.DisplayName(), "WhatsApp Lead") {
+			info.CustomerName = conv.Customer.DisplayName()
+			info.CustomerNameKnown = true
+		}
 		if conv.Customer.Phone != nil {
 			info.CustomerPhone = strings.TrimSpace(*conv.Customer.Phone)
 		}
@@ -212,8 +220,14 @@ func (a *assistantStoreAdapter) SendAssistantReply(ctx context.Context, req assi
 
 	// Idempotency guard: if this inbound message was already answered, return
 	// the existing record instead of sending a duplicate WhatsApp reply.
+	// A row left in the failed state means the provider call errored before
+	// the customer saw anything, so a retry sends that same row again rather
+	// than treating the first, failed attempt as done.
 	if strings.TrimSpace(req.ClientID) != "" {
 		if existing, err := a.svc.repo.FindMessageByClientID(ctx, conv.ID, req.ClientID); err == nil && existing != nil {
+			if strings.EqualFold(strings.TrimSpace(existing.Status), "failed") {
+				return a.resendAssistantReply(ctx, conv, existing)
+			}
 			return &assistant.ReplyResult{
 				MessageID:         existing.ID,
 				ProviderMessageID: existing.ProviderMessageID,
@@ -242,8 +256,18 @@ func (a *assistantStoreAdapter) SendAssistantReply(ctx context.Context, req assi
 	}
 
 	// Dispatch the text reply over WhatsApp when the conversation is bound to a
-	// connected WhatsApp channel and customer phone.
-	a.sendWhatsAppText(ctx, conv, msg, replyText)
+	// connected WhatsApp channel and customer phone. A provider failure marks
+	// the row failed (and returns the error) so the caller's retry re-sends
+	// the same row instead of stopping at the idempotency guard.
+	if err := a.sendWhatsAppText(ctx, conv, msg, replyText); err != nil {
+		msg.Status = "failed"
+		msg.Text = replyText
+		_ = a.updateMessage(ctx, msg)
+		return nil, fmt.Errorf("send whatsapp reply: %w", err)
+	}
+	if err := a.updateMessage(ctx, msg); err != nil {
+		return nil, fmt.Errorf("record whatsapp reply result: %w", err)
+	}
 
 	// Persist recommended product cards in the inbox and deliver their links on
 	// WhatsApp. Using a deterministic client_id per card prevents duplicates.
@@ -305,6 +329,37 @@ func (a *assistantStoreAdapter) SendAssistantReply(ctx context.Context, req assi
 	}, nil
 }
 
+// resendAssistantReply re-sends one already-saved assistant message whose
+// first provider attempt failed. The text is taken from the saved row, so
+// the retry can never change the words. On success the row keeps its id
+// and client id and gains the provider result; on failure it stays failed
+// for the next retry.
+func (a *assistantStoreAdapter) resendAssistantReply(ctx context.Context, conv *Conversation, msg *ConversationMessage) (*assistant.ReplyResult, error) {
+	if err := a.sendWhatsAppText(ctx, conv, msg, strings.TrimSpace(msg.Text)); err != nil {
+		msg.Status = "failed"
+		_ = a.updateMessage(ctx, msg)
+		return nil, fmt.Errorf("resend whatsapp reply: %w", err)
+	}
+	if err := a.updateMessage(ctx, msg); err != nil {
+		return nil, fmt.Errorf("record whatsapp reply result: %w", err)
+	}
+	conv.LastMessageText = messageSummary(msg)
+	conv.LastMessageAt = a.svc.now().UTC()
+	_ = a.svc.repo.UpdateConversation(ctx, conv)
+	a.svc.hub.Publish(Event{Type: "message.created", ConversationID: conv.ID, Data: map[string]any{"message_id": msg.ID.String()}})
+	return &assistant.ReplyResult{MessageID: msg.ID, ProviderMessageID: msg.ProviderMessageID}, nil
+}
+
+// updateMessage persists the provider result of one assistant message.
+func (a *assistantStoreAdapter) updateMessage(ctx context.Context, msg *ConversationMessage) error {
+	if updater, ok := a.svc.repo.(interface {
+		UpdateMessage(context.Context, *ConversationMessage) error
+	}); ok {
+		return updater.UpdateMessage(ctx, msg)
+	}
+	return nil
+}
+
 func (a *assistantStoreAdapter) HandoverToHuman(ctx context.Context, req assistant.HandoverRequest) (*assistant.ReplyResult, error) {
 	conv, err := a.svc.repo.GetConversationByID(ctx, req.BusinessID, req.ConversationID)
 	if err != nil {
@@ -356,24 +411,28 @@ func (a *assistantStoreAdapter) HandoverToHuman(ctx context.Context, req assista
 	}, nil
 }
 
-func (a *assistantStoreAdapter) sendWhatsAppText(ctx context.Context, conv *Conversation, msg *ConversationMessage, text string) {
+func (a *assistantStoreAdapter) sendWhatsAppText(ctx context.Context, conv *Conversation, msg *ConversationMessage, text string) error {
 	if conv.Channel != "whatsapp" || a.svc.whatsappSender == nil || conv.ChannelConnectionID == nil {
-		return
+		return nil
 	}
 	recipient := ""
 	if conv.Customer != nil && conv.Customer.Phone != nil {
 		recipient = strings.TrimSpace(*conv.Customer.Phone)
 	}
 	if recipient == "" {
-		return
+		return nil
 	}
 	delivery, err := a.svc.whatsappSender.SendMessage(ctx, whatsapp.SendMessageRequest{
 		ConnectionID: *conv.ChannelConnectionID,
 		Recipient:    recipient,
 		Text:         text,
 	})
-	if err == nil && delivery != nil {
+	if err != nil {
+		return err
+	}
+	if delivery != nil {
 		msg.ProviderMessageID = delivery.ProviderMessageID
 		msg.Status = string(delivery.Status)
 	}
+	return nil
 }

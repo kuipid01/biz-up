@@ -38,10 +38,14 @@ func (r *Repository) AssignForOrder(ctx context.Context, businessID, orderID, ri
 			return errConflict
 		}
 		var rider struct {
-			ID          uuid.UUID
-			IsActive    bool
-			IsAvailable bool
-			PhotoURL    string
+			ID               uuid.UUID
+			IsActive         bool
+			IsAvailable      bool
+			PhotoURL         string
+			VerifiedAt       *time.Time
+			PayoutRule       string `gorm:"column:payout_rule"`
+			PayoutFlatMinor  int64  `gorm:"column:payout_flat_minor"`
+			PayoutPerKMMinor int64  `gorm:"column:payout_per_km_minor"`
 		}
 		if err := tx.Table("automation_riders").Clauses(clause.Locking{Strength: "UPDATE"}).
 			Where("id=? AND business_id=? AND deleted_at IS NULL", riderID, businessID).Take(&rider).Error; err != nil {
@@ -52,6 +56,9 @@ func (r *Repository) AssignForOrder(ctx context.Context, businessID, orderID, ri
 		}
 		if strings.TrimSpace(rider.PhotoURL) == "" {
 			return errRiderPhotoRequired
+		}
+		if rider.VerifiedAt == nil {
+			return errRiderNotVerified
 		}
 
 		var existing Delivery
@@ -74,9 +81,11 @@ func (r *Repository) AssignForOrder(ctx context.Context, businessID, orderID, ri
 			if assignedAt == nil {
 				assignedAt = &now
 			}
+			payout := RiderPayout(rider.PayoutRule, rider.PayoutFlatMinor, rider.PayoutPerKMMinor, existing.DistanceKM)
 			if err := tx.Model(&Delivery{}).Where("id=?", existing.ID).Updates(map[string]any{
 				"rider_id": riderID, "status": StatusAssigned, "assigned_by": actor, "assigned_at": assignedAt,
-				"issue_reason": "", "issue_note": "", "updated_at": now,
+				"issue_reason": "", "issue_note": "", "rider_payout_minor": payout, "rider_payout_rule": rider.PayoutRule,
+				"updated_at": now,
 			}).Error; err != nil {
 				return err
 			}
@@ -112,6 +121,10 @@ func (r *Repository) AssignForOrder(ctx context.Context, businessID, orderID, ri
 				AddressLine1: address.AddressLine1, AddressLine2: address.AddressLine2,
 				City: address.City, State: address.State, Country: address.Country,
 				PostalCode: address.PostalCode, FeeMinor: feeMinor, AssignedBy: actor, AssignedAt: &now,
+				// The new delivery has no quoted distance yet, so a per km rule
+				// pays zero until a quote supplies one.
+				RiderPayoutMinor: RiderPayout(rider.PayoutRule, rider.PayoutFlatMinor, rider.PayoutPerKMMinor, 0),
+				RiderPayoutRule:  rider.PayoutRule,
 			}
 			if err := tx.Create(&d).Error; err != nil {
 				if errors.Is(err, gorm.ErrDuplicatedKey) {

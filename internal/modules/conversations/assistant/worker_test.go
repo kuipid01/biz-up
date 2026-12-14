@@ -70,12 +70,15 @@ type fakeStore struct {
 	activeCount    int64
 	activeCountErr error
 	products       []StoreProduct
-	searchTerms    [][]string
-	replies        []ReplyRequest
-	handovers      []HandoverRequest
-	orderContext   *OrderContext
-	cartUpdates    []CartUpdateRequest
-	checkouts      []CheckoutRequest
+	// searchByTerm, when set, returns the listed products for a matching term
+	// so a test can prove the live look-up changes the result.
+	searchByTerm map[string][]StoreProduct
+	searchTerms  [][]string
+	replies      []ReplyRequest
+	handovers    []HandoverRequest
+	orderContext *OrderContext
+	cartUpdates  []CartUpdateRequest
+	checkouts    []CheckoutRequest
 }
 
 func (s *fakeStore) GetConversation(_ context.Context, _, _ uuid.UUID) (*ConversationInfo, error) {
@@ -107,6 +110,14 @@ func (s *fakeStore) SearchActiveProducts(_ context.Context, _ uuid.UUID, terms [
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.searchTerms = append(s.searchTerms, terms)
+	if len(s.searchByTerm) > 0 {
+		for _, term := range terms {
+			if found, ok := s.searchByTerm[strings.ToLower(strings.TrimSpace(term))]; ok {
+				return found, nil
+			}
+		}
+		return nil, nil
+	}
 	return s.products, nil
 }
 
@@ -269,6 +280,98 @@ func TestAssistantLargeCatalogueScansStoreAndReplies(t *testing.T) {
 	}
 	if len(reply.ProductIDs) != 1 || reply.ProductIDs[0] != shirtID {
 		t.Fatalf("expected hallucinated product ID filtered out, got %#v", reply.ProductIDs)
+	}
+}
+
+func TestAssistantCheckoutWithoutNameAsksOnceAndSkipsCheckout(t *testing.T) {
+	bizID := uuid.New()
+	convID := uuid.New()
+
+	store := &fakeStore{
+		conv: &ConversationInfo{
+			ID: convID, BusinessID: bizID, Channel: "whatsapp", Status: "assistant",
+			CustomerNameKnown: false,
+		},
+		seenClientID: map[string]bool{},
+		history:      []ChatMessage{{SenderRole: "customer", Text: "i want to pay", ProviderMessageID: "wamid.name.1"}},
+		business:     &BusinessInfo{ID: bizID, Name: "Shop", Currency: "NGN"},
+		activeCount:  5,
+		orderContext: &OrderContext{},
+	}
+	provider := &fakeProvider{
+		responses: []ai.Response{{
+			Provider: "openai",
+			Model:    "gpt-4o-mini",
+			JSON: mustJSON(t, assistantDecision{
+				Action:   "start_checkout",
+				Checkout: &checkoutIntent{Method: "cod"},
+			}),
+		}},
+	}
+
+	sink := NewSink(store, provider, nil, testLogger(), Config{Workers: 1, QueueDepth: 8})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sink.Start(ctx)
+	sink.HandleEvent(ctx, bizID, "message.received", map[string]any{
+		"message": map[string]any{
+			"conversation_id":     convID.String(),
+			"provider_message_id": "wamid.name.1",
+			"text":                "i want to pay",
+		},
+	})
+	sink.Drain(ctx)
+
+	if len(store.checkouts) != 0 {
+		t.Fatalf("checkout must not run without a name, got %#v", store.checkouts)
+	}
+	if len(store.replies) != 1 || !strings.Contains(store.replies[0].Text, "may I have your name") {
+		t.Fatalf("expected one name prompt reply, got %#v", store.replies)
+	}
+}
+
+func TestAssistantCheckoutWithCollectedNamePassesItThrough(t *testing.T) {
+	bizID := uuid.New()
+	convID := uuid.New()
+
+	store := &fakeStore{
+		conv: &ConversationInfo{
+			ID: convID, BusinessID: bizID, Channel: "whatsapp", Status: "assistant",
+			CustomerNameKnown: false,
+		},
+		seenClientID: map[string]bool{},
+		history:      []ChatMessage{{SenderRole: "customer", Text: "my name is Tunde Bakare", ProviderMessageID: "wamid.name.2"}},
+		business:     &BusinessInfo{ID: bizID, Name: "Shop", Currency: "NGN"},
+		activeCount:  5,
+		orderContext: &OrderContext{},
+	}
+	provider := &fakeProvider{
+		responses: []ai.Response{{
+			Provider: "openai",
+			Model:    "gpt-4o-mini",
+			JSON: mustJSON(t, assistantDecision{
+				Action:       "start_checkout",
+				Checkout:     &checkoutIntent{Method: "cod"},
+				CustomerName: "Tunde Bakare",
+			}),
+		}},
+	}
+
+	sink := NewSink(store, provider, nil, testLogger(), Config{Workers: 1, QueueDepth: 8})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sink.Start(ctx)
+	sink.HandleEvent(ctx, bizID, "message.received", map[string]any{
+		"message": map[string]any{
+			"conversation_id":     convID.String(),
+			"provider_message_id": "wamid.name.2",
+			"text":                "my name is Tunde Bakare",
+		},
+	})
+	sink.Drain(ctx)
+
+	if len(store.checkouts) != 1 || store.checkouts[0].CustomerName != "Tunde Bakare" {
+		t.Fatalf("expected checkout with collected name, got %#v", store.checkouts)
 	}
 }
 

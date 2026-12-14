@@ -158,61 +158,6 @@ func (r *Repository) IncrementWorkflowRun(ctx context.Context, workflowID uuid.U
 
 // ─── Riders ──────────────────────────────────────────────────────────────────
 
-func (r *Repository) ListRiders(ctx context.Context, businessID uuid.UUID, activeOnly bool) ([]Rider, error) {
-	var list []Rider
-	q := r.db.WithContext(ctx).Where("business_id = ?", businessID)
-	if activeOnly {
-		q = q.Where("is_active = true AND is_available = true")
-	}
-	if err := q.Order("created_at ASC").Find(&list).Error; err != nil {
-		return nil, fmt.Errorf("list riders: %w", err)
-	}
-	for i := range list {
-		decodeRider(&list[i])
-	}
-	return list, nil
-}
-
-func (r *Repository) GetRider(ctx context.Context, businessID, riderID uuid.UUID) (*Rider, error) {
-	var rider Rider
-	err := r.db.WithContext(ctx).
-		Where("id = ? AND business_id = ?", riderID, businessID).
-		First(&rider).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return nil, apperrors.NotFound(fmt.Errorf("rider not found"))
-	}
-	if err != nil {
-		return nil, fmt.Errorf("get rider: %w", err)
-	}
-	decodeRider(&rider)
-	return &rider, nil
-}
-
-func (r *Repository) CreateRider(ctx context.Context, rider *Rider) error {
-	encodeRider(rider)
-	if rider.ID == uuid.Nil {
-		rider.ID = uuid.New()
-	}
-	if err := r.db.WithContext(ctx).Create(rider).Error; err != nil {
-		return fmt.Errorf("create rider: %w", err)
-	}
-	decodeRider(rider)
-	return nil
-}
-
-func (r *Repository) UpdateRider(ctx context.Context, businessID, riderID uuid.UUID, updates map[string]any) (*Rider, error) {
-	res := r.db.WithContext(ctx).Model(&Rider{}).
-		Where("id = ? AND business_id = ?", riderID, businessID).
-		Updates(updates)
-	if res.Error != nil {
-		return nil, fmt.Errorf("update rider: %w", res.Error)
-	}
-	if res.RowsAffected == 0 {
-		return nil, apperrors.NotFound(fmt.Errorf("rider not found"))
-	}
-	return r.GetRider(ctx, businessID, riderID)
-}
-
 func (r *Repository) CountActiveRiders(ctx context.Context, businessID uuid.UUID) (int64, error) {
 	var n int64
 	err := r.db.WithContext(ctx).Model(&Rider{}).

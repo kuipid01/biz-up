@@ -87,6 +87,12 @@ type ConversationInfo struct {
 	CustomerName        string
 	CustomerPhone       string
 	LastMessageAt       time.Time
+	// CustomerNameKnown is true only when the linked customer carries a real
+	// person's name. WhatsApp customers start with their phone number as a
+	// placeholder name; those must still be asked for their name before they
+	// can check out. CustomerName is empty in that case, so the model never
+	// greets a buyer by their phone number or by a placeholder.
+	CustomerNameKnown bool
 }
 
 // ChatMessage is a single turn in the conversation history passed as context.
@@ -163,6 +169,7 @@ type DraftItem struct {
 type DraftOrder struct {
 	Items                      []DraftItem      `json:"items"`
 	Currency                   string           `json:"currency,omitempty"`
+	FulfillmentMode            string           `json:"fulfillment_mode,omitempty"`
 	ShippingFeeMinor           int64            `json:"shipping_fee_minor,omitempty"`
 	DiscountMinor              int64            `json:"discount_minor,omitempty"`
 	SubtotalMinor              int64            `json:"subtotal_minor,omitempty"`
@@ -213,6 +220,11 @@ type DeliveryQuote struct {
 	ZoneID   string `json:"zone_id,omitempty"`
 }
 
+type DeliveryZoneRef struct {
+	ID   string
+	Name string
+}
+
 // ShipmentContext describes a carrier booking linked to the order.
 type ShipmentContext struct {
 	Provider       string
@@ -229,11 +241,53 @@ type DeliveryContext struct {
 	FeeMinor   int64
 	ZoneName   string
 	ZoneID     string
+	CODZoneID  string
 	State      string
 	RiderName  string
 	RiderPhone string
 	ETAMinutes *int
 	Shipment   *ShipmentContext
+	// RiderAssigned is true once a rider holds the job. The name and phone
+	// above stay empty until then, so the model never greets a rider who
+	// does not exist yet.
+	RiderAssigned bool
+	// AssignedAt, AcceptedAt, PickedUpAt and DeliveredAt are the recorded
+	// moments of each step, when the delivery has reached them.
+	AssignedAt  *time.Time
+	AcceptedAt  *time.Time
+	PickedUpAt  *time.Time
+	DeliveredAt *time.Time
+	// PickupProofRecorded and DeliveryProofRecorded say whether the rider
+	// sent the pickup and delivery photos. The photos themselves are never
+	// put in the prompt; only the fact that they exist matters to the reply.
+	PickupProofRecorded   bool
+	PickupProofAt         *time.Time
+	DeliveryProofRecorded bool
+	DeliveryProofAt       *time.Time
+	// RiderVehicleType and RiderVehiclePlate help the customer spot the
+	// rider at the door.
+	RiderVehicleType  string
+	RiderVehiclePlate string
+	// RiderLatitude and RiderLongitude are the rider's exact last reported
+	// place. They are set only while the delivery is in progress (see
+	// DeliveryLocationVisible); after delivery the context carries no
+	// location at all.
+	RiderLatitude          *float64
+	RiderLongitude         *float64
+	RiderLocationUpdatedAt *time.Time
+}
+
+// DeliveryLocationVisible reports whether the rider's exact location may be
+// shared for a delivery in this state. True only while the parcel is moving:
+// a rider is assigned, on the way to the store, or carrying the parcel. Once
+// the delivery is delivered, failed, returned or cancelled, the exact place
+// is hidden.
+func DeliveryLocationVisible(state string) bool {
+	switch strings.ToLower(strings.TrimSpace(state)) {
+	case "assigned", "accepted", "arrived", "picked_up", "in_transit":
+		return true
+	}
+	return false
 }
 
 // IsEmpty reports whether the customer has nothing in the cart yet.
@@ -380,6 +434,10 @@ type OrderContext struct {
 	ActiveOrder *OrderSummary
 	Delivery    DeliveryContext
 	Pricing     PricingContext
+	// OrderPageURL is the signed customer order-page link. It is written
+	// into the tracking reply only when the customer asks about the order;
+	// ordinary replies never carry it.
+	OrderPageURL string
 }
 
 // CartItemInput is one requested cart line. The SKU must exist in the active
@@ -405,6 +463,7 @@ type CheckoutRequest struct {
 	BusinessID       uuid.UUID
 	ConversationID   uuid.UUID
 	Method           string
+	FulfillmentMode  string
 	QuoteHash        string
 	BankAccountID    string
 	CustomerName     string
@@ -494,6 +553,65 @@ type assistantDecision struct {
 	CartEdit       *cartEdit        `json:"cart_edit,omitempty"`
 	Checkout       *checkoutIntent  `json:"checkout,omitempty"`
 	Negotiate      *negotiateIntent `json:"negotiate,omitempty"`
+	// Catalog is the model's live look-up request. The server runs it against
+	// the live shop and adds the results before the model writes a reply.
+	Catalog *catalogQuery `json:"catalog,omitempty"`
+	// CustomerName is the buyer's real name when the latest message gives one
+	// (for example "my name is Tunde Bakare"). The server validates it and
+	// saves it to the customer record once; an empty value asks for a name.
+	CustomerName string `json:"customer_name,omitempty"`
+}
+
+// catalogQuery is one live product look-up. Queries are short search phrases;
+// SKUs are exact variant codes. Both are optional, but at least one is needed.
+type catalogQuery struct {
+	Queries []string `json:"queries,omitempty"`
+	SKUs    []string `json:"skus,omitempty"`
+}
+
+// empty reports whether the model asked for a look-up without any search text.
+func (q *catalogQuery) empty() bool {
+	if q == nil {
+		return true
+	}
+	for _, query := range q.Queries {
+		if strings.TrimSpace(query) != "" {
+			return false
+		}
+	}
+	for _, sku := range q.SKUs {
+		if strings.TrimSpace(sku) != "" {
+			return false
+		}
+	}
+	return true
+}
+
+// terms flattens the request into the search terms the store query accepts.
+func (q *catalogQuery) terms() []string {
+	if q == nil {
+		return nil
+	}
+	out := make([]string, 0, len(q.Queries)+len(q.SKUs))
+	seen := make(map[string]bool, cap(out))
+	for _, list := range [][]string{q.Queries, q.SKUs} {
+		for _, item := range list {
+			clean := strings.TrimSpace(item)
+			if clean == "" {
+				continue
+			}
+			key := strings.ToLower(clean)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			out = append(out, clean)
+			if len(out) == 8 {
+				return out
+			}
+		}
+	}
+	return out
 }
 
 // cartEdit is the model's requested change to the living cart.

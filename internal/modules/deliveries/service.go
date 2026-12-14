@@ -13,9 +13,31 @@ import (
 	apperrors "github.com/kuipid01/bizup/internal/platform/errors"
 )
 
-type Service struct{ repo *Repository }
+type Service struct {
+	repo *Repository
+	// messenger sends rider chat messages. It is nil until the server wires it,
+	// and a nil messenger turns rider sends into a clear setup error.
+	messenger RiderMessenger
+	// caller places automated voice calls to riders. Nil means calls are off.
+	caller RiderCaller
+	// walletCharger debits the store wallet before an automated call.
+	walletCharger WalletCharger
+	// voicePriceMinor is the wallet charge for one automated call. Zero means
+	// the platform absorbs the cost.
+	voicePriceMinor int64
+	// orderSettler marks an order paid when cash is collected. Nil turns the
+	// cash step into a clear setup error.
+	orderSettler orderSettler
+	// customerNotifier posts automatic delivery status messages into the
+	// customer's WhatsApp conversation. Nil means no automatic messages.
+	customerNotifier CustomerNotifier
+}
 
 func NewService(repo *Repository) *Service { return &Service{repo: repo} }
+
+// SetMessenger wires the rider messenger. Tests pass the stub, the server
+// passes the WhatsApp adapter.
+func (s *Service) SetMessenger(messenger RiderMessenger) { s.messenger = messenger }
 
 func (s *Service) List(ctx context.Context, businessID uuid.UUID, f ListFilter) (Page, error) {
 	return s.repo.List(ctx, businessID, f)
@@ -46,7 +68,13 @@ func (s *Service) Create(ctx context.Context, businessID uuid.UUID, actor *uuid.
 	if in.FeeMinor < 0 {
 		return nil, fmt.Errorf("delivery fee cannot be negative")
 	}
-	d := &Delivery{BusinessID: businessID, OrderID: in.OrderID, AddressID: in.AddressID, FeeMinor: in.FeeMinor}
+	// Carry the quoted distance when the caller has it, so history and the
+	// Hub dashboard can show how far the delivery travelled.
+	distance := in.DistanceKM
+	if distance < 0 {
+		distance = 0
+	}
+	d := &Delivery{BusinessID: businessID, OrderID: in.OrderID, AddressID: in.AddressID, FeeMinor: in.FeeMinor, DistanceKM: distance}
 	if err := s.repo.Create(ctx, d, actor, strings.TrimSpace(in.Note)); err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "duplicate key") || strings.Contains(strings.ToLower(err.Error()), "uq_order_deliveries_order") {
 			return nil, errDuplicateDelivery
@@ -59,7 +87,11 @@ func (s *Service) Assign(ctx context.Context, businessID, deliveryID, riderID uu
 	if riderID == uuid.Nil || actor == nil || *actor == uuid.Nil {
 		return nil, fmt.Errorf("rider and signed-in actor are required")
 	}
-	return s.repo.Assign(ctx, businessID, deliveryID, riderID, *actor, strings.TrimSpace(note))
+	delivery, err := s.repo.Assign(ctx, businessID, deliveryID, riderID, *actor, strings.TrimSpace(note))
+	if err == nil && delivery != nil {
+		s.notifyCustomer(ctx, delivery)
+	}
+	return delivery, err
 }
 
 // AssignOrder is the merchant-facing bridge from an order detail page. It
@@ -70,7 +102,11 @@ func (s *Service) AssignOrder(ctx context.Context, businessID, orderID, riderID 
 	if riderID == uuid.Nil || actor == nil || *actor == uuid.Nil {
 		return nil, fmt.Errorf("rider and signed-in actor are required")
 	}
-	return s.repo.AssignForOrder(ctx, businessID, orderID, riderID, 0, actor, strings.TrimSpace(note))
+	delivery, err := s.repo.AssignForOrder(ctx, businessID, orderID, riderID, 0, actor, strings.TrimSpace(note))
+	if err == nil && delivery != nil {
+		s.notifyCustomer(ctx, delivery)
+	}
+	return delivery, err
 }
 
 func (s *Service) SetRiderPhoto(ctx context.Context, businessID, riderID uuid.UUID, photoURL string) error {
@@ -109,7 +145,11 @@ func (s *Service) Transition(ctx context.Context, businessID, deliveryID uuid.UU
 	if actor == nil || *actor == uuid.Nil {
 		return nil, fmt.Errorf("signed-in actor is required")
 	}
-	return s.repo.Transition(ctx, businessID, deliveryID, *actor, in)
+	delivery, err := s.repo.Transition(ctx, businessID, deliveryID, *actor, in)
+	if err == nil && delivery != nil {
+		s.notifyCustomer(ctx, delivery)
+	}
+	return delivery, err
 }
 func knownStatus(status string) bool {
 	switch status {
@@ -135,12 +175,22 @@ func httpCode(err error) int {
 		return 409
 	case errors.Is(err, errProofKind):
 		return 400
-	case errors.Is(err, errRiderPhotoRequired):
+	// A rider who is not ready for jobs is a failed precondition, not a server
+	// fault, so the store gets the reason instead of a generic 500.
+	case errors.Is(err, errRiderPhotoRequired), errors.Is(err, errRiderNotVerified):
 		return 422
 	case errors.Is(err, errMissingAddress):
 		return 422
-	case errors.Is(err, errIssueReasonRequired):
+	case errors.Is(err, errIssueReasonRequired), errors.Is(err, errNotCashOnDelivery), errors.Is(err, errCashAmountMismatch):
 		return 400
+	case errors.Is(err, errTrackingEmpty), errors.Is(err, errTrackingCoordinates), errors.Is(err, errTrackingAccuracy), errors.Is(err, errTrackingETA):
+		return 400
+	case errors.Is(err, errTrackingInactive):
+		return 409
+	case errors.Is(err, errCashAlreadyRecorded), errors.Is(err, errOrderAlreadyPaid), errors.Is(err, errNoRiderAssigned):
+		return 409
+	case errors.Is(err, errNotYourDelivery):
+		return 403
 	default:
 		msg := strings.ToLower(err.Error())
 		if strings.Contains(msg, "required") || strings.Contains(msg, "unknown delivery status") || strings.Contains(msg, "negative") {

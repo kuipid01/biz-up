@@ -6,12 +6,15 @@ import (
 	tmpl "html/template"
 	"regexp"
 	"strings"
+
+	platformmail "github.com/kuipid01/bizup/internal/platform/email"
 )
 
 // RenderResult is the only thing the rest of the system sends: compiled HTML
 // plus the facts a merchant needs to trust it (used variables, warnings).
 type RenderResult struct {
 	HTML     string   `json:"html"`
+	Text     string   `json:"text"`
 	Used     []string `json:"variables_used"`
 	Warnings []string `json:"warnings"`
 }
@@ -30,7 +33,7 @@ func RenderEmail(emailType string, blocks []Block, data map[string]any, settings
 	for _, variable := range VariablesFor(emailType) {
 		allowed[variable.Path] = true
 	}
-	document := documentHTML(blocks, settings, data)
+	document := documentHTMLFor(emailType, blocks, settings, data)
 	compiled, used, warnings, err := compileVariables(document, allowed)
 	if err != nil {
 		return RenderResult{}, err
@@ -43,7 +46,126 @@ func RenderEmail(emailType string, blocks []Block, data map[string]any, settings
 	if err := template.Execute(&out, data); err != nil {
 		return RenderResult{}, fmt.Errorf("render email: %w", err)
 	}
-	return RenderResult{HTML: out.String(), Used: used, Warnings: warnings}, nil
+	return RenderResult{
+		HTML:     out.String(),
+		Text:     plainTextFor(emailType, blocks, data, settings),
+		Used:     used,
+		Warnings: warnings,
+	}, nil
+}
+
+// plainTextFor builds the plain-text version from the same blocks and data
+// as the HTML version, so links keep their full addresses. Literal blocks
+// are read directly; variable tokens are resolved with the same rules as
+// the subject line.
+func plainTextFor(emailType string, blocks []Block, data map[string]any, settings Settings) string {
+	var lines []string
+	add := func(value string) {
+		value = strings.TrimSpace(value)
+		if value != "" {
+			lines = append(lines, value)
+		}
+	}
+	for _, block := range blocks {
+		switch block.Type {
+		case "heading", "text", "footer":
+			value := propString(block, "text")
+			if block.Type == "footer" {
+				value = propString(block, "address")
+			}
+			add(resolveText(value, data))
+		case "button":
+			label := resolveText(propString(block, "label"), data)
+			href := resolveText(propString(block, "href"), data)
+			if label != "" && platformmail.IsSafeURL(href) {
+				lines = append(lines, label+": "+href)
+			}
+		case "orderItems":
+			for _, item := range listAt(data, "order.items") {
+				line := stringAt(item, "name")
+				if variant := stringAt(item, "variant"); variant != "" {
+					line += " (" + variant + ")"
+				}
+				if total := stringAt(item, "line_total"); total != "" && propBool(block, "show_prices") {
+					line += " - " + total
+				}
+				add(line)
+			}
+		case "orderSummary":
+			for _, row := range summaryRows(data, propBool(block, "show_discount")) {
+				lines = append(lines, row.Label+": "+row.Value)
+			}
+		case "product":
+			add(productLine(productFromBlock(block), data))
+		case "productGrid":
+			for _, item := range productsFromBlock(block) {
+				add(productLine(item, data))
+			}
+		case "discount":
+			if code := strings.TrimSpace(propString(block, "code")); code != "" {
+				lines = append(lines, "Code: "+code)
+			}
+		case "storeDetails":
+			add(resolveText("{{store.name}}", data))
+			add(resolveText("{{store.address}}", data))
+		case "social":
+			if url := strings.TrimSpace(resolveText("{{links.store_url}}", data)); platformmail.IsSafeURL(url) {
+				lines = append(lines, "Store: "+url)
+			}
+		case "image":
+			if alt := strings.TrimSpace(propString(block, "alt")); alt != "" {
+				add(alt)
+			}
+		}
+	}
+	if settings.FooterAddress != "" {
+		add(settings.FooterAddress)
+	}
+	if isMarketingType(emailType) {
+		if url := strings.TrimSpace(resolveText("{{links.unsubscribe_url}}", data)); platformmail.IsSafeURL(url) {
+			lines = append(lines, "Unsubscribe: "+url)
+		}
+	}
+	text := strings.Join(lines, "\n\n")
+	if len(text) > 6000 {
+		text = text[:6000]
+	}
+	return text
+}
+
+// summaryRows returns the order summary rows for the text version.
+func summaryRows(data map[string]any, showDiscount bool) []platformmail.KeyValue {
+	var rows []platformmail.KeyValue
+	if value := stringAt(data, "order.subtotal"); value != "" {
+		rows = append(rows, platformmail.KeyValue{Label: "Subtotal", Value: value})
+	}
+	if showDiscount {
+		if discount := stringAt(data, "order.discount_total"); discount != "" {
+			rows = append(rows, platformmail.KeyValue{Label: "Discount", Value: "-" + discount})
+		}
+	}
+	if fee := stringAt(data, "order.delivery_fee"); fee != "" {
+		rows = append(rows, platformmail.KeyValue{Label: "Delivery", Value: fee})
+	}
+	if total := stringAt(data, "order.total"); total != "" {
+		rows = append(rows, platformmail.KeyValue{Label: "Total", Value: total, Bold: true})
+	}
+	return rows
+}
+
+// productLine renders one product as a text line with its full link.
+func productLine(product platformmail.Product, data map[string]any) string {
+	line := resolveText(product.Name, data)
+	if strings.TrimSpace(product.Note) != "" {
+		line += " (" + resolveText(product.Note, data) + ")"
+	}
+	if strings.TrimSpace(product.Price) != "" {
+		line += " - " + resolveText(product.Price, data)
+	}
+	if url := strings.TrimSpace(resolveText(product.URL, data)); platformmail.IsSafeURL(url) {
+		line += "\n" + url
+	}
+	return line
 }
 
 // VariableError lists every variable problem found in one pass, so the import
@@ -198,176 +320,275 @@ func dedupe(values []string) []string {
 	return out
 }
 
-func documentHTML(blocks []Block, settings Settings, data map[string]any) string {
-	brand := settings.PrimaryColor
-	if strings.TrimSpace(brand) == "" {
-		brand = "#0B7A3B"
-	}
-	var body strings.Builder
+// documentHTMLFor renders with the email type known, so marketing mail can
+// carry the system unsubscribe line.
+func documentHTMLFor(emailType string, blocks []Block, settings Settings, data map[string]any) string {
+	sections := make([]string, 0, len(blocks))
 	for _, block := range blocks {
-		body.WriteString(renderBlock(block, brand, data))
+		sections = append(sections, renderBlock(block, data))
 	}
-	from := html.EscapeString(settings.FromName)
-	address := html.EscapeString(settings.FooterAddress)
-	if strings.TrimSpace(from) == "" {
-		from = "{{store.name}}"
+	footerNote := "You received this email because you placed an order with {{store.name}}."
+	unsubscribe := ""
+	if isMarketingType(emailType) {
+		footerNote = "You received this email from {{store.name}}."
+		unsubscribe = "{{links.unsubscribe_url}}"
 	}
-	if strings.TrimSpace(address) == "" {
-		address = "{{store.address}}"
-	}
-	return `<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="light">
-<title>{{store.name}}</title>
-<style>
-  body { margin:0; padding:0; background:#f4f4f2; }
-  table { border-collapse:collapse; }
-  img { border:0; outline:none; text-decoration:none; }
-  @media only screen and (max-width:620px) {
-    .container { width:100% !important; }
-    .px { padding-left:20px !important; padding-right:20px !important; }
-    .stack { display:block !important; width:100% !important; }
-  }
-</style>
-</head>
-<body style="margin:0;padding:0;background:#f4f4f2;">
-<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f4f4f2;">
-<tr><td align="center" style="padding:24px 12px;">
-<table role="presentation" class="container" width="600" cellpadding="0" cellspacing="0" style="width:600px;max-width:600px;background:#ffffff;border-radius:12px;overflow:hidden;">
-` + body.String() + `
-</table>
-<table role="presentation" width="600" cellpadding="0" cellspacing="0" style="width:600px;max-width:600px;">
-<tr><td style="padding:18px 32px 8px;font-family:Arial,Helvetica,sans-serif;font-size:11px;line-height:1.6;color:#8a8f87;text-align:center;">
-` + from + ` &middot; ` + address + `
-</td></tr>
-<tr><td style="padding:0 32px 24px;font-family:Arial,Helvetica,sans-serif;font-size:11px;line-height:1.6;color:#8a8f87;text-align:center;">
-You received this email because you placed an order with {{store.name}}.
-</td></tr>
-</table>
-</td></tr>
-</table>
-</body>
-</html>`
+	return platformmail.Document(platformmail.DocumentInput{
+		StoreKind:      true,
+		StoreName:      "{{store.name}}",
+		StoreLogoURL:   "{{store.logo_url}}",
+		Title:          "{{store.name}}",
+		Preheader:      preheaderFor(blocks),
+		FooterNote:     footerNote,
+		FooterAddress:  settings.FooterAddress,
+		UnsubscribeURL: unsubscribe,
+		Sections:       sections,
+	})
 }
 
-func renderBlock(block Block, brand string, data map[string]any) string {
+// isMarketingType reports whether an email type carries a system
+// unsubscribe line. Transactional order mail never does.
+func isMarketingType(emailType string) bool {
+	return emailType == "campaign" || emailType == "welcome"
+}
+
+// preheaderFor picks the first non-empty heading or text block as the hidden
+// preview line, capped so the inbox shows a useful snippet.
+func preheaderFor(blocks []Block) string {
+	for _, block := range blocks {
+		if block.Type == "heading" || block.Type == "text" {
+			value := strings.TrimSpace(propString(block, "text"))
+			if value != "" {
+				if len(value) > 140 {
+					value = value[:140]
+				}
+				return value
+			}
+		}
+	}
+	return ""
+}
+
+// renderBlock turns one merchant block into unified email HTML. Text props
+// keep their {{variable}} placeholders so the compiler can resolve them;
+// literal values are escaped here, and html/template escapes resolved
+// values again at execution time.
+func renderBlock(block Block, data map[string]any) string {
 	align := propString(block, "align")
 	if align == "" {
 		align = "left"
 	}
-	cell := func(padding, content string) string {
-		return `<tr><td class="px" style="padding:` + padding + ` 32px;font-family:Arial,Helvetica,sans-serif;">` + content + `</td></tr>` + "\n"
-	}
 	switch block.Type {
 	case "logo":
-		width := propInt(block, "width", 140)
-		return cell("28px", `{{#if store.logo_url}}<img src="{{store.logo_url}}" width="`+fmt.Sprint(width)+`" alt="{{store.name}}" style="display:block;border:0;max-width:100%;height:auto;"><br>{{/if}}<span style="font-family:Arial,Helvetica,sans-serif;font-size:15px;font-weight:700;color:#111510;">{{store.name}}</span>`)
+		return platformmail.LogoBlock("{{store.logo_url}}", "{{store.name}}")
 	case "heading":
-		size := propInt(block, "size", 24)
-		return cell("20px", `<h1 style="margin:0;font-family:Arial,Helvetica,sans-serif;font-size:`+fmt.Sprint(size)+`px;line-height:1.3;font-weight:700;color:#111510;text-align:`+align+`;">`+html.EscapeString(propString(block, "text"))+`</h1>`)
+		return headingBlock(propString(block, "text"), propInt(block, "size", 24), align)
 	case "text":
-		return cell("10px", `<p style="margin:0;font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1.7;color:#4a5049;text-align:`+align+`;">`+escapeParagraph(propString(block, "text"))+`</p>`)
+		return textBlock(propString(block, "text"), align)
 	case "image":
-		src := html.EscapeString(propString(block, "src"))
-		alt := html.EscapeString(propString(block, "alt"))
-		return cell("12px", `<img src="`+src+`" alt="`+alt+`" style="display:block;width:100%;max-width:536px;height:auto;border-radius:8px;">`)
+		return platformmail.Image(propString(block, "src"), propString(block, "alt"))
 	case "button":
-		label := html.EscapeString(propString(block, "label"))
-		href := html.EscapeString(propString(block, "href"))
-		return cell("16px", `<table role="presentation" cellpadding="0" cellspacing="0" style="margin:0 auto;"><tr><td align="center" bgcolor="`+brand+`" style="border-radius:8px;"><a href="`+href+`" style="display:inline-block;padding:13px 26px;font-family:Arial,Helvetica,sans-serif;font-size:14px;font-weight:700;color:#ffffff;text-decoration:none;border-radius:8px;">`+label+`</a></td></tr></table>`)
+		return platformmail.Button(propString(block, "label"), propString(block, "href"), align)
 	case "divider":
-		return cell("14px", `<table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr><td style="border-top:1px solid #e6e7e3;font-size:0;line-height:0;">&nbsp;</td></tr></table>`)
+		return platformmail.Divider()
 	case "spacer":
-		height := propInt(block, "height", 24)
-		return `<tr><td style="height:` + fmt.Sprint(height) + `px;line-height:` + fmt.Sprint(height) + `px;font-size:0;">&nbsp;</td></tr>` + "\n"
+		return platformmail.Spacer(propInt(block, "height", 24))
 	case "orderItems":
-		return cell("8px", orderItemsTable(data, propBool(block, "show_prices")))
+		return orderItemsSection(data, propBool(block, "show_prices"))
 	case "orderSummary":
-		return cell("8px", orderSummaryTable(data, propBool(block, "show_discount")))
+		return orderSummarySection(data, propBool(block, "show_discount"))
+	case "product":
+		return platformmail.ProductRow(productFromBlock(block))
+	case "productGrid":
+		return platformmail.ProductGrid(productsFromBlock(block))
+	case "discount":
+		return platformmail.DiscountCode(propString(block, "code"), propString(block, "note"))
+	case "storeDetails":
+		return platformmail.StoreDetails("{{store.name}}", "{{store.address}}", "{{store.website}}", "{{store.support_email}}")
 	case "social":
-		return cell("12px", socialRow(data))
+		return platformmail.Social([]platformmail.SocialLink{
+			{Label: "Visit {{store.name}}", URL: "{{links.store_url}}"},
+		})
 	case "footer":
 		address := propString(block, "address")
 		if strings.TrimSpace(address) == "" {
 			address = "{{store.address}}"
 		}
-		return cell("18px", `<p style="margin:0;font-family:Arial,Helvetica,sans-serif;font-size:11px;line-height:1.7;color:#8a8f87;text-align:center;">`+escapeParagraph(address)+`</p>`)
+		return platformmail.Paragraph(address, "center")
 	case "html":
 		// Stored HTML is sanitised on save; sanitise once more at render so a
-		// legacy row can never inject markup.
+		// legacy row can never inject markup. Imported templates only.
 		clean := Sanitize(propString(block, "html"))
-		return cell("12px", clean.HTML)
+		return cellHTML("12px", clean.HTML)
 	}
 	return ""
 }
 
-func escapeParagraph(value string) string {
-	escaped := html.EscapeString(value)
-	escaped = strings.ReplaceAll(escaped, "\r\n", "\n")
-	return strings.ReplaceAll(escaped, "\n", "<br>")
+// textBlock renders a text block, keeping variable placeholders intact for
+// the compiler. The shared Paragraph component escapes its input, so a
+// placeholder would be escaped too; this block keeps the placeholder form
+// and escapes only the literal parts around it.
+func textBlock(text, align string) string {
+	t2 := platformmail.LightTokens()
+	a := "left"
+	switch strings.ToLower(strings.TrimSpace(align)) {
+	case "center":
+		a = "center"
+	case "right":
+		a = "right"
+	}
+	body := escapeParagraphKeepingTokens(text)
+	return cellHTML("10px", `<p class="em-inksoft" style="margin:0;font-family:`+platformmail.FontStack+`;font-size:14px;line-height:20px;color:`+t2.InkSoft+`;text-align:`+a+`;">`+body+`</p>`)
 }
 
-func orderItemsTable(data map[string]any, showPrices bool) string {
+// headingBlock renders a heading, keeping variable placeholders intact.
+func headingBlock(text string, size int, align string) string {
+	t2 := platformmail.LightTokens()
+	if size <= 0 || size > 24 {
+		size = 24
+	}
+	lineHeight := "32px"
+	if size < 24 {
+		size = 16
+		lineHeight = "24px"
+	}
+	a := "left"
+	switch strings.ToLower(strings.TrimSpace(align)) {
+	case "center":
+		a = "center"
+	case "right":
+		a = "right"
+	}
+	return cellHTML("18px", `<h1 class="em-ink" style="margin:0;font-family:`+platformmail.FontStack+`;font-size:`+fmt.Sprint(size)+`px;line-height:`+lineHeight+`;font-weight:600;letter-spacing:-0.01em;color:`+t2.Ink+`;text-align:`+a+`;">`+escapeParagraphKeepingTokens(text)+`</h1>`)
+}
+
+// escd escapes one literal text run.
+func escd(value string) string { return html.EscapeString(value) }
+
+// escapeParagraphKeepingTokens escapes literal text but leaves {{...}} and
+// {{#if}}...{{/if}} token syntax untouched for the variable compiler.
+func escapeParagraphKeepingTokens(text string) string {
+	var out strings.Builder
+	rest := text
+	for {
+		start := strings.Index(rest, "{{")
+		if start < 0 {
+			out.WriteString(escd(rest))
+			break
+		}
+		out.WriteString(escd(rest[:start]))
+		end := strings.Index(rest[start:], "}}")
+		if end < 0 {
+			out.WriteString(escd(rest[start:]))
+			break
+		}
+		end += start + 2
+		out.WriteString(rest[start:end])
+		rest = rest[end:]
+	}
+	return strings.ReplaceAll(out.String(), "\n", "<br>")
+}
+
+// cellHTML wraps content in one padded card row, matching the shared
+// component padding.
+func cellHTML(topPadding, content string) string {
+	return `<tr><td class="px" style="padding:` + topPadding + ` 32px;font-family:` + platformmail.FontStack + `;">` + content + `</td></tr>` + "\n"
+}
+
+// productFromBlock reads one product block into a shared product row.
+func productFromBlock(block Block) platformmail.Product {
+	return platformmail.Product{
+		Name: propString(block, "name"), Note: propString(block, "note"),
+		Price: propString(block, "price"), Image: propString(block, "image"),
+		URL: propString(block, "href"),
+	}
+}
+
+// productsFromBlock reads the items list of a product grid block.
+func productsFromBlock(block Block) []platformmail.Product {
+	raw, ok := block.Props["items"].([]any)
+	if !ok {
+		if list, ok2 := block.Props["items"].([]map[string]any); ok2 {
+			_ = list
+		}
+		return sampleProducts()
+	}
+	var out []platformmail.Product
+	for _, entry := range raw {
+		item, ok := entry.(map[string]any)
+		if !ok {
+			continue
+		}
+		out = append(out, platformmail.Product{
+			Name: stringValue(item, "name"), Note: stringValue(item, "note"),
+			Price: stringValue(item, "price"), Image: stringValue(item, "image"),
+			URL: stringValue(item, "href"),
+		})
+	}
+	if len(out) == 0 {
+		return sampleProducts()
+	}
+	return out
+}
+
+// sampleProducts are the editor preview products for a new grid block.
+func sampleProducts() []platformmail.Product {
+	return []platformmail.Product{
+		{Name: "Silk Aso-Oke Set", Note: "Indigo / Medium", Price: "NGN 38,500"},
+		{Name: "Beaded Clutch", Note: "Gold", Price: "NGN 10,000"},
+	}
+}
+
+// stringValue reads a string field from a decoded block item.
+func stringValue(item map[string]any, key string) string {
+	if value, ok := item[key].(string); ok {
+		return value
+	}
+	return ""
+}
+
+func orderItemsSection(data map[string]any, showPrices bool) string {
 	items := listAt(data, "order.items")
 	if len(items) == 0 {
 		return ""
 	}
-	var rows strings.Builder
-	rows.WriteString(`<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border:1px solid #ecece8;border-radius:8px;">`)
+	var sections []string
 	for _, item := range items {
-		name := html.EscapeString(stringAt(item, "name"))
-		variant := html.EscapeString(stringAt(item, "variant"))
-		quantity := intAt(item, "quantity", 1)
-		price := html.EscapeString(stringAt(item, "line_total"))
-		rows.WriteString(`<tr><td style="padding:12px 14px;font-family:Arial,Helvetica,sans-serif;font-size:13px;color:#111510;border-bottom:1px solid #f1f1ee;">` + name)
-		if variant != "" {
-			rows.WriteString(`<br><span style="font-size:11px;color:#8a8f87;">` + variant + `</span>`)
-		}
-		rows.WriteString(`</td><td align="right" style="padding:12px 14px;font-family:Arial,Helvetica,sans-serif;font-size:13px;color:#4a5049;border-bottom:1px solid #f1f1ee;white-space:nowrap;">`)
-		if showPrices && price != "" {
-			rows.WriteString(price)
+		name := stringAt(item, "name")
+		note := stringAt(item, "variant")
+		price := ""
+		if showPrices {
+			price = stringAt(item, "line_total")
 		} else {
-			rows.WriteString("&times; " + fmt.Sprint(quantity))
+			price = fmt.Sprintf("x %d", intAt(item, "quantity", 1))
 		}
-		rows.WriteString(`</td></tr>`)
+		sections = append(sections, platformmail.ProductRow(platformmail.Product{
+			Name: name, Note: note, Price: price, Image: stringAt(item, "image_url"),
+		}))
 	}
-	rows.WriteString(`</table>`)
-	return rows.String()
+	return strings.Join(sections, "")
 }
 
-func orderSummaryTable(data map[string]any, showDiscount bool) string {
-	total := html.EscapeString(stringAt(data, "order.total"))
+// orderSummarySection renders subtotal, discount, delivery and total rows.
+func orderSummarySection(data map[string]any, showDiscount bool) string {
+	total := stringAt(data, "order.total")
 	if total == "" {
 		return ""
 	}
-	row := func(label, value string, strong bool) string {
-		style := "font-size:13px;color:#4a5049;"
-		if strong {
-			style = "font-size:15px;font-weight:700;color:#111510;"
-		}
-		return `<tr><td style="padding:5px 0;font-family:Arial,Helvetica,sans-serif;` + style + `">` + label + `</td><td align="right" style="padding:5px 0;font-family:Arial,Helvetica,sans-serif;` + style + `">` + html.EscapeString(value) + `</td></tr>`
+	rows := []platformmail.KeyValue{}
+	if value := stringAt(data, "order.subtotal"); value != "" {
+		rows = append(rows, platformmail.KeyValue{Label: "Subtotal", Value: value})
 	}
-	var rows strings.Builder
-	rows.WriteString(row("Subtotal", stringAt(data, "order.subtotal"), false))
 	if showDiscount {
-		if discount := stringAt(data, "order.discount_total"); discount != "" && discount != "₦0.00" {
-			rows.WriteString(row("Discount", "-"+discount, false))
+		if discount := stringAt(data, "order.discount_total"); discount != "" && discount != "NGN 0" && discount != "\u20a60.00" && discount != "₦0.00" {
+			rows = append(rows, platformmail.KeyValue{Label: "Discount", Value: "-" + discount})
 		}
 	}
 	if fee := stringAt(data, "order.delivery_fee"); fee != "" {
-		rows.WriteString(row("Delivery", fee, false))
+		rows = append(rows, platformmail.KeyValue{Label: "Delivery", Value: fee})
 	}
-	rows.WriteString(row("Total", total, true))
-	return `<table role="presentation" width="100%" cellpadding="0" cellspacing="0">` + rows.String() + `</table>`
-}
-
-func socialRow(data map[string]any) string {
-	return `<p style="margin:0;font-family:Arial,Helvetica,sans-serif;font-size:12px;color:#8a8f87;text-align:center;">` +
-		`<a href="{{links.store_url}}" style="color:#0B7A3B;text-decoration:none;">Visit {{store.name}}</a>` +
-		`</p>`
+	rows = append(rows, platformmail.KeyValue{Label: "Total", Value: total, Bold: true})
+	return platformmail.KeyValueTable(rows)
 }
 
 func stringAt(data map[string]any, path string) string {

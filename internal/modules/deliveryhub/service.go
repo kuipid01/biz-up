@@ -128,12 +128,13 @@ func (s *Service) hubFromSettings(settings *Settings, businessName, currency str
 		FallbackMethod: settings.FallbackMethod,
 		RoadFactor:     settings.RoadFactor,
 		Limits: LimitsView{
-			MaxDistanceKM: settings.MaxDistanceKM,
-			MaxFeeMinor:   settings.MaxFeeMinor,
-			FreeOverMinor: settings.FreeOverMinor,
-			MinOrderMinor: settings.MinOrderMinor,
-			RoundToMinor:  settings.RoundToMinor,
-			NearMissKM:    settings.NearMissKM,
+			MaxDistanceKM:  settings.MaxDistanceKM,
+			MaxFeeMinor:    settings.MaxFeeMinor,
+			FreeOverMinor:  settings.FreeOverMinor,
+			MinOrderMinor:  settings.MinOrderMinor,
+			RoundToMinor:   settings.RoundToMinor,
+			NearMissKM:     settings.NearMissKM,
+			AssignmentRule: settings.AssignmentRule,
 		},
 		Flat:         flat,
 		PerKM:        perKM,
@@ -370,6 +371,17 @@ func (s *Service) UpdateSetup(ctx context.Context, businessID uuid.UUID, input U
 			return nil, apperrors.Invalid(fmt.Errorf("near-miss distance cannot be negative"))
 		}
 		updates["near_miss_km"] = *input.NearMissKM
+	}
+	// The assignment rule only changes which rider is picked; it never changes
+	// a price, so it saves with the other delivery settings.
+	if input.AssignmentRule != nil {
+		rule := strings.ToLower(strings.TrimSpace(*input.AssignmentRule))
+		switch rule {
+		case "round_robin", "nearest", "broadcast":
+			updates["assignment_rule"] = rule
+		default:
+			return nil, apperrors.Invalid(fmt.Errorf("assignment rule must be round_robin, nearest or broadcast"))
+		}
 	}
 	for key, value := range map[string]*int64{
 		"max_fee_minor":   input.MaxFeeMinor,

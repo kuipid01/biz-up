@@ -29,6 +29,11 @@ const (
 
 type InboundHook func(ctx context.Context, msg *NormalizedInboundMessage) error
 
+// StatusHook receives every provider delivery receipt (sent, delivered, read or
+// failed) with the provider message id. It lets other modules, such as rider
+// pings, follow the message they sent.
+type StatusHook func(ctx context.Context, providerMessageID, status, failure string) error
+
 // DeliveryUsageHook is called once a provider confirms an outbound message was
 // delivered. Billing decides whether that delivery is billable.
 type DeliveryUsageHook func(ctx context.Context, delivery *models.ChannelMessageDelivery, occurredAt time.Time) error
@@ -58,6 +63,7 @@ type Service struct {
 	twilioClient               *twilio.Client
 	metaClient                 *meta.Client
 	inboundHook                InboundHook
+	statusHook                 StatusHook
 	deliveryUsageHook          DeliveryUsageHook
 	managedTwilioAccountSID    string
 	managedTwilioAuthToken     string
@@ -106,6 +112,11 @@ func (s *Service) SetDeliveryUsageHook(hook DeliveryUsageHook) { s.deliveryUsage
 
 func (s *Service) SetInboundHook(hook InboundHook) {
 	s.inboundHook = hook
+}
+
+// SetStatusHook installs the receipt listener used by rider pings.
+func (s *Service) SetStatusHook(hook StatusHook) {
+	s.statusHook = hook
 }
 
 func (s *Service) SetEncryptor(enc crypto.Encryptor) {

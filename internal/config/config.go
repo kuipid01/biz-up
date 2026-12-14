@@ -100,7 +100,21 @@ type Config struct {
 	MetaWhatsAppBusinessID     string `json:"-"`
 	MetaEmbeddedSignupConfigID string `json:"-"`
 	MetaWhatsAppDisplayName    string `json:"-"`
-	PublicAPIBaseURL           string `json:"-"`
+	// Termii places automated voice calls to riders (ping channel "call").
+	TermiiAPIKey  string `json:"-"`
+	TermiiBaseURL string `json:"-"`
+	// TermiiVoicePriceMinor is the store-wallet debit for one call, in kobo.
+	// Zero means the platform absorbs the cost.
+	TermiiVoicePriceMinor int64  `json:"-"`
+	PublicAPIBaseURL      string `json:"-"`
+	// PublicWebURL is the public web address used in email links and for the
+	// Biztika logo images. It defaults to the first CORS origin in dev.
+	PublicWebURL string `json:"-"`
+	// EmailLogoURL and EmailLogoDarkURL are the absolute https addresses of
+	// the Biztika logo images in every email. They may point at Cloudinary
+	// or at files served from the web app; empty means a text fallback.
+	EmailLogoURL     string `json:"-"`
+	EmailLogoDarkURL string `json:"-"`
 	// PlatformAdminEmails bootstraps internal billing/pricing administrators.
 	PlatformAdminEmails []string `json:"-"`
 	DatabaseConfig      DbConfig `json:"database_config"`
@@ -232,7 +246,13 @@ func Load() (*Config, error) {
 		MetaWhatsAppBusinessID:     strings.TrimSpace(os.Getenv("META_WHATSAPP_BUSINESS_ID")),
 		MetaEmbeddedSignupConfigID: strings.TrimSpace(os.Getenv("META_EMBEDDED_SIGNUP_CONFIG_ID")),
 		MetaWhatsAppDisplayName:    strings.TrimSpace(os.Getenv("META_WHATSAPP_DISPLAY_NAME")),
+		TermiiAPIKey:               strings.TrimSpace(os.Getenv("TERMII_API_KEY")),
+		TermiiBaseURL:              GetEnv(strings.TrimSpace(os.Getenv("TERMII_BASE_URL")), "https://api.ng.termii.com"),
+		TermiiVoicePriceMinor:      termiiVoicePrice(),
 		PublicAPIBaseURL:           strings.TrimRight(strings.TrimSpace(os.Getenv("PUBLIC_API_BASE_URL")), "/"),
+		PublicWebURL:               publicWebURL(os.Getenv("PUBLIC_WEB_URL"), corsOrigins),
+		EmailLogoURL:               strings.TrimSpace(os.Getenv("EMAIL_LOGO_URL")),
+		EmailLogoDarkURL:           strings.TrimSpace(os.Getenv("EMAIL_LOGO_DARK_URL")),
 		PlatformAdminEmails:        splitList(os.Getenv("PLATFORM_ADMIN_EMAILS")),
 		DatabaseConfig: DbConfig{
 			Host:     GetEnv(os.Getenv("DB_HOST"), "localhost"),
@@ -424,6 +444,20 @@ func subscriptionCallbackURL(explicit, walletCallback string) string {
 	return parsed.String()
 }
 
+// termiiVoicePrice reads the wallet price of one automated call. Blank or
+// invalid values mean the platform absorbs the cost (0).
+func termiiVoicePrice() int64 {
+	value := strings.TrimSpace(os.Getenv("TERMII_VOICE_PRICE_MINOR"))
+	if value == "" {
+		return 0
+	}
+	parsed, err := strconv.ParseInt(value, 10, 64)
+	if err != nil || parsed < 0 {
+		return 0
+	}
+	return parsed
+}
+
 func GetEnv(value, defaultValue string) string {
 	if value != "" {
 		return value
@@ -483,6 +517,19 @@ func parseCORSOrigins(value string) ([]string, error) {
 		origins = append(origins, origin)
 	}
 	return origins, nil
+}
+
+// publicWebURL returns the explicit PUBLIC_WEB_URL when set, otherwise the
+// first CORS origin. It is only a fallback default for development; a
+// production deployment should set PUBLIC_WEB_URL.
+func publicWebURL(explicit string, corsOrigins []string) string {
+	if value := strings.TrimRight(strings.TrimSpace(explicit), "/"); value != "" {
+		return value
+	}
+	if len(corsOrigins) > 0 {
+		return strings.TrimRight(corsOrigins[0], "/")
+	}
+	return ""
 }
 
 // parseDuration reads a Go duration ("24h", "15m") and falls back when blank

@@ -30,6 +30,7 @@ type joinedDelivery struct {
 	RiderVehicleType        string     `gorm:"column:rider_vehicle_type"`
 	RiderVehiclePlate       string     `gorm:"column:rider_vehicle_plate"`
 	RiderVehicleDescription string     `gorm:"column:rider_vehicle_description"`
+	CODAmountMinor          int64      `gorm:"column:cod_amount_minor"`
 }
 
 const deliverySelect = `order_deliveries.*, orders.order_number, orders.total AS order_total, orders.currency, orders.conversation_id,
@@ -37,7 +38,8 @@ COALESCE(NULLIF(trim(customers.first_name || ' ' || customers.last_name), ''), '
 COALESCE(customers.phone, '') AS customer_phone, COALESCE(automation_riders.name, '') AS rider_name,
 COALESCE(automation_riders.phone, '') AS rider_phone, COALESCE(automation_riders.photo_url, '') AS rider_photo_url,
 COALESCE(automation_riders.vehicle_type, '') AS rider_vehicle_type, COALESCE(automation_riders.vehicle_plate, '') AS rider_vehicle_plate,
-COALESCE(automation_riders.vehicle_description, '') AS rider_vehicle_description`
+COALESCE(automation_riders.vehicle_description, '') AS rider_vehicle_description,
+CASE WHEN orders.payment_method = 'cod' AND orders.payment_status = 'pending' THEN orders.total ELSE 0 END AS cod_amount_minor`
 const deliveryJoins = `JOIN orders ON orders.id = order_deliveries.order_id
 LEFT JOIN customers ON customers.id = orders.customer_id
 LEFT JOIN automation_riders ON automation_riders.id = order_deliveries.rider_id`
@@ -98,6 +100,7 @@ func attachView(d *Delivery, row joinedDelivery) {
 	d.ConversationID = row.ConversationID
 	d.RiderPhotoURL, d.RiderVehicleType = row.RiderPhotoURL, row.RiderVehicleType
 	d.RiderVehiclePlate, d.RiderVehicleDescription = row.RiderVehiclePlate, row.RiderVehicleDescription
+	d.CODAmountMinor = row.CODAmountMinor
 }
 
 func (r *Repository) Get(ctx context.Context, businessID, deliveryID uuid.UUID) (*Delivery, error) {
@@ -205,39 +208,58 @@ func (r *Repository) Candidates(ctx context.Context, businessID uuid.UUID, limit
 	return out, total, nil
 }
 
-func (r *Repository) Riders(ctx context.Context, businessID uuid.UUID) ([]RiderView, error) {
-	type row struct {
-		ID                 uuid.UUID `json:"id"`
-		Name               string    `json:"name"`
-		Phone              string    `json:"phone"`
-		Email              string    `json:"email"`
-		PhotoURL           string    `json:"photo_url"`
-		VehicleType        string    `json:"vehicle_type"`
-		VehiclePlate       string    `json:"vehicle_plate"`
-		VehicleDescription string    `json:"vehicle_description"`
-		IsActive           bool      `json:"is_active"`
-		IsAvailable        bool      `json:"is_available"`
-		FeeMinor           int64     `json:"fee_minor"`
-		ZoneIDs            []string  `gorm:"serializer:json" json:"zone_ids"`
-		Zones              []string  `gorm:"serializer:json" json:"zones"`
-		ActiveDeliveries   int64     `json:"active_deliveries"`
-	}
-	var rows []row
-	err := r.db.WithContext(ctx).Table("automation_riders").Select(`automation_riders.id, automation_riders.name, automation_riders.phone, automation_riders.email, automation_riders.photo_url, automation_riders.vehicle_type, automation_riders.vehicle_plate, automation_riders.vehicle_description, automation_riders.is_active, automation_riders.is_available, automation_riders.fee_minor, automation_riders.zone_ids, automation_riders.zones, COUNT(order_deliveries.id) FILTER (WHERE order_deliveries.status IN ('assigned','accepted','arrived','picked_up','in_transit')) AS active_deliveries`).Joins("LEFT JOIN order_deliveries ON order_deliveries.rider_id = automation_riders.id AND order_deliveries.business_id = automation_riders.business_id").Where("automation_riders.business_id = ? AND automation_riders.deleted_at IS NULL", businessID).Group("automation_riders.id").Order("automation_riders.created_at ASC").Scan(&rows).Error
+// riderListRow is one rider record plus the number of jobs in progress.
+type riderListRow struct {
+	ID                 uuid.UUID  `json:"id"`
+	Name               string     `json:"name"`
+	Phone              string     `json:"phone"`
+	Email              string     `json:"email"`
+	PhotoURL           string     `json:"photo_url"`
+	VehicleType        string     `json:"vehicle_type"`
+	VehiclePlate       string     `json:"vehicle_plate"`
+	VehicleDescription string     `json:"vehicle_description"`
+	IsActive           bool       `json:"is_active"`
+	IsAvailable        bool       `json:"is_available"`
+	FeeMinor           int64      `json:"fee_minor"`
+	VerifiedAt         *time.Time `json:"verified_at"`
+	VerificationSentAt *time.Time `json:"verification_sent_at"`
+	PayoutRule         string     `json:"payout_rule"`
+	PayoutFlatMinor    int64      `json:"payout_flat_minor"`
+	PayoutPerKMMinor   int64      `json:"payout_per_km_minor"`
+	ZoneIDs            []string   `gorm:"serializer:json" json:"zone_ids"`
+	Zones              []string   `gorm:"serializer:json" json:"zones"`
+	ActiveDeliveries   int64      `json:"active_deliveries"`
+	OwedMinor          int64      `json:"owed_minor"`
+}
+
+// riderViewSelect is the column list shared by the rider list and one rider, so
+// both always report the same fields.
+const riderViewSelect = `automation_riders.id, automation_riders.name, automation_riders.phone, automation_riders.email, automation_riders.photo_url, automation_riders.vehicle_type, automation_riders.vehicle_plate, automation_riders.vehicle_description, automation_riders.is_active, automation_riders.is_available, automation_riders.fee_minor, automation_riders.verified_at, automation_riders.verification_sent_at, automation_riders.payout_rule, automation_riders.payout_flat_minor, automation_riders.payout_per_km_minor, automation_riders.zone_ids, automation_riders.zones, COUNT(order_deliveries.id) FILTER (WHERE order_deliveries.status IN ('assigned','accepted','arrived','picked_up','in_transit')) AS active_deliveries, COALESCE(SUM(order_deliveries.rider_payout_minor) FILTER (WHERE order_deliveries.status = 'delivered'), 0) AS owed_minor`
+
+// riderViewJoin loads the live delivery count for each rider.
+const riderViewJoin = "LEFT JOIN order_deliveries ON order_deliveries.rider_id = automation_riders.id AND order_deliveries.business_id = automation_riders.business_id"
+
+// riderViews maps rider rows to the view the screen reads. A rider without a
+// photo is offline, because the customer confirms the rider by that photo.
+func riderViews(rows []riderListRow) []RiderView {
 	out := make([]RiderView, len(rows))
 	for i, v := range rows {
 		availability := "offline"
-		if strings.TrimSpace(v.PhotoURL) == "" {
-			availability = "offline"
-		} else if v.IsActive && v.IsAvailable && v.ActiveDeliveries == 0 {
+		if strings.TrimSpace(v.PhotoURL) != "" && v.IsActive && v.IsAvailable && v.ActiveDeliveries == 0 {
 			availability = "available"
 		}
 		if strings.TrimSpace(v.PhotoURL) != "" && v.IsActive && v.ActiveDeliveries > 0 {
 			availability = "delivering"
 		}
-		out[i] = RiderView{ID: v.ID, Name: v.Name, Phone: v.Phone, Email: v.Email, PhotoURL: v.PhotoURL, VehicleType: v.VehicleType, VehiclePlate: v.VehiclePlate, VehicleDescription: v.VehicleDescription, IsActive: v.IsActive, IsAvailable: v.IsAvailable, Availability: availability, FeeMinor: v.FeeMinor, ZoneIDs: v.ZoneIDs, Zones: v.Zones, ActiveDeliveries: v.ActiveDeliveries}
+		out[i] = RiderView{ID: v.ID, Name: v.Name, Phone: v.Phone, Email: v.Email, PhotoURL: v.PhotoURL, VehicleType: v.VehicleType, VehiclePlate: v.VehiclePlate, VehicleDescription: v.VehicleDescription, IsActive: v.IsActive, IsAvailable: v.IsAvailable, Availability: availability, FeeMinor: v.FeeMinor, VerifiedAt: v.VerifiedAt, VerificationSentAt: v.VerificationSentAt, PayoutRule: v.PayoutRule, PayoutFlatMinor: v.PayoutFlatMinor, PayoutPerKMMinor: v.PayoutPerKMMinor, ZoneIDs: v.ZoneIDs, Zones: v.Zones, ActiveDeliveries: v.ActiveDeliveries, OwedMinor: v.OwedMinor}
 	}
-	return out, err
+	return out
+}
+
+func (r *Repository) Riders(ctx context.Context, businessID uuid.UUID) ([]RiderView, error) {
+	var rows []riderListRow
+	err := r.db.WithContext(ctx).Table("automation_riders").Select(riderViewSelect).Joins(riderViewJoin).Where("automation_riders.business_id = ? AND automation_riders.deleted_at IS NULL", businessID).Group("automation_riders.id").Order("automation_riders.created_at ASC").Scan(&rows).Error
+	return riderViews(rows), err
 }
 
 type RiderView struct {
@@ -253,9 +275,18 @@ type RiderView struct {
 	IsAvailable        bool      `json:"is_available"`
 	Availability       string    `json:"availability"`
 	FeeMinor           int64     `json:"fee_minor"`
-	ZoneIDs            []string  `json:"zone_ids"`
-	Zones              []string  `json:"zones"`
-	ActiveDeliveries   int64     `json:"active_deliveries"`
+	// VerifiedAt is the opt-in tap. A rider without it is not eligible for jobs.
+	VerifiedAt         *time.Time `json:"verified_at"`
+	VerificationSentAt *time.Time `json:"verification_sent_at"`
+	PayoutRule         string     `json:"payout_rule"`
+	PayoutFlatMinor    int64      `json:"payout_flat_minor"`
+	PayoutPerKMMinor   int64      `json:"payout_per_km_minor"`
+	ZoneIDs            []string   `json:"zone_ids"`
+	Zones              []string   `json:"zones"`
+	ActiveDeliveries   int64      `json:"active_deliveries"`
+	// OwedMinor is the payout of this rider's delivered jobs. The store has no
+	// settlement record yet, so every delivered job is still owed.
+	OwedMinor int64 `json:"owed_minor"`
 }
 
 func (r *Repository) Overview(ctx context.Context, businessID uuid.UUID, now time.Time) (Overview, error) {
@@ -325,6 +356,13 @@ var errProofKind = errors.New("proof must be pickup or delivery")
 var errProofInactive = errors.New("proof can only be added to an active delivery")
 var errProofRequired = errors.New("a proof photo is required")
 var errRiderPhotoRequired = errors.New("add a rider photo before assigning this rider")
+var errRiderNotVerified = errors.New("this rider must accept the WhatsApp invite before taking jobs")
+var errNoRiderAssigned = errors.New("assign a rider before recording cash")
+var errNotYourDelivery = errors.New("this delivery is not assigned to you")
+var errNotCashOnDelivery = errors.New("this order is not cash on delivery, so there is no cash to collect")
+var errCashAlreadyRecorded = errors.New("cash is already recorded for this delivery")
+var errCashAmountMismatch = errors.New("the cash amount must match the order total")
+var errOrderAlreadyPaid = errors.New("this order is already paid")
 
 func (r *Repository) Assign(ctx context.Context, businessID, deliveryID, riderID, actor uuid.UUID, note string) (*Delivery, error) {
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
@@ -333,11 +371,15 @@ func (r *Repository) Assign(ctx context.Context, businessID, deliveryID, riderID
 			return err
 		}
 		var rider struct {
-			ID          uuid.UUID
-			BusinessID  uuid.UUID
-			IsActive    bool
-			IsAvailable bool
-			PhotoURL    string
+			ID               uuid.UUID
+			BusinessID       uuid.UUID
+			IsActive         bool
+			IsAvailable      bool
+			PhotoURL         string
+			VerifiedAt       *time.Time
+			PayoutRule       string `gorm:"column:payout_rule"`
+			PayoutFlatMinor  int64  `gorm:"column:payout_flat_minor"`
+			PayoutPerKMMinor int64  `gorm:"column:payout_per_km_minor"`
 		}
 		if err := tx.Table("automation_riders").Clauses(clause.Locking{Strength: "UPDATE"}).Where("id=? AND business_id=? AND deleted_at IS NULL", riderID, businessID).Take(&rider).Error; err != nil {
 			return err
@@ -347,6 +389,9 @@ func (r *Repository) Assign(ctx context.Context, businessID, deliveryID, riderID
 		}
 		if strings.TrimSpace(rider.PhotoURL) == "" {
 			return errRiderPhotoRequired
+		}
+		if rider.VerifiedAt == nil {
+			return errRiderNotVerified
 		}
 		var active int64
 		if err := tx.Model(&Delivery{}).Where("business_id=? AND rider_id=? AND status IN ? AND id<>?", businessID, riderID, []string{StatusAssigned, StatusAccepted, StatusArrived, StatusPickedUp, StatusInTransit}, deliveryID).Count(&active).Error; err != nil {
@@ -371,7 +416,13 @@ func (r *Repository) Assign(ctx context.Context, businessID, deliveryID, riderID
 		}
 		d.IssueReason = ""
 		d.IssueNote = ""
-		if err := tx.Model(&Delivery{}).Where("id=? AND business_id=?", d.ID, businessID).Updates(map[string]any{"rider_id": riderID, "status": d.Status, "assigned_by": actor, "assigned_at": d.AssignedAt, "issue_reason": "", "issue_note": "", "updated_at": now}).Error; err != nil {
+		// Record what this job pays the rider, so the store can see what it owes.
+		payout := RiderPayout(rider.PayoutRule, rider.PayoutFlatMinor, rider.PayoutPerKMMinor, d.DistanceKM)
+		if err := tx.Model(&Delivery{}).Where("id=? AND business_id=?", d.ID, businessID).Updates(map[string]any{"rider_id": riderID, "status": d.Status, "assigned_by": actor, "assigned_at": d.AssignedAt, "issue_reason": "", "issue_note": "", "rider_payout_minor": payout, "rider_payout_rule": rider.PayoutRule, "updated_at": now}).Error; err != nil {
+			return err
+		}
+		// Remember when this rider last took a job, so round robin stays fair.
+		if err := tx.Table("automation_riders").Where("id=? AND business_id=?", riderID, businessID).Update("last_assigned_at", now).Error; err != nil {
 			return err
 		}
 		return tx.Create(&DeliveryEvent{DeliveryID: d.ID, BusinessID: businessID, PreviousStatus: prev, NewStatus: StatusAssigned, EventType: "assignment", ActorType: "merchant", ActorID: &actor, RiderID: &riderID, Note: note}).Error

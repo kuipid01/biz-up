@@ -11,10 +11,15 @@ import (
 func RegisterRoutes(router fiber.Router, h *Handler) {
 	g := router.Group("/deliveries")
 	g.Get("/overview", h.Overview)
+	// Rider management lives here: list, create, edit, invite, access link,
+	// photo and delete all use this module and one table.
 	g.Get("/riders", h.Riders)
+	g.Post("/riders", h.CreateRider)
+	g.Patch("/riders/:riderID", h.UpdateRider)
 	g.Post("/riders/:riderID/access-link", h.RiderAccessLink)
 	g.Delete("/riders/:riderID/access-link", h.RevokeRiderAccess)
 	g.Post("/riders/:riderID/photo", h.UploadRiderPhoto)
+	g.Post("/riders/:riderID/invite", h.SendRiderInvite)
 	// The only rider-deletion route: it releases active deliveries first and
 	// keeps completed history intact.
 	g.Delete("/riders/:riderID", h.DeleteRider)
@@ -25,8 +30,15 @@ func RegisterRoutes(router fiber.Router, h *Handler) {
 	g.Post("/", h.Create)
 	g.Get("/:deliveryID", h.Get)
 	g.Post("/:deliveryID/assign", h.Assign)
+	g.Post("/:deliveryID/auto-assign", h.AutoAssign)
 	g.Post("/:deliveryID/transition", h.Transition)
 	g.Post("/:deliveryID/proof", h.MerchantProof)
+	// Cash on delivery: the store can mark the cash received on behalf of the
+	// rider, for example when the rider has no phone signal.
+	g.Post("/:deliveryID/collect-cash", h.CollectCash)
+	// Contact rider: one WhatsApp message or automated call, plus its history.
+	g.Post("/:deliveryID/ping", h.SendPing)
+	g.Get("/:deliveryID/pings", h.Pings)
 }
 
 // RegisterPublicRoutes exposes the rider app without a merchant account. The
@@ -40,4 +52,5 @@ func RegisterPublicRoutes(api fiber.Router, h *Handler) {
 	public.Post("/deliveries/:deliveryID/tracking", middleware.RateLimit(180, time.Minute), h.RequireRider, h.RiderTracking)
 	public.Post("/deliveries/:deliveryID/transition", middleware.RateLimit(60, time.Minute), h.RequireRider, h.RiderTransition)
 	public.Post("/deliveries/:deliveryID/proof", middleware.RateLimit(60, time.Minute), h.RequireRider, h.RiderProof)
+	public.Post("/deliveries/:deliveryID/collect-cash", middleware.RateLimit(60, time.Minute), h.RequireRider, h.RiderCollectCash)
 }

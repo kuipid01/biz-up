@@ -980,6 +980,14 @@ func (s *Service) handleMetaStatus(ctx context.Context, connection *models.Chann
 		metaDeliveryStatus(status.Status),
 		lastError,
 	)
+	// Forward the receipt so modules that sent the message can follow it.
+	if s.statusHook != nil {
+		if err := s.statusHook(ctx, messageID, strings.ToLower(strings.TrimSpace(status.Status)), lastError); err != nil {
+			if s.logger != nil {
+				s.logger.Warn("whatsapp status hook failed", "provider_message_id", messageID, "status", status.Status, "error", err)
+			}
+		}
+	}
 	if strings.EqualFold(strings.TrimSpace(status.Status), "delivered") && s.deliveryUsageHook != nil {
 		delivery, err := s.repository.DeliveryByProviderID(ctx, connection.ID, messageID)
 		if err == nil && delivery != nil {

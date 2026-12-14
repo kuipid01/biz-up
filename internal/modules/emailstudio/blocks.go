@@ -3,6 +3,7 @@ package emailstudio
 import (
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 )
 
@@ -21,6 +22,19 @@ var blockTypes = map[string]bool{
 	"logo": true, "heading": true, "text": true, "image": true,
 	"button": true, "divider": true, "spacer": true, "orderItems": true,
 	"orderSummary": true, "social": true, "footer": true, "html": true,
+	"product": true, "productGrid": true, "discount": true, "storeDetails": true,
+}
+
+// BlockTypes returns the registered block type names in sorted order. The
+// editor catalog and the template tests read the same list, so a new block
+// cannot exist in one place only.
+func BlockTypes() []string {
+	types := make([]string, 0, len(blockTypes))
+	for name := range blockTypes {
+		types = append(types, name)
+	}
+	sortStrings(types)
+	return types
 }
 
 // maxBlocks bounds a template so a runaway import cannot create an email that
@@ -99,6 +113,10 @@ func validateBlockProps(index int, block Block) error {
 		if err := require("href"); err != nil {
 			return err
 		}
+	case "product":
+		return require("name")
+	case "discount":
+		return require("code")
 	case "html":
 		return require("html")
 	}
@@ -145,6 +163,10 @@ func propInt(block Block, key string, fallback int) int {
 	}
 	return fallback
 }
+
+// sortStrings sorts names in place. BlockTypes uses it so the editor catalog
+// order is stable between runs.
+func sortStrings(values []string) { sort.Strings(values) }
 
 // DefaultBlocks is the starting layout for a new template. It is deliberately
 // plain: an order email should look credible before a merchant changes a thing.

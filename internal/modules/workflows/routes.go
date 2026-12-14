@@ -55,11 +55,8 @@ func RegisterRoutes(router fiber.Router, h *Handler) {
 	g.Post("/executions/:executionID/retry", h.RetryExecution)
 	g.Post("/executions/:executionID/cancel", h.CancelExecution)
 
-	g.Get("/riders", h.ListRiders)
-	g.Post("/riders", h.CreateRider)
-	// Riders are listed, created and edited here. Deletion lives in the
-	// deliveries module so active deliveries are released before removal.
-	g.Patch("/riders/:riderID", h.UpdateRider)
+	// Rider management (list, create, edit, invite, delete) lives in the
+	// deliveries module. The engine only reads riders to pick one for a job.
 
 	g.Get("/providers", h.ListProviders)
 	g.Get("/providers/catalogue", h.ProviderCatalogue)

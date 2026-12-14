@@ -280,57 +280,6 @@ func (h *Handler) CancelExecution(c fiber.Ctx) error {
 	return c.JSON(exec)
 }
 
-// ─── Riders ──────────────────────────────────────────────────────────────────
-
-func (h *Handler) ListRiders(c fiber.Ctx) error {
-	businessID, err := businessFrom(c)
-	if err != nil {
-		return err
-	}
-	activeOnly := c.Query("active") == "true"
-	list, err := h.service.ListRiders(c.Context(), businessID, activeOnly)
-	if err != nil {
-		return mapError(err)
-	}
-	return c.JSON(fiber.Map{"riders": list})
-}
-
-func (h *Handler) CreateRider(c fiber.Ctx) error {
-	businessID, err := businessFrom(c)
-	if err != nil {
-		return err
-	}
-	var in CreateRiderInput
-	if err := c.Bind().JSON(&in); err != nil {
-		return fiber.NewError(http.StatusBadRequest, "invalid request body")
-	}
-	rider, err := h.service.CreateRider(c.Context(), businessID, in)
-	if err != nil {
-		return mapError(err)
-	}
-	return c.Status(http.StatusCreated).JSON(rider)
-}
-
-func (h *Handler) UpdateRider(c fiber.Ctx) error {
-	businessID, err := businessFrom(c)
-	if err != nil {
-		return err
-	}
-	riderID, err := uuid.Parse(c.Params("riderID"))
-	if err != nil {
-		return fiber.NewError(http.StatusBadRequest, "invalid rider ID")
-	}
-	var in UpdateRiderInput
-	if err := c.Bind().JSON(&in); err != nil {
-		return fiber.NewError(http.StatusBadRequest, "invalid request body")
-	}
-	rider, err := h.service.UpdateRider(c.Context(), businessID, riderID, in)
-	if err != nil {
-		return mapError(err)
-	}
-	return c.JSON(rider)
-}
-
 // ─── Providers ───────────────────────────────────────────────────────────────
 
 func (h *Handler) ListProviders(c fiber.Ctx) error {

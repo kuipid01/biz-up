@@ -16,6 +16,7 @@ import (
 
 	"github.com/kuipid01/bizup/internal/database/models"
 	"github.com/kuipid01/bizup/internal/modules/conversations/assistant"
+	"github.com/kuipid01/bizup/internal/modules/customers"
 	"github.com/kuipid01/bizup/internal/modules/deliveries"
 	"github.com/kuipid01/bizup/internal/modules/deliveryhub"
 	"github.com/kuipid01/bizup/internal/modules/orders"
@@ -27,7 +28,7 @@ import (
 type OrderGateway interface {
 	CreateOrder(ctx context.Context, businessID uuid.UUID, dto orders.CreateOrderDTO) (*orders.Order, error)
 	GetOrder(ctx context.Context, businessID, orderID uuid.UUID) (*orders.Order, error)
-	UpdatePendingOrderItems(ctx context.Context, businessID, orderID uuid.UUID, items []orders.CreateOrderItemDTO, discount, deliveryFee, tax int64) (*orders.Order, error)
+	UpdatePendingOrderItems(ctx context.Context, businessID, orderID uuid.UUID, items []orders.CreateOrderItemDTO, discount, deliveryFee, tax int64, paymentMethod string) (*orders.Order, error)
 	SetDeliveryState(ctx context.Context, businessID, orderID uuid.UUID, state string) error
 	SyncDeliveryFee(ctx context.Context, businessID, orderID uuid.UUID, fee int64) (*orders.Order, error)
 }
@@ -38,8 +39,11 @@ type OrderGateway interface {
 type AssistantPaymentGateway interface {
 	GetPaymentOptions(ctx context.Context, businessID uuid.UUID) (*assistant.PaymentOptions, error)
 	CreateStorePaymentLink(ctx context.Context, businessID uuid.UUID, req assistant.PaymentLinkRequest) (string, error)
-	ResolveDeliveryQuote(ctx context.Context, businessID uuid.UUID, country, state string, subtotalMinor int64) (*assistant.DeliveryQuote, error)
 	ValidateCOD(ctx context.Context, businessID, customerID uuid.UUID, totalMinor int64, zoneID string) (*assistant.CODEligibility, error)
+}
+
+type deliveryZoneResolver interface {
+	ResolveDeliveryZone(ctx context.Context, businessID uuid.UUID, country, state string) (*assistant.DeliveryZoneRef, error)
 }
 
 // DeliveryGateway is the subset of deliveries.Service needed to read a linked
@@ -123,6 +127,7 @@ func (s *Service) buildOrderContext(ctx context.Context, conv *Conversation, dra
 	if conv.ActiveOrderID != nil && s.orderGateway != nil {
 		if order, err := s.orderGateway.GetOrder(ctx, conv.BusinessID, *conv.ActiveOrderID); err == nil && order != nil {
 			out.ActiveOrder = orderSummary(order)
+			out.OrderPageURL = s.orderPageURL(conv.BusinessID, order.ID)
 		}
 	}
 	out.Delivery = s.deliveryContext(ctx, conv, draft)
@@ -135,12 +140,16 @@ func (s *Service) buildOrderContext(ctx context.Context, conv *Conversation, dra
 func (s *Service) deliveryContext(ctx context.Context, conv *Conversation, draft assistant.DraftOrder) assistant.DeliveryContext {
 	quote := s.deliveryQuote(ctx, conv.BusinessID, draft)
 	out := assistant.DeliveryContext{
-		Required: quote.Required,
-		FeeMinor: draft.ShippingFeeMinor,
-		ZoneName: quote.ZoneName,
-		ZoneID:   quote.ZoneID,
+		Required:  quote.Required,
+		FeeMinor:  draft.ShippingFeeMinor,
+		ZoneName:  quote.ZoneName,
+		ZoneID:    quote.ZoneID,
+		CODZoneID: s.deliveryCODZoneID(ctx, conv.BusinessID, draft),
 	}
-	if out.FeeMinor == 0 {
+	if draft.FulfillmentMode == "pickup" {
+		out.Required = false
+		out.FeeMinor = 0
+	} else if out.FeeMinor == 0 {
 		out.FeeMinor = quote.FeeMinor
 	}
 	if draft.Delivery != nil {
@@ -152,7 +161,27 @@ func (s *Service) deliveryContext(ctx context.Context, conv *Conversation, draft
 			out.State = delivery.Status
 			out.RiderName = delivery.RiderName
 			out.RiderPhone = delivery.RiderPhone
+			out.RiderAssigned = delivery.RiderID != nil || delivery.RiderName != ""
+			out.AssignedAt = delivery.AssignedAt
+			out.AcceptedAt = delivery.AcceptedAt
+			out.PickedUpAt = delivery.PickedUpAt
+			out.DeliveredAt = delivery.DeliveredAt
+			out.PickupProofRecorded = strings.TrimSpace(delivery.PickupProofURL) != ""
+			out.PickupProofAt = delivery.PickupProofAt
+			out.DeliveryProofRecorded = strings.TrimSpace(delivery.DeliveryProofURL) != ""
+			out.DeliveryProofAt = delivery.DeliveryProofAt
+			out.RiderVehicleType = delivery.RiderVehicleType
+			out.RiderVehiclePlate = delivery.RiderVehiclePlate
 			out.ETAMinutes = delivery.ETAMinutes
+			// Privacy rule: the rider's exact place enters the model context
+			// only while the parcel is travelling. After delivery (or failed,
+			// returned, cancelled) the coordinates are never copied here, so
+			// the model cannot repeat them even when asked.
+			if assistant.DeliveryLocationVisible(delivery.Status) && delivery.CurrentLatitude != nil && delivery.CurrentLongitude != nil {
+				out.RiderLatitude = delivery.CurrentLatitude
+				out.RiderLongitude = delivery.CurrentLongitude
+				out.RiderLocationUpdatedAt = delivery.LocationUpdatedAt
+			}
 			if out.Address == nil && strings.TrimSpace(delivery.AddressLine1) != "" {
 				out.Address = &assistant.DeliveryAddress{
 					Recipient: delivery.Recipient, Phone: delivery.Phone,
@@ -190,34 +219,63 @@ func (s *Service) deliveryContext(ctx context.Context, conv *Conversation, draft
 }
 
 func (s *Service) deliveryQuote(ctx context.Context, businessID uuid.UUID, draft assistant.DraftOrder) assistant.DeliveryQuote {
-	if s.deliveryHubQuote != nil && draft.Delivery != nil && draft.Delivery.Latitude != 0 && draft.Delivery.Longitude != 0 {
-		quote, err := s.deliveryHubQuote.CheckoutQuote(ctx, businessID,
-			deliveryhub.Point{Lat: draft.Delivery.Latitude, Lng: draft.Delivery.Longitude},
-			draft.SubtotalMinor-draft.DiscountMinor)
-		if err == nil && quote != nil && quote.OK {
-			zoneName, zoneID := "", ""
-			if quote.Zone != nil {
-				zoneName, zoneID = quote.Zone.Name, quote.Zone.ID
-			}
-			return assistant.DeliveryQuote{Required: true, FeeMinor: quote.FeeMinor, ZoneName: zoneName, ZoneID: zoneID}
-		}
-	}
-	if s.paymentGateway == nil {
+	if draft.FulfillmentMode == "pickup" {
 		return assistant.DeliveryQuote{}
 	}
-	country, state := "", ""
-	if draft.Delivery != nil {
-		country, state = draft.Delivery.Country, draft.Delivery.State
+	if s.deliveryHubQuote == nil {
+		return assistant.DeliveryQuote{Required: true}
 	}
-	quote, err := s.paymentGateway.ResolveDeliveryQuote(ctx, businessID, country, state, draft.SubtotalMinor)
-	if err != nil || quote == nil {
-		if err != nil {
-			slog.Default().Warn("could not quote delivery for the AI assistant",
-				"business_id", businessID.String(), "error", err)
-		}
+	options, err := s.deliveryHubQuote.Options(ctx, businessID)
+	if err != nil {
+		slog.Default().Warn("could not load Delivery Hub options for checkout",
+			"business_id", businessID.String(), "error", err)
+		return assistant.DeliveryQuote{Required: true}
+	}
+	if options == nil || !options.DeliveryAllowed {
 		return assistant.DeliveryQuote{}
 	}
-	return *quote
+
+	result := assistant.DeliveryQuote{Required: true}
+	if draft.Delivery == nil || !validCoordinates(draft.Delivery.Latitude, draft.Delivery.Longitude) {
+		return result
+	}
+	quote, err := s.deliveryHubQuote.CheckoutQuote(ctx, businessID,
+		deliveryhub.Point{Lat: draft.Delivery.Latitude, Lng: draft.Delivery.Longitude},
+		draft.SubtotalMinor-draft.DiscountMinor)
+	if err != nil {
+		slog.Default().Warn("could not quote delivery through Delivery Hub",
+			"business_id", businessID.String(), "error", err)
+		return result
+	}
+	if quote == nil || !quote.OK {
+		return result
+	}
+	result.FeeMinor = quote.FeeMinor
+	if quote.Zone != nil {
+		result.ZoneName = quote.Zone.Name
+		result.ZoneID = quote.Zone.ID
+	}
+	return result
+}
+
+func (s *Service) deliveryCODZoneID(ctx context.Context, businessID uuid.UUID, draft assistant.DraftOrder) string {
+	if draft.Delivery == nil || s.paymentGateway == nil {
+		return ""
+	}
+	resolver, ok := s.paymentGateway.(deliveryZoneResolver)
+	if !ok {
+		return ""
+	}
+	zone, err := resolver.ResolveDeliveryZone(ctx, businessID, draft.Delivery.Country, draft.Delivery.State)
+	if err != nil {
+		slog.Default().Warn("could not resolve cash-on-delivery region",
+			"business_id", businessID.String(), "error", err)
+		return ""
+	}
+	if zone == nil {
+		return ""
+	}
+	return zone.ID
 }
 
 // assistantCheckoutLink issues a 24h secure link that opens the Mapbox address
@@ -262,7 +320,10 @@ func (s *Service) savedDeliveryAddresses(ctx context.Context, conv *Conversation
 			Phone: trimmedStringPtr(row.Phone),
 			Line1: row.AddressLine1, Line2: trimmedStringPtr(row.AddressLine2),
 			City: row.City, State: row.State, Country: row.Country,
-			PostalCode: trimmedStringPtr(row.PostalCode), Confirmed: true,
+			PostalCode: trimmedStringPtr(row.PostalCode),
+			Latitude:   coordinateValue(row.Latitude),
+			Longitude:  coordinateValue(row.Longitude),
+			Confirmed:  true,
 		})
 	}
 	return out
@@ -288,8 +349,18 @@ func (s *Service) defaultSavedAddress(ctx context.Context, conv *Conversation) *
 		Phone: trimmedStringPtr(chosen.Phone),
 		Line1: chosen.AddressLine1, Line2: trimmedStringPtr(chosen.AddressLine2),
 		City: chosen.City, State: chosen.State, Country: chosen.Country,
-		PostalCode: trimmedStringPtr(chosen.PostalCode), Confirmed: true,
+		PostalCode: trimmedStringPtr(chosen.PostalCode),
+		Latitude:   coordinateValue(chosen.Latitude),
+		Longitude:  coordinateValue(chosen.Longitude),
+		Confirmed:  true,
 	}
+}
+
+func coordinateValue(value *float64) float64 {
+	if value == nil {
+		return 0
+	}
+	return *value
 }
 
 func trimmedStringPtr(value *string) string {
@@ -463,6 +534,68 @@ func (s *Service) resolveCartItems(ctx context.Context, businessID uuid.UUID, in
 	return items, nil
 }
 
+// ensureCustomerName enforces "only customers with names can make purchases".
+// When the conversation's customer already has a real name it reports
+// blocked=false. When the request itself carries a new real name (from the
+// AI, or already typed as the delivery recipient on the web page) it saves
+// that name once and reports blocked=false. Otherwise it returns a friendly
+// result asking for the name once, with blocked=true, and no order, address
+// link or payment instruction is produced.
+func (s *Service) ensureCustomerName(ctx context.Context, conv *Conversation, req assistant.CheckoutRequest) (*assistant.CheckoutResult, bool, error) {
+	if conv == nil {
+		return nil, false, nil
+	}
+	phone := ""
+	if conv.Customer != nil {
+		phone = conv.Customer.CustomerPhoneString()
+	}
+	if phone == "" {
+		phone = strings.TrimSpace(req.CustomerPhone)
+	}
+
+	if realCustomerNameKnown(conv, phone) {
+		return nil, false, nil
+	}
+
+	// A name carried by this request counts: the AI passes the name the
+	// customer just gave, and the web checkout passes the recipient typed on
+	// the address form. Save it once, then continue checkout.
+	candidate := strings.TrimSpace(req.CustomerName)
+	if !customers.IsPlaceholderName(candidate, phone) && conv.CustomerID != nil && s.customerFinder != nil {
+		if err := s.customerFinder.SetCustomerName(ctx, conv.BusinessID, *conv.CustomerID, candidate); err == nil {
+			if conv.Customer != nil {
+				first, last := customers.SplitName(candidate)
+				conv.Customer.FirstName = first
+				conv.Customer.LastName = last
+			}
+			return nil, false, nil
+		}
+		// Saving failed (for example the finder is not configured in a test):
+		// fall through and ask, rather than checking out a nameless customer.
+	}
+
+	return &assistant.CheckoutResult{
+		Message: "Before I place your order, may I have your name? I need it once so I can set up your order and delivery.",
+	}, true, nil
+}
+
+// realCustomerNameKnown reports whether the conversation's customer carries a
+// real person's name. The phone-as-name placeholder and the WhatsApp test
+// placeholder ("WhatsApp Lead") are not real names.
+func realCustomerNameKnown(conv *Conversation, phone string) bool {
+	if conv == nil || conv.Customer == nil {
+		return false
+	}
+	name := conv.Customer.DisplayName()
+	if name == "" || strings.EqualFold(name, "WhatsApp Lead") {
+		return false
+	}
+	if !conv.Customer.HasRealName() {
+		return false
+	}
+	return !customers.IsPlaceholderName(name, phone)
+}
+
 // checkout creates or refreshes the pending order for the current cart and
 // returns the payment instructions for one enabled method.
 func (s *Service) checkout(ctx context.Context, req assistant.CheckoutRequest) (*assistant.CheckoutResult, error) {
@@ -478,26 +611,80 @@ func (s *Service) checkout(ctx context.Context, req assistant.CheckoutRequest) (
 		return nil, fmt.Errorf("conversation repository does not support draft orders")
 	}
 
+	// Only customers with a real name can buy. A WhatsApp customer starts with
+	// their phone number as a placeholder name; ask once, save the name they
+	// give, and only then continue. The gate runs before any address link or
+	// order is produced, so nothing is created for a nameless customer.
+	if result, blocked, err := s.ensureCustomerName(ctx, conv, req); err != nil {
+		return nil, err
+	} else if blocked {
+		return result, nil
+	}
+
 	draft := decodeDraftOrder(conv.DraftOrder)
 	if currency := s.businessCurrency(ctx, req.BusinessID); currency != "" {
 		draft.Currency = currency
 	}
 	options := s.paymentOptions(ctx, req.BusinessID)
 	current := s.buildOrderContext(ctx, conv, draft)
+	var deliveryOptions *deliveryhub.CheckoutOptions
+	if s.deliveryHubQuote != nil {
+		var err error
+		deliveryOptions, err = s.deliveryHubQuote.Options(ctx, req.BusinessID)
+		if err != nil {
+			return nil, fmt.Errorf("load Delivery Hub checkout options: %w", err)
+		}
+	}
+	fulfillmentMode := strings.ToLower(strings.TrimSpace(req.FulfillmentMode))
+	if fulfillmentMode == "" {
+		fulfillmentMode = strings.ToLower(strings.TrimSpace(draft.FulfillmentMode))
+	}
+	if fulfillmentMode == "" {
+		fulfillmentMode = "delivery"
+		if deliveryOptions != nil && !deliveryOptions.DeliveryAllowed && deliveryOptions.PickupAllowed {
+			fulfillmentMode = "pickup"
+		}
+	}
+	if fulfillmentMode != "delivery" && fulfillmentMode != "pickup" {
+		return nil, fmt.Errorf("unsupported fulfillment mode %q", fulfillmentMode)
+	}
+	if deliveryOptions == nil {
+		return &assistant.CheckoutResult{
+			Context: current,
+			Message: "Delivery checkout is unavailable until this store finishes setting up Delivery Hub.",
+		}, nil
+	}
+	if fulfillmentMode == "delivery" && !deliveryOptions.DeliveryAllowed {
+		return &assistant.CheckoutResult{Context: current, Message: "This store is not accepting delivery orders right now."}, nil
+	}
+	if fulfillmentMode == "pickup" && !deliveryOptions.PickupAllowed {
+		return &assistant.CheckoutResult{Context: current, Message: "Pickup is not available for this store."}, nil
+	}
+	draft.FulfillmentMode = fulfillmentMode
+	if fulfillmentMode == "pickup" {
+		draft.ShippingFeeMinor = 0
+	}
 
 	// A negotiated price is held for a short window. Once it lapses the order
 	// must be priced at the list price again, and the customer has to confirm
 	// the new total before any payment instructions are produced.
 	draft.Recalculate(draft.Currency)
-	// Never create a second payable order for one that is already settled. This
-	// is the post-payment address fallback: the address is all we still need.
+	// Never charge the same cart twice. A paid order whose lines match the
+	// current cart is the post-payment address fallback, so the address is all
+	// we still need. A paid order with different lines means the customer has
+	// started a new order, so the conversation is detached from the old one
+	// and a fresh payable order is created below.
 	if conv.ActiveOrderID != nil && s.orderGateway != nil {
 		if existing, err := s.orderGateway.GetOrder(ctx, req.BusinessID, *conv.ActiveOrderID); err == nil && existing != nil &&
 			existing.PaymentStatus == orders.PaymentStatusPaid {
-			return &assistant.CheckoutResult{
-				Context: current,
-				Message: fmt.Sprintf("Order %s is already paid, so there is nothing to charge again. Tell me if you would like to order something new.", existing.OrderNumber),
-			}, nil
+			if paidOrderMatchesDraft(existing, draft) {
+				return &assistant.CheckoutResult{
+					Context: current,
+					Message: fmt.Sprintf("Order %s is already paid, so there is nothing to charge again. Tell me if you would like to order something new.", existing.OrderNumber),
+				}, nil
+			}
+			conv.ActiveOrderID = nil
+			current.ActiveOrder = nil
 		}
 	}
 
@@ -532,9 +719,9 @@ func (s *Service) checkout(ctx context.Context, req assistant.CheckoutRequest) (
 		}, nil
 	}
 
-	// Delivery is captured before payment so the fee is part of the amount the
-	// customer pays. A store with no shipping zones does not ask for an address.
-	if quote := s.deliveryQuote(ctx, req.BusinessID, draft); quote.Required {
+	// Delivery is priced only by Delivery Hub and requires the customer's pin.
+	if fulfillmentMode == "delivery" {
+		quote := s.deliveryQuote(ctx, req.BusinessID, draft)
 		if draft.Delivery == nil {
 			link, linkErr := s.assistantCheckoutLink(ctx, conv)
 			if linkErr != nil {
@@ -544,6 +731,17 @@ func (s *Service) checkout(ctx context.Context, req assistant.CheckoutRequest) (
 			if saved := s.defaultSavedAddress(ctx, conv); saved != nil {
 				saved.Confirmed = false
 				draft.Delivery = saved
+				if !validCoordinates(saved.Latitude, saved.Longitude) {
+					draft.ShippingFeeMinor = 0
+					draft.Recalculate(draft.Currency)
+					if err := repo.SaveDraftOrder(ctx, req.BusinessID, conv.ID, encodeDraftOrder(draft), conv.ActiveOrderID); err != nil {
+						return nil, err
+					}
+					return &assistant.CheckoutResult{
+						Context: s.buildOrderContext(ctx, conv, draft),
+						Message: fmt.Sprintf("I found your saved address, but need its exact map pin to calculate delivery. Add the pin here: %s", link),
+					}, nil
+				}
 				quote = s.deliveryQuote(ctx, req.BusinessID, draft)
 				draft.ShippingFeeMinor = quote.FeeMinor
 				draft.Recalculate(draft.Currency)
@@ -563,11 +761,30 @@ func (s *Service) checkout(ctx context.Context, req assistant.CheckoutRequest) (
 			}, nil
 		}
 
+		if !validCoordinates(draft.Delivery.Latitude, draft.Delivery.Longitude) {
+			link, linkErr := s.assistantCheckoutLink(ctx, conv)
+			if linkErr != nil {
+				return nil, linkErr
+			}
+			draft.ShippingFeeMinor = 0
+			draft.Recalculate(draft.Currency)
+			return &assistant.CheckoutResult{
+				Context: s.buildOrderContext(ctx, conv, draft),
+				Message: "I need the exact delivery location on the map before I can calculate the delivery fee. Add the pin here: " + link,
+			}, nil
+		}
 		if !draft.Delivery.Confirmed {
 			draft.Delivery.Confirmed = true
 		}
-		quote = s.deliveryQuote(ctx, req.BusinessID, draft)
-		draft.ShippingFeeMinor = quote.FeeMinor
+		live := s.checkoutQuote(ctx, req.BusinessID, draft)
+		if live == nil || !live.OK {
+			message := "Delivery is not available for this location right now. Choose another address or pick up instead."
+			if live != nil && strings.TrimSpace(live.Message) != "" {
+				message = live.Message
+			}
+			return &assistant.CheckoutResult{Context: current, Message: message}, nil
+		}
+		draft.ShippingFeeMinor = live.FeeMinor
 		draft.Recalculate(draft.Currency)
 	}
 
@@ -630,7 +847,8 @@ func (s *Service) checkout(ctx context.Context, req assistant.CheckoutRequest) (
 		if conv.CustomerID != nil {
 			customerID = *conv.CustomerID
 		}
-		eligibility, err := s.paymentGateway.ValidateCOD(ctx, req.BusinessID, customerID, draft.TotalMinor, s.deliveryContext(ctx, conv, draft).ZoneID)
+		deliveryContext := s.deliveryContext(ctx, conv, draft)
+		eligibility, err := s.paymentGateway.ValidateCOD(ctx, req.BusinessID, customerID, draft.TotalMinor, deliveryContext.CODZoneID)
 		if err != nil {
 			return nil, fmt.Errorf("validate cash-on-delivery eligibility: %w", err)
 		}
@@ -652,7 +870,7 @@ func (s *Service) checkout(ctx context.Context, req assistant.CheckoutRequest) (
 			return result, nil
 		}
 
-		fingerprint, err := codConfirmationFingerprint(options.CODPolicy, draft.TotalMinor, s.deliveryContext(ctx, conv, draft).ZoneID)
+		fingerprint, err := codConfirmationFingerprint(options.CODPolicy, draft.TotalMinor, deliveryContext.CODZoneID)
 		if err != nil {
 			return nil, fmt.Errorf("fingerprint cash-on-delivery terms: %w", err)
 		}
@@ -695,7 +913,7 @@ func (s *Service) checkout(ctx context.Context, req assistant.CheckoutRequest) (
 	// be confirmed by the customer before any money is taken.
 	var acceptedQuote *deliveryhub.CheckoutQuote
 	quoteChanged := false
-	if s.deliveryHubQuote != nil && draft.Delivery != nil && validCoordinates(draft.Delivery.Latitude, draft.Delivery.Longitude) {
+	if fulfillmentMode == "delivery" && s.deliveryHubQuote != nil && draft.Delivery != nil && validCoordinates(draft.Delivery.Latitude, draft.Delivery.Longitude) {
 		live := s.checkoutQuote(ctx, req.BusinessID, draft)
 		if live == nil || !live.OK {
 			message := "Delivery is not available for this address right now. Choose another address or pick up instead."
@@ -723,7 +941,7 @@ func (s *Service) checkout(ctx context.Context, req assistant.CheckoutRequest) (
 		}, nil
 	}
 
-	order, err := s.ensurePendingOrder(ctx, conv, draft)
+	order, err := s.ensurePendingOrder(ctx, conv, draft, method)
 	if err != nil {
 		return nil, err
 	}
@@ -847,7 +1065,7 @@ func cashOnDeliveryConfirmationText(draft assistant.DraftOrder, options assistan
 
 // ensurePendingOrder reuses the conversation's pending order (repricing its
 // items) or creates a new WhatsApp order.
-func (s *Service) ensurePendingOrder(ctx context.Context, conv *Conversation, draft assistant.DraftOrder) (*orders.Order, error) {
+func (s *Service) ensurePendingOrder(ctx context.Context, conv *Conversation, draft assistant.DraftOrder, method string) (*orders.Order, error) {
 	if s.orderGateway == nil {
 		return nil, fmt.Errorf("order service is not configured")
 	}
@@ -860,7 +1078,7 @@ func (s *Service) ensurePendingOrder(ctx context.Context, conv *Conversation, dr
 			existing.OrderStatus != orders.OrderStatusCancelled {
 			return s.orderGateway.UpdatePendingOrderItems(
 				ctx, conv.BusinessID, existing.ID, items,
-				draft.DiscountMinor, draft.ShippingFeeMinor, 0,
+				draft.DiscountMinor, draft.ShippingFeeMinor, 0, method,
 			)
 		}
 	}
@@ -871,6 +1089,7 @@ func (s *Service) ensurePendingOrder(ctx context.Context, conv *Conversation, dr
 		Discount:       draft.DiscountMinor,
 		DeliveryFee:    draft.ShippingFeeMinor,
 		Source:         "whatsapp",
+		PaymentMethod:  method,
 		ConversationID: &conv.ID,
 		Items:          items,
 	})
@@ -958,4 +1177,28 @@ func variantNameFromOptions(raw models.JSONB) string {
 		parts = append(parts, value)
 	}
 	return strings.Join(parts, " / ")
+}
+
+// paidOrderMatchesDraft reports whether the paid order holds exactly the lines
+// in the current cart, matched by variant and quantity. It is used to tell a
+// repeat checkout of the same cart apart from a genuinely new order.
+func paidOrderMatchesDraft(order *orders.Order, draft assistant.DraftOrder) bool {
+	if order == nil || len(order.Items) != len(draft.Items) {
+		return false
+	}
+	remaining := make(map[uuid.UUID]int, len(order.Items))
+	for _, item := range order.Items {
+		if item.VariantID == nil {
+			return false
+		}
+		remaining[*item.VariantID] += item.Quantity
+	}
+	for _, item := range draft.Items {
+		quantity, ok := remaining[item.VariantID]
+		if !ok || quantity != item.Quantity {
+			return false
+		}
+		delete(remaining, item.VariantID)
+	}
+	return len(remaining) == 0
 }

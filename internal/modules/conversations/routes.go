@@ -49,4 +49,9 @@ func RegisterPublicRoutes(api fiber.Router, handler *Handler) {
 	store := api.Group("/public/store")
 	store.Get("/:businessId", handler.PublicStore)
 	store.Get("/:businessId/products/:productId", handler.PublicProduct)
+
+	// Customer order page. The signed token in the path is the only credential:
+	// no account, no session cookie, and the handler only ever returns the
+	// order that token names.
+	api.Get("/public/orders/:token", middleware.RateLimit(120, time.Minute), handler.PublicOrder)
 }

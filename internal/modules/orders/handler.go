@@ -105,6 +105,54 @@ func (h *Handler) GetOrder(c fiber.Ctx) error {
 	return c.JSON(order)
 }
 
+// AddProgressMediaBody is the request shape for posting one progress photo or
+// video. The URL must come from an earlier media upload for this business.
+type AddProgressMediaBody struct {
+	Kind    string `json:"kind"`
+	URL     string `json:"url"`
+	Caption string `json:"caption"`
+}
+
+// ListOrderProgressMedia returns the progress media on one order.
+func (h *Handler) ListOrderProgressMedia(c fiber.Ctx) error {
+	businessID, err := parseBusinessID(c)
+	if err != nil {
+		return err
+	}
+	orderID, err := uuid.Parse(c.Params("orderId"))
+	if err != nil {
+		return apperrors.NotFound(fmt.Errorf("invalid order_id"))
+	}
+	rows, err := h.service.ListProgressMedia(c.Context(), businessID, orderID)
+	if err != nil {
+		return err
+	}
+	return c.JSON(fiber.Map{"items": rows})
+}
+
+// AddOrderProgressMedia stores one progress photo or video on an order.
+func (h *Handler) AddOrderProgressMedia(c fiber.Ctx) error {
+	businessID, err := parseBusinessID(c)
+	if err != nil {
+		return err
+	}
+	orderID, err := uuid.Parse(c.Params("orderId"))
+	if err != nil {
+		return apperrors.NotFound(fmt.Errorf("invalid order_id"))
+	}
+	var body AddProgressMediaBody
+	if err := c.Bind().JSON(&body); err != nil {
+		return apperrors.Invalid(fmt.Errorf("invalid request body: %w", err))
+	}
+	row, err := h.service.AddProgressMedia(c.Context(), businessID, orderID, AddProgressMediaInput{
+		Kind: body.Kind, URL: body.URL, Caption: body.Caption,
+	})
+	if err != nil {
+		return err
+	}
+	return c.Status(fiber.StatusCreated).JSON(row)
+}
+
 func (h *Handler) UpdateOrder(c fiber.Ctx) error {
 	businessID, err := parseBusinessID(c)
 	if err != nil {

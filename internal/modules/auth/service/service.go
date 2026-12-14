@@ -516,17 +516,38 @@ func (service *Service) sendEmailChallenge(
 
 	subject := "Verify your Biztika email"
 	action := "verify your email address"
+	heading := "Verify your email"
+	preheader := "Use this code to verify your Biztika email."
 	if purpose == "reset_password" {
 		subject = "Reset your Biztika password"
 		action = "reset your password"
+		heading = "Reset your password"
+		preheader = "Use this code to reset your Biztika password."
 	}
+	minutes := int(emailChallengeTTL.Minutes())
+	intro := fmt.Sprintf("Use this code to %s. It expires in %d minutes.", action, minutes)
+	ignore := "If you did not request this, you can ignore this email."
+	htmlBody := email.Document(email.DocumentInput{
+		Title:     "Biztika",
+		Preheader: preheader,
+		Sections: []string{
+			email.Heading(heading, 24, "left"),
+			email.Paragraph(intro, "left"),
+			email.Notice(code, email.WarningPair(email.LightTokens())),
+			email.Paragraph(ignore, "left"),
+		},
+		FooterNote: "You received this email because it was requested for your Biztika account.",
+	})
 	message := email.Message{
 		To:      user.Email,
 		Subject: subject,
-		Text: fmt.Sprintf(
-			"Use this code to %s: %s\n\nThis code expires in %d minutes. If you did not request this, you can ignore this email.",
-			action, code, int(emailChallengeTTL.Minutes()),
-		),
+		HTML:    htmlBody,
+		Text: email.TextDocument(email.TextInput{
+			Heading:    heading,
+			Paragraphs: []string{intro, ignore},
+			Code:       code,
+			FooterNote: "You received this email because it was requested for your Biztika account.",
+		}),
 	}
 	if err := email.ValidateMessage(message); err != nil {
 		return fmt.Errorf("prepare account email: %w", err)

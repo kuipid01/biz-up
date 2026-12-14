@@ -41,6 +41,12 @@ func New(kind Kind, cause error) error {
 func Invalid(cause error) error {
 	return New(KindInvalid, cause)
 }
+func Internal(cause error) error {
+	return New(KindInvalid, cause)
+}
+func Unauthorized(cause error) error {
+	return New(KindUnauthenticated, cause)
+}
 
 func Conflict(cause error) error {
 	return New(KindConflict, cause)

@@ -189,6 +189,7 @@ type SendDTO struct {
 
 type PreviewResult struct {
 	HTML     string   `json:"html"`
+	Text     string   `json:"text"`
 	Subject  string   `json:"subject"`
 	Used     []string `json:"variables_used"`
 	Warnings []string `json:"warnings"`
@@ -509,7 +510,7 @@ func (s *Service) Preview(ctx context.Context, businessID uuid.UUID, emailType s
 	if err != nil {
 		return nil, apperrors.Invalid(err)
 	}
-	return &PreviewResult{HTML: result.HTML, Subject: subjectFor(emailType), Used: result.Used, Warnings: result.Warnings}, nil
+	return &PreviewResult{HTML: result.HTML, Text: result.Text, Subject: subjectFor(emailType), Used: result.Used, Warnings: result.Warnings}, nil
 }
 
 func (s *Service) PreviewTemplate(ctx context.Context, businessID, templateID uuid.UUID) (*PreviewResult, error) {

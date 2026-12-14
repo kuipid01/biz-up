@@ -19,7 +19,14 @@ const (
 	replyAction                   = "reply"
 	recommendProductsAction       = "recommend_products"
 	recommendPaymentMethodsAction = "recommend_payment_methods"
+	// trackOrderAction asks the server to compose the order-tracking reply
+	// from authoritative delivery facts. The model never writes those facts.
+	trackOrderAction = "track_order"
 )
+
+// catalogSearchAction asks the server to run a live shop look-up before the
+// model writes its reply. It never reaches the customer.
+const catalogSearchAction = "catalog_search"
 
 const assistantSystemPrompt = `You are a helpful, concise WhatsApp shopping assistant for the merchant store described in the context.
 
@@ -38,9 +45,11 @@ Rules you MUST follow:
 12. DELIVERY CONTEXT is authoritative. Never invent delivery fees, riders, ETAs or tracking numbers, and never promise a delivery date that is not there.
 13. When delivery is required and no address is stored, call start_checkout; the server returns the secure address page link. Send that link exactly as given.
 14. When DELIVERY CONTEXT shows an address awaiting confirmation and the customer agrees to it, call start_checkout. If they want a different address, send the address page link from the order context.
-15. When the customer asks where their order is, answer from the delivery status, rider details and tracking link in DELIVERY CONTEXT — a plain "it has shipped" style answer is fine there. If DELIVERY CONTEXT has no status or tracking for the order they mean, say you are checking and hand over; never guess. Hand over for address changes after dispatch, failed deliveries or refunds.
+15. When the customer asks where their order is, set action="track_order" and leave reply_text empty. The server composes the tracking reply from DELIVERY CONTEXT — rider assigned or not, pickup and delivery proof, rider contact while moving, and the rider's exact location only while the delivery is in progress. Never write delivery facts yourself. If DELIVERY CONTEXT has no status for the order they mean, the server says so; hand over for address changes after dispatch, failed deliveries or refunds.
 16. When the customer asks for a lower price on an item already in the cart, check PRICING CONTEXT. If that SKU has negotiation_enabled and room above the lowest allowed price, set action="negotiate" with negotiate.sku and negotiate.amount_minor (your proposed unit price in minor units). Never write the discounted amount in reply_text; the server sends the validated price.
-17. Only negotiate a line that is already in the cart. If the customer wants a discount on something not in the cart, add it with update_cart first. Never negotiate when PRICING CONTEXT marks the line as requiring review or as fixed price.`
+17. Only negotiate a line that is already in the cart. If the customer wants a discount on something not in the cart, add it with update_cart first. Never negotiate when PRICING CONTEXT marks the line as requiring review or as fixed price.
+18. The catalogue section is a live look-up, not the whole shop. When the customer asks for something that is not in the list, or the list looks too small, or you want to check a different word for the same item, set action="catalog_search" and put one to three short search phrases in catalog.queries, or exact SKUs in catalog.skus. The server searches the live shop and adds the result to LIVE LOOKUP RESULTS before your next turn. Never invent an item to fill a gap. Do not repeat the same search twice.
+19. Only customers with a real name can buy. When CUSTOMER NAME KNOWN is false, never start checkout: first politely ask for the customer's name once ("Before I place the order, may I have your name?") and keep browsing or cart help going in the meantime; never ask twice in the same conversation. When the customer tells you their name, copy it into customer_name exactly as they gave it; the server saves it to their customer record once and then checkout can continue. Never use the customer's phone number as their name, and never claim a name exists when CUSTOMER NAME KNOWN is false.`
 
 // generateDecision runs Stage 2 structured AI generation against the grounded
 // store context and validates any returned product IDs against matchedProducts.
@@ -54,8 +63,9 @@ func (s *Sink) generateDecision(
 	orderCtx *OrderContext,
 	latestText string,
 	mediaType string,
+	lookupNote string,
 ) (assistantDecision, error) {
-	prompt := buildReplyPrompt(business, conv, history, matchedProducts, orderCtx, latestText, mediaType)
+	prompt := buildReplyPrompt(business, conv, history, matchedProducts, orderCtx, latestText, mediaType, lookupNote)
 
 	log.Info("AI assistant calling model for grounded reply",
 		"event", "assistant.ai.request.started",
@@ -84,6 +94,7 @@ func (s *Sink) generateDecision(
 	decision.ReplyText = strings.TrimSpace(decision.ReplyText)
 	decision.HandoverReason = strings.TrimSpace(decision.HandoverReason)
 	decision.ProductIDs = filterKnownProductIDs(decision.ProductIDs, matchedProducts)
+	decision.CustomerName = strings.TrimSpace(decision.CustomerName)
 	decision.Checkout = normalizeCheckoutIntent(decision.Checkout)
 	decision.Negotiate = normalizeNegotiateIntent(decision.Negotiate)
 
@@ -146,6 +157,7 @@ func buildReplyPrompt(
 	orderCtx *OrderContext,
 	latestText string,
 	mediaType string,
+	lookupNote string,
 ) string {
 	var b strings.Builder
 
@@ -158,9 +170,16 @@ func buildReplyPrompt(
 		b.WriteString(fmt.Sprintf("- Description: %s\n", business.Description))
 	}
 	b.WriteString(fmt.Sprintf("- Currency: %s\n", defaultCurrency(business.Currency)))
-	if conv != nil && conv.CustomerName != "" {
+	if conv != nil && conv.CustomerNameKnown && conv.CustomerName != "" {
 		b.WriteString(fmt.Sprintf("- Customer Name: %s\n", conv.CustomerName))
 	}
+	// CUSTOMER NAME KNOWN tells the model whether it may check out at all. A
+	// WhatsApp buyer starts with no name on file; the model must ask once.
+	nameKnown := false
+	if conv != nil {
+		nameKnown = conv.CustomerNameKnown
+	}
+	b.WriteString(fmt.Sprintf("- Customer Name Known: %t\n", nameKnown))
 	if len(business.PaymentMethods) > 0 {
 		b.WriteString("- Configured payment methods:\n")
 		for _, method := range business.PaymentMethods {
@@ -201,6 +220,18 @@ func buildReplyPrompt(
 		}
 	}
 
+	// The live look-up result tells the model what has already been searched, so
+	// it does not repeat a query and never fills a gap by guessing.
+	b.WriteString("\nLIVE LOOKUP RESULTS:\n")
+	if strings.TrimSpace(lookupNote) == "" {
+		b.WriteString("(No live look-up yet. The list above is a first pass. Use action=catalog_search to search the live shop again.)\n")
+	} else {
+		b.WriteString(lookupNote)
+		if !strings.HasSuffix(lookupNote, "\n") {
+			b.WriteString("\n")
+		}
+	}
+
 	b.WriteString("\nRECENT CONVERSATION HISTORY:\n")
 	if len(history) == 0 {
 		b.WriteString("(First message in conversation.)\n")
@@ -230,7 +261,22 @@ func decisionSchema() map[string]any {
 		"properties": map[string]any{
 			"action": map[string]any{
 				"type": "string",
-				"enum": []string{"reply", "recommend_products", "recommend_payment_methods", "recommend_bank_accounts", "update_cart", "negotiate", "start_checkout", "handover_human"},
+				"enum": []string{"reply", "recommend_products", "recommend_payment_methods", "recommend_bank_accounts", "track_order", "update_cart", "negotiate", "start_checkout", "handover_human", "catalog_search"},
+			},
+			"catalog": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"queries": map[string]any{
+						"type":        "array",
+						"description": "One to three short search phrases for the live shop.",
+						"items":       map[string]any{"type": "string"},
+					},
+					"skus": map[string]any{
+						"type":        "array",
+						"description": "Exact variant SKUs to look up.",
+						"items":       map[string]any{"type": "string"},
+					},
+				},
 			},
 			"reply_text": map[string]any{"type": "string"},
 			"product_ids": map[string]any{
@@ -258,6 +304,10 @@ func decisionSchema() map[string]any {
 					},
 					"clear": map[string]any{"type": "boolean"},
 				},
+			},
+			"customer_name": map[string]any{
+				"type":        "string",
+				"description": "The customer's real name when their latest message gives one; omit otherwise.",
 			},
 			"checkout": map[string]any{
 				"type": "object",
@@ -300,6 +350,8 @@ func normalizeAction(action string) string {
 		return recommendPaymentMethodsAction
 	case "recommend_bank_accounts":
 		return "recommend_bank_accounts"
+	case "track_order", "track", "order_tracking", "where_is_my_order":
+		return trackOrderAction
 	case "handover_human":
 		return "handover_human"
 	case "update_cart", "edit_cart", "cart_update":
@@ -308,6 +360,8 @@ func normalizeAction(action string) string {
 		return "negotiate"
 	case "start_checkout", "checkout", "pay", "proceed_to_checkout":
 		return "start_checkout"
+	case "catalog_search", "search_products", "search_catalogue", "lookup_products", "get_product":
+		return catalogSearchAction
 	default:
 		return "reply"
 	}
@@ -512,10 +566,65 @@ func writeOrderContext(b *strings.Builder, orderCtx *OrderContext, currency stri
 	if delivery.State != "" {
 		b.WriteString("- Delivery status: " + delivery.State + "\n")
 	}
+	if delivery.RiderAssigned {
+		b.WriteString("- Rider assigned: yes\n")
+	} else if delivery.State == "assigned" || delivery.State == "accepted" || delivery.State == "arrived" || delivery.State == "picked_up" || delivery.State == "in_transit" {
+		b.WriteString("- Rider assigned: yes\n")
+	} else {
+		b.WriteString("- Rider assigned: no\n")
+	}
+	if delivery.AssignedAt != nil {
+		fmt.Fprintf(b, "- Rider assigned at: %s\n", delivery.AssignedAt.UTC().Format(time.RFC3339))
+	}
+	if delivery.AcceptedAt != nil {
+		fmt.Fprintf(b, "- Rider accepted at: %s\n", delivery.AcceptedAt.UTC().Format(time.RFC3339))
+	}
+	if delivery.PickedUpAt != nil {
+		fmt.Fprintf(b, "- Picked up at: %s\n", delivery.PickedUpAt.UTC().Format(time.RFC3339))
+	}
+	if delivery.DeliveredAt != nil {
+		fmt.Fprintf(b, "- Delivered at: %s\n", delivery.DeliveredAt.UTC().Format(time.RFC3339))
+	}
+	if delivery.PickupProofRecorded {
+		b.WriteString("- Pickup photo recorded: yes\n")
+	} else {
+		b.WriteString("- Pickup photo recorded: no\n")
+	}
+	if delivery.PickupProofAt != nil {
+		fmt.Fprintf(b, "- Pickup photo at: %s\n", delivery.PickupProofAt.UTC().Format(time.RFC3339))
+	}
+	if delivery.DeliveryProofRecorded {
+		b.WriteString("- Delivery photo recorded: yes\n")
+	} else {
+		b.WriteString("- Delivery photo recorded: no\n")
+	}
+	if delivery.DeliveryProofAt != nil {
+		fmt.Fprintf(b, "- Delivery photo at: %s\n", delivery.DeliveryProofAt.UTC().Format(time.RFC3339))
+	}
 	if delivery.RiderName != "" {
 		b.WriteString("- Rider: " + delivery.RiderName)
 		if delivery.RiderPhone != "" {
 			b.WriteString(" (" + delivery.RiderPhone + ")")
+		}
+		b.WriteString("\n")
+	}
+	if delivery.RiderVehicleType != "" || delivery.RiderVehiclePlate != "" {
+		vehicle := strings.TrimSpace(delivery.RiderVehicleType)
+		if vehicle == "" {
+			vehicle = "vehicle"
+		}
+		if delivery.RiderVehiclePlate != "" {
+			vehicle += " - " + strings.TrimSpace(delivery.RiderVehiclePlate)
+		}
+		b.WriteString("- Rider vehicle: " + vehicle + "\n")
+	}
+	// The exact place appears here only while the parcel is moving. After
+	// delivery the context carries no coordinates, so the model has nothing
+	// to repeat.
+	if delivery.RiderLatitude != nil && delivery.RiderLongitude != nil {
+		fmt.Fprintf(b, "- Rider location now: %.6f, %.6f", *delivery.RiderLatitude, *delivery.RiderLongitude)
+		if delivery.RiderLocationUpdatedAt != nil {
+			fmt.Fprintf(b, " (updated %s)", delivery.RiderLocationUpdatedAt.UTC().Format(time.RFC3339))
 		}
 		b.WriteString("\n")
 	}

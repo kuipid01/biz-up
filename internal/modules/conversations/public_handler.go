@@ -411,13 +411,17 @@ func (h *Handler) DeliveryCheckout(c fiber.Ctx) error {
 		return err
 	}
 	var dto struct {
-		Method    string `json:"method"`
-		QuoteHash string `json:"quote_hash"`
+		Method          string `json:"method"`
+		FulfillmentMode string `json:"fulfillment_mode"`
+		QuoteHash       string `json:"quote_hash"`
 	}
 	if err := c.Bind().JSON(&dto); err != nil {
 		return apperrors.Invalid(fmt.Errorf("invalid checkout request"))
 	}
-	message, handover, err := h.service.RunWebCheckout(c.Context(), conv, dto.Method, dto.QuoteHash)
+	if dto.FulfillmentMode != "" && dto.FulfillmentMode != "delivery" && dto.FulfillmentMode != "pickup" {
+		return apperrors.Invalid(fmt.Errorf("invalid fulfillment mode"))
+	}
+	message, handover, err := h.service.RunWebCheckout(c.Context(), conv, dto.Method, dto.FulfillmentMode, dto.QuoteHash)
 	if err != nil {
 		return err
 	}
@@ -438,4 +442,15 @@ func (h *Handler) PublicProduct(c fiber.Ctx) error {
 		return err
 	}
 	return c.JSON(product)
+}
+
+// PublicOrder serves one customer order page from its signed token. An
+// invalid, expired or tampered token gets a plain not-found: the page never
+// reveals which part of the link was wrong.
+func (h *Handler) PublicOrder(c fiber.Ctx) error {
+	view, err := h.service.PublicOrder(c.Context(), c.Params("token"))
+	if err != nil || view == nil {
+		return apperrors.NotFound(fmt.Errorf("order not found"))
+	}
+	return c.JSON(view)
 }
