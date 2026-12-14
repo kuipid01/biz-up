@@ -14,6 +14,7 @@ func (s *Service) AssignForOrder(ctx context.Context, businessID, orderID, rider
 	if err != nil {
 		return nil, err
 	}
+	s.notifyCustomer(ctx, d)
 	riderIDValue := ""
 	if d.RiderID != nil {
 		riderIDValue = d.RiderID.String()

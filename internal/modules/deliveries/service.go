@@ -28,6 +28,9 @@ type Service struct {
 	// orderSettler marks an order paid when cash is collected. Nil turns the
 	// cash step into a clear setup error.
 	orderSettler orderSettler
+	// customerNotifier posts automatic delivery status messages into the
+	// customer's WhatsApp conversation. Nil means no automatic messages.
+	customerNotifier CustomerNotifier
 }
 
 func NewService(repo *Repository) *Service { return &Service{repo: repo} }
@@ -84,7 +87,11 @@ func (s *Service) Assign(ctx context.Context, businessID, deliveryID, riderID uu
 	if riderID == uuid.Nil || actor == nil || *actor == uuid.Nil {
 		return nil, fmt.Errorf("rider and signed-in actor are required")
 	}
-	return s.repo.Assign(ctx, businessID, deliveryID, riderID, *actor, strings.TrimSpace(note))
+	delivery, err := s.repo.Assign(ctx, businessID, deliveryID, riderID, *actor, strings.TrimSpace(note))
+	if err == nil && delivery != nil {
+		s.notifyCustomer(ctx, delivery)
+	}
+	return delivery, err
 }
 
 // AssignOrder is the merchant-facing bridge from an order detail page. It
@@ -95,7 +102,11 @@ func (s *Service) AssignOrder(ctx context.Context, businessID, orderID, riderID 
 	if riderID == uuid.Nil || actor == nil || *actor == uuid.Nil {
 		return nil, fmt.Errorf("rider and signed-in actor are required")
 	}
-	return s.repo.AssignForOrder(ctx, businessID, orderID, riderID, 0, actor, strings.TrimSpace(note))
+	delivery, err := s.repo.AssignForOrder(ctx, businessID, orderID, riderID, 0, actor, strings.TrimSpace(note))
+	if err == nil && delivery != nil {
+		s.notifyCustomer(ctx, delivery)
+	}
+	return delivery, err
 }
 
 func (s *Service) SetRiderPhoto(ctx context.Context, businessID, riderID uuid.UUID, photoURL string) error {
@@ -134,7 +145,11 @@ func (s *Service) Transition(ctx context.Context, businessID, deliveryID uuid.UU
 	if actor == nil || *actor == uuid.Nil {
 		return nil, fmt.Errorf("signed-in actor is required")
 	}
-	return s.repo.Transition(ctx, businessID, deliveryID, *actor, in)
+	delivery, err := s.repo.Transition(ctx, businessID, deliveryID, *actor, in)
+	if err == nil && delivery != nil {
+		s.notifyCustomer(ctx, delivery)
+	}
+	return delivery, err
 }
 func knownStatus(status string) bool {
 	switch status {

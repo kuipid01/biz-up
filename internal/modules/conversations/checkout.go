@@ -160,7 +160,27 @@ func (s *Service) deliveryContext(ctx context.Context, conv *Conversation, draft
 			out.State = delivery.Status
 			out.RiderName = delivery.RiderName
 			out.RiderPhone = delivery.RiderPhone
+			out.RiderAssigned = delivery.RiderID != nil || delivery.RiderName != ""
+			out.AssignedAt = delivery.AssignedAt
+			out.AcceptedAt = delivery.AcceptedAt
+			out.PickedUpAt = delivery.PickedUpAt
+			out.DeliveredAt = delivery.DeliveredAt
+			out.PickupProofRecorded = strings.TrimSpace(delivery.PickupProofURL) != ""
+			out.PickupProofAt = delivery.PickupProofAt
+			out.DeliveryProofRecorded = strings.TrimSpace(delivery.DeliveryProofURL) != ""
+			out.DeliveryProofAt = delivery.DeliveryProofAt
+			out.RiderVehicleType = delivery.RiderVehicleType
+			out.RiderVehiclePlate = delivery.RiderVehiclePlate
 			out.ETAMinutes = delivery.ETAMinutes
+			// Privacy rule: the rider's exact place enters the model context
+			// only while the parcel is travelling. After delivery (or failed,
+			// returned, cancelled) the coordinates are never copied here, so
+			// the model cannot repeat them even when asked.
+			if assistant.DeliveryLocationVisible(delivery.Status) && delivery.CurrentLatitude != nil && delivery.CurrentLongitude != nil {
+				out.RiderLatitude = delivery.CurrentLatitude
+				out.RiderLongitude = delivery.CurrentLongitude
+				out.RiderLocationUpdatedAt = delivery.LocationUpdatedAt
+			}
 			if out.Address == nil && strings.TrimSpace(delivery.AddressLine1) != "" {
 				out.Address = &assistant.DeliveryAddress{
 					Recipient: delivery.Recipient, Phone: delivery.Phone,

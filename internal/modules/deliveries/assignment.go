@@ -184,5 +184,9 @@ func (s *Service) AssignBest(ctx context.Context, businessID, deliveryID uuid.UU
 	if rule == AssignmentNearest && s.repo.destinationPoint(ctx, businessID, deliveryID) != nil {
 		note = "Picked as the closest free rider."
 	}
-	return s.repo.Assign(ctx, businessID, deliveryID, *riderID, *actor, note)
+	assigned, err := s.repo.Assign(ctx, businessID, deliveryID, *riderID, *actor, note)
+	if err == nil && assigned != nil {
+		s.notifyCustomer(ctx, assigned)
+	}
+	return assigned, err
 }

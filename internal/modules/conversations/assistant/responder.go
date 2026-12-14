@@ -19,6 +19,9 @@ const (
 	replyAction                   = "reply"
 	recommendProductsAction       = "recommend_products"
 	recommendPaymentMethodsAction = "recommend_payment_methods"
+	// trackOrderAction asks the server to compose the order-tracking reply
+	// from authoritative delivery facts. The model never writes those facts.
+	trackOrderAction = "track_order"
 )
 
 // catalogSearchAction asks the server to run a live shop look-up before the
@@ -42,7 +45,7 @@ Rules you MUST follow:
 12. DELIVERY CONTEXT is authoritative. Never invent delivery fees, riders, ETAs or tracking numbers, and never promise a delivery date that is not there.
 13. When delivery is required and no address is stored, call start_checkout; the server returns the secure address page link. Send that link exactly as given.
 14. When DELIVERY CONTEXT shows an address awaiting confirmation and the customer agrees to it, call start_checkout. If they want a different address, send the address page link from the order context.
-15. When the customer asks where their order is, answer from the delivery status, rider details and tracking link in DELIVERY CONTEXT — a plain "it has shipped" style answer is fine there. If DELIVERY CONTEXT has no status or tracking for the order they mean, say you are checking and hand over; never guess. Hand over for address changes after dispatch, failed deliveries or refunds.
+15. When the customer asks where their order is, set action="track_order" and leave reply_text empty. The server composes the tracking reply from DELIVERY CONTEXT — rider assigned or not, pickup and delivery proof, rider contact while moving, and the rider's exact location only while the delivery is in progress. Never write delivery facts yourself. If DELIVERY CONTEXT has no status for the order they mean, the server says so; hand over for address changes after dispatch, failed deliveries or refunds.
 16. When the customer asks for a lower price on an item already in the cart, check PRICING CONTEXT. If that SKU has negotiation_enabled and room above the lowest allowed price, set action="negotiate" with negotiate.sku and negotiate.amount_minor (your proposed unit price in minor units). Never write the discounted amount in reply_text; the server sends the validated price.
 17. Only negotiate a line that is already in the cart. If the customer wants a discount on something not in the cart, add it with update_cart first. Never negotiate when PRICING CONTEXT marks the line as requiring review or as fixed price.
 18. The catalogue section is a live look-up, not the whole shop. When the customer asks for something that is not in the list, or the list looks too small, or you want to check a different word for the same item, set action="catalog_search" and put one to three short search phrases in catalog.queries, or exact SKUs in catalog.skus. The server searches the live shop and adds the result to LIVE LOOKUP RESULTS before your next turn. Never invent an item to fill a gap. Do not repeat the same search twice.
@@ -258,7 +261,7 @@ func decisionSchema() map[string]any {
 		"properties": map[string]any{
 			"action": map[string]any{
 				"type": "string",
-				"enum": []string{"reply", "recommend_products", "recommend_payment_methods", "recommend_bank_accounts", "update_cart", "negotiate", "start_checkout", "handover_human", "catalog_search"},
+				"enum": []string{"reply", "recommend_products", "recommend_payment_methods", "recommend_bank_accounts", "track_order", "update_cart", "negotiate", "start_checkout", "handover_human", "catalog_search"},
 			},
 			"catalog": map[string]any{
 				"type": "object",
@@ -347,6 +350,8 @@ func normalizeAction(action string) string {
 		return recommendPaymentMethodsAction
 	case "recommend_bank_accounts":
 		return "recommend_bank_accounts"
+	case "track_order", "track", "order_tracking", "where_is_my_order":
+		return trackOrderAction
 	case "handover_human":
 		return "handover_human"
 	case "update_cart", "edit_cart", "cart_update":
@@ -561,10 +566,65 @@ func writeOrderContext(b *strings.Builder, orderCtx *OrderContext, currency stri
 	if delivery.State != "" {
 		b.WriteString("- Delivery status: " + delivery.State + "\n")
 	}
+	if delivery.RiderAssigned {
+		b.WriteString("- Rider assigned: yes\n")
+	} else if delivery.State == "assigned" || delivery.State == "accepted" || delivery.State == "arrived" || delivery.State == "picked_up" || delivery.State == "in_transit" {
+		b.WriteString("- Rider assigned: yes\n")
+	} else {
+		b.WriteString("- Rider assigned: no\n")
+	}
+	if delivery.AssignedAt != nil {
+		fmt.Fprintf(b, "- Rider assigned at: %s\n", delivery.AssignedAt.UTC().Format(time.RFC3339))
+	}
+	if delivery.AcceptedAt != nil {
+		fmt.Fprintf(b, "- Rider accepted at: %s\n", delivery.AcceptedAt.UTC().Format(time.RFC3339))
+	}
+	if delivery.PickedUpAt != nil {
+		fmt.Fprintf(b, "- Picked up at: %s\n", delivery.PickedUpAt.UTC().Format(time.RFC3339))
+	}
+	if delivery.DeliveredAt != nil {
+		fmt.Fprintf(b, "- Delivered at: %s\n", delivery.DeliveredAt.UTC().Format(time.RFC3339))
+	}
+	if delivery.PickupProofRecorded {
+		b.WriteString("- Pickup photo recorded: yes\n")
+	} else {
+		b.WriteString("- Pickup photo recorded: no\n")
+	}
+	if delivery.PickupProofAt != nil {
+		fmt.Fprintf(b, "- Pickup photo at: %s\n", delivery.PickupProofAt.UTC().Format(time.RFC3339))
+	}
+	if delivery.DeliveryProofRecorded {
+		b.WriteString("- Delivery photo recorded: yes\n")
+	} else {
+		b.WriteString("- Delivery photo recorded: no\n")
+	}
+	if delivery.DeliveryProofAt != nil {
+		fmt.Fprintf(b, "- Delivery photo at: %s\n", delivery.DeliveryProofAt.UTC().Format(time.RFC3339))
+	}
 	if delivery.RiderName != "" {
 		b.WriteString("- Rider: " + delivery.RiderName)
 		if delivery.RiderPhone != "" {
 			b.WriteString(" (" + delivery.RiderPhone + ")")
+		}
+		b.WriteString("\n")
+	}
+	if delivery.RiderVehicleType != "" || delivery.RiderVehiclePlate != "" {
+		vehicle := strings.TrimSpace(delivery.RiderVehicleType)
+		if vehicle == "" {
+			vehicle = "vehicle"
+		}
+		if delivery.RiderVehiclePlate != "" {
+			vehicle += " - " + strings.TrimSpace(delivery.RiderVehiclePlate)
+		}
+		b.WriteString("- Rider vehicle: " + vehicle + "\n")
+	}
+	// The exact place appears here only while the parcel is moving. After
+	// delivery the context carries no coordinates, so the model has nothing
+	// to repeat.
+	if delivery.RiderLatitude != nil && delivery.RiderLongitude != nil {
+		fmt.Fprintf(b, "- Rider location now: %.6f, %.6f", *delivery.RiderLatitude, *delivery.RiderLongitude)
+		if delivery.RiderLocationUpdatedAt != nil {
+			fmt.Fprintf(b, " (updated %s)", delivery.RiderLocationUpdatedAt.UTC().Format(time.RFC3339))
 		}
 		b.WriteString("\n")
 	}

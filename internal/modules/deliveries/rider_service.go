@@ -177,5 +177,9 @@ func (s *Service) RiderTransition(ctx context.Context, identity *RiderIdentity, 
 	if !knownStatus(in.Status) {
 		return nil, fmt.Errorf("unknown delivery status")
 	}
-	return s.repo.RiderTransition(ctx, identity.Session.BusinessID, identity.Session.RiderID, deliveryID, in)
+	delivery, err := s.repo.RiderTransition(ctx, identity.Session.BusinessID, identity.Session.RiderID, deliveryID, in)
+	if err == nil && delivery != nil {
+		s.notifyCustomer(ctx, delivery)
+	}
+	return delivery, err
 }

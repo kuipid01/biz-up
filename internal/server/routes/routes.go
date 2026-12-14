@@ -531,6 +531,10 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 	// then bank transfer or PayConnect instructions using the same services as
 	// the API. All of them are resolved lazily per assistant job.
 	conversationService.SetAssistantCheckout(orderService, automationsService, deliveryService)
+	// Automatic delivery updates go straight into the customer's WhatsApp
+	// conversation with no model call. The deterministic client id keeps a
+	// retried status change from posting twice.
+	deliveryService.SetCustomerNotifier(conversationService)
 	conversationService.SetCustomerAddresses(customerService)
 	conversationService.SetDeliveryHubQuote(deliveryHubService)
 	// Discounts go through the same policy engine the dashboard configures, so

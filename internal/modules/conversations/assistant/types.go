@@ -247,6 +247,47 @@ type DeliveryContext struct {
 	RiderPhone string
 	ETAMinutes *int
 	Shipment   *ShipmentContext
+	// RiderAssigned is true once a rider holds the job. The name and phone
+	// above stay empty until then, so the model never greets a rider who
+	// does not exist yet.
+	RiderAssigned bool
+	// AssignedAt, AcceptedAt, PickedUpAt and DeliveredAt are the recorded
+	// moments of each step, when the delivery has reached them.
+	AssignedAt  *time.Time
+	AcceptedAt  *time.Time
+	PickedUpAt  *time.Time
+	DeliveredAt *time.Time
+	// PickupProofRecorded and DeliveryProofRecorded say whether the rider
+	// sent the pickup and delivery photos. The photos themselves are never
+	// put in the prompt; only the fact that they exist matters to the reply.
+	PickupProofRecorded   bool
+	PickupProofAt         *time.Time
+	DeliveryProofRecorded bool
+	DeliveryProofAt       *time.Time
+	// RiderVehicleType and RiderVehiclePlate help the customer spot the
+	// rider at the door.
+	RiderVehicleType  string
+	RiderVehiclePlate string
+	// RiderLatitude and RiderLongitude are the rider's exact last reported
+	// place. They are set only while the delivery is in progress (see
+	// DeliveryLocationVisible); after delivery the context carries no
+	// location at all.
+	RiderLatitude          *float64
+	RiderLongitude         *float64
+	RiderLocationUpdatedAt *time.Time
+}
+
+// DeliveryLocationVisible reports whether the rider's exact location may be
+// shared for a delivery in this state. True only while the parcel is moving:
+// a rider is assigned, on the way to the store, or carrying the parcel. Once
+// the delivery is delivered, failed, returned or cancelled, the exact place
+// is hidden.
+func DeliveryLocationVisible(state string) bool {
+	switch strings.ToLower(strings.TrimSpace(state)) {
+	case "assigned", "accepted", "arrived", "picked_up", "in_transit":
+		return true
+	}
+	return false
 }
 
 // IsEmpty reports whether the customer has nothing in the cart yet.

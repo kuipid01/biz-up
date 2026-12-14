@@ -220,6 +220,8 @@ func (s *Sink) processJob(ctx context.Context, workerID int, job replyJob) {
 		s.sendReply(runCtx, log, conv, clientID, PaymentMethodsText(orderCtx.Payment, currency), started)
 	case "recommend_bank_accounts":
 		s.sendReply(runCtx, log, conv, clientID, BankAccountsText(orderCtx.Payment), started)
+	case trackOrderAction:
+		s.sendReply(runCtx, log, conv, clientID, TrackOrderText(orderCtx), started)
 	case "start_checkout":
 		s.executeCheckout(runCtx, log, conv, clientID, decision, job.text, started)
 	default:
