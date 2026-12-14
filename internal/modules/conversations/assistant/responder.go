@@ -21,6 +21,10 @@ const (
 	recommendPaymentMethodsAction = "recommend_payment_methods"
 )
 
+// catalogSearchAction asks the server to run a live shop look-up before the
+// model writes its reply. It never reaches the customer.
+const catalogSearchAction = "catalog_search"
+
 const assistantSystemPrompt = `You are a helpful, concise WhatsApp shopping assistant for the merchant store described in the context.
 
 Rules you MUST follow:
@@ -40,7 +44,8 @@ Rules you MUST follow:
 14. When DELIVERY CONTEXT shows an address awaiting confirmation and the customer agrees to it, call start_checkout. If they want a different address, send the address page link from the order context.
 15. When the customer asks where their order is, answer from the delivery status, rider details and tracking link in DELIVERY CONTEXT — a plain "it has shipped" style answer is fine there. If DELIVERY CONTEXT has no status or tracking for the order they mean, say you are checking and hand over; never guess. Hand over for address changes after dispatch, failed deliveries or refunds.
 16. When the customer asks for a lower price on an item already in the cart, check PRICING CONTEXT. If that SKU has negotiation_enabled and room above the lowest allowed price, set action="negotiate" with negotiate.sku and negotiate.amount_minor (your proposed unit price in minor units). Never write the discounted amount in reply_text; the server sends the validated price.
-17. Only negotiate a line that is already in the cart. If the customer wants a discount on something not in the cart, add it with update_cart first. Never negotiate when PRICING CONTEXT marks the line as requiring review or as fixed price.`
+17. Only negotiate a line that is already in the cart. If the customer wants a discount on something not in the cart, add it with update_cart first. Never negotiate when PRICING CONTEXT marks the line as requiring review or as fixed price.
+18. The catalogue section is a live look-up, not the whole shop. When the customer asks for something that is not in the list, or the list looks too small, or you want to check a different word for the same item, set action="catalog_search" and put one to three short search phrases in catalog.queries, or exact SKUs in catalog.skus. The server searches the live shop and adds the result to LIVE LOOKUP RESULTS before your next turn. Never invent an item to fill a gap. Do not repeat the same search twice.`
 
 // generateDecision runs Stage 2 structured AI generation against the grounded
 // store context and validates any returned product IDs against matchedProducts.
@@ -54,8 +59,9 @@ func (s *Sink) generateDecision(
 	orderCtx *OrderContext,
 	latestText string,
 	mediaType string,
+	lookupNote string,
 ) (assistantDecision, error) {
-	prompt := buildReplyPrompt(business, conv, history, matchedProducts, orderCtx, latestText, mediaType)
+	prompt := buildReplyPrompt(business, conv, history, matchedProducts, orderCtx, latestText, mediaType, lookupNote)
 
 	log.Info("AI assistant calling model for grounded reply",
 		"event", "assistant.ai.request.started",
@@ -146,6 +152,7 @@ func buildReplyPrompt(
 	orderCtx *OrderContext,
 	latestText string,
 	mediaType string,
+	lookupNote string,
 ) string {
 	var b strings.Builder
 
@@ -201,6 +208,18 @@ func buildReplyPrompt(
 		}
 	}
 
+	// The live look-up result tells the model what has already been searched, so
+	// it does not repeat a query and never fills a gap by guessing.
+	b.WriteString("\nLIVE LOOKUP RESULTS:\n")
+	if strings.TrimSpace(lookupNote) == "" {
+		b.WriteString("(No live look-up yet. The list above is a first pass. Use action=catalog_search to search the live shop again.)\n")
+	} else {
+		b.WriteString(lookupNote)
+		if !strings.HasSuffix(lookupNote, "\n") {
+			b.WriteString("\n")
+		}
+	}
+
 	b.WriteString("\nRECENT CONVERSATION HISTORY:\n")
 	if len(history) == 0 {
 		b.WriteString("(First message in conversation.)\n")
@@ -230,7 +249,22 @@ func decisionSchema() map[string]any {
 		"properties": map[string]any{
 			"action": map[string]any{
 				"type": "string",
-				"enum": []string{"reply", "recommend_products", "recommend_payment_methods", "recommend_bank_accounts", "update_cart", "negotiate", "start_checkout", "handover_human"},
+				"enum": []string{"reply", "recommend_products", "recommend_payment_methods", "recommend_bank_accounts", "update_cart", "negotiate", "start_checkout", "handover_human", "catalog_search"},
+			},
+			"catalog": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"queries": map[string]any{
+						"type":        "array",
+						"description": "One to three short search phrases for the live shop.",
+						"items":       map[string]any{"type": "string"},
+					},
+					"skus": map[string]any{
+						"type":        "array",
+						"description": "Exact variant SKUs to look up.",
+						"items":       map[string]any{"type": "string"},
+					},
+				},
 			},
 			"reply_text": map[string]any{"type": "string"},
 			"product_ids": map[string]any{
@@ -308,6 +342,8 @@ func normalizeAction(action string) string {
 		return "negotiate"
 	case "start_checkout", "checkout", "pay", "proceed_to_checkout":
 		return "start_checkout"
+	case "catalog_search", "search_products", "search_catalogue", "lookup_products", "get_product":
+		return catalogSearchAction
 	default:
 		return "reply"
 	}

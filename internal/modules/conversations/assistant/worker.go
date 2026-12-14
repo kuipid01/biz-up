@@ -158,8 +158,9 @@ func (s *Sink) processJob(ctx context.Context, workerID int, job replyJob) {
 	}
 
 	// Step 6: Ask AI for a grounded decision (reply, products, cart edit, checkout
-	// or handover).
-	decision, err := s.generateDecision(runCtx, log, business, conv, history, products, orderCtx, job.text, job.mediaType)
+	// or handover). The model may search the live shop before it answers, so a
+	// big catalogue or an odd word never becomes a guessed answer.
+	decision, products, err := s.generateDecisionWithLookup(runCtx, log, business, conv, history, products, orderCtx, job.text, job.mediaType)
 	if err != nil {
 		log.Error("AI assistant reply generation failed",
 			"event", "assistant.ai.failed",

@@ -70,12 +70,15 @@ type fakeStore struct {
 	activeCount    int64
 	activeCountErr error
 	products       []StoreProduct
-	searchTerms    [][]string
-	replies        []ReplyRequest
-	handovers      []HandoverRequest
-	orderContext   *OrderContext
-	cartUpdates    []CartUpdateRequest
-	checkouts      []CheckoutRequest
+	// searchByTerm, when set, returns the listed products for a matching term
+	// so a test can prove the live look-up changes the result.
+	searchByTerm map[string][]StoreProduct
+	searchTerms  [][]string
+	replies      []ReplyRequest
+	handovers    []HandoverRequest
+	orderContext *OrderContext
+	cartUpdates  []CartUpdateRequest
+	checkouts    []CheckoutRequest
 }
 
 func (s *fakeStore) GetConversation(_ context.Context, _, _ uuid.UUID) (*ConversationInfo, error) {
@@ -107,6 +110,14 @@ func (s *fakeStore) SearchActiveProducts(_ context.Context, _ uuid.UUID, terms [
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.searchTerms = append(s.searchTerms, terms)
+	if len(s.searchByTerm) > 0 {
+		for _, term := range terms {
+			if found, ok := s.searchByTerm[strings.ToLower(strings.TrimSpace(term))]; ok {
+				return found, nil
+			}
+		}
+		return nil, nil
+	}
 	return s.products, nil
 }
 

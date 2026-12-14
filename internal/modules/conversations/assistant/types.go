@@ -502,6 +502,61 @@ type assistantDecision struct {
 	CartEdit       *cartEdit        `json:"cart_edit,omitempty"`
 	Checkout       *checkoutIntent  `json:"checkout,omitempty"`
 	Negotiate      *negotiateIntent `json:"negotiate,omitempty"`
+	// Catalog is the model's live look-up request. The server runs it against
+	// the live shop and adds the results before the model writes a reply.
+	Catalog *catalogQuery `json:"catalog,omitempty"`
+}
+
+// catalogQuery is one live product look-up. Queries are short search phrases;
+// SKUs are exact variant codes. Both are optional, but at least one is needed.
+type catalogQuery struct {
+	Queries []string `json:"queries,omitempty"`
+	SKUs    []string `json:"skus,omitempty"`
+}
+
+// empty reports whether the model asked for a look-up without any search text.
+func (q *catalogQuery) empty() bool {
+	if q == nil {
+		return true
+	}
+	for _, query := range q.Queries {
+		if strings.TrimSpace(query) != "" {
+			return false
+		}
+	}
+	for _, sku := range q.SKUs {
+		if strings.TrimSpace(sku) != "" {
+			return false
+		}
+	}
+	return true
+}
+
+// terms flattens the request into the search terms the store query accepts.
+func (q *catalogQuery) terms() []string {
+	if q == nil {
+		return nil
+	}
+	out := make([]string, 0, len(q.Queries)+len(q.SKUs))
+	seen := make(map[string]bool, cap(out))
+	for _, list := range [][]string{q.Queries, q.SKUs} {
+		for _, item := range list {
+			clean := strings.TrimSpace(item)
+			if clean == "" {
+				continue
+			}
+			key := strings.ToLower(clean)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			out = append(out, clean)
+			if len(out) == 8 {
+				return out
+			}
+		}
+	}
+	return out
 }
 
 // cartEdit is the model's requested change to the living cart.
