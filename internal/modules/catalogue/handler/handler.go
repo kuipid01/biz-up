@@ -155,11 +155,20 @@ func detectVideo(data []byte) (string, string, bool) {
 	case "video/quicktime":
 		return contentType, ".mov", true
 	}
-	if len(data) >= 12 && string(data[4:8]) == "ftyp" {
-		switch string(data[8:12]) {
+	// Some phone recorders write a free, wide or skip box before ftyp, so the
+	// ftyp marker can sit later than byte 4. Look for it in the first 64 bytes.
+	limit := len(data)
+	if limit > 64 {
+		limit = 64
+	}
+	for offset := 4; offset+8 <= limit; offset++ {
+		if string(data[offset:offset+4]) != "ftyp" {
+			continue
+		}
+		switch string(data[offset+4 : offset+8]) {
 		case "qt  ":
 			return "video/quicktime", ".mov", true
-		case "mp41", "mp42", "isom", "iso2", "avc1", "M4V ", "dash":
+		case "mp41", "mp42", "isom", "iso2", "iso5", "iso6", "avc1", "M4V ", "dash", "msnv", "MSNV":
 			return "video/mp4", ".mp4", true
 		}
 	}

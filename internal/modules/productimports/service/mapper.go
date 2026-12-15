@@ -512,16 +512,19 @@ func (service *Service) SuggestMapping(
 	if len(csvData) == 0 || len(csvData) > maxUploadBytes {
 		return nil, apperrors.Invalid(fmt.Errorf("CSV file must be between 1 byte and 20 MiB"))
 	}
-	if categoryID == uuid.Nil {
-		return nil, apperrors.Invalid(fmt.Errorf("category_id is required"))
-	}
 	headers, samples, err := readCSVPreview(csvData, maxMappingSamples)
 	if err != nil {
 		return nil, err
 	}
-	_, schema, err := service.schemas.AttributeSchema(ctx, businessID, categoryID)
-	if err != nil {
-		return nil, err
+	// The category is optional here. A CSV with its own category column can be
+	// mapped without a default category; category fields come only from a
+	// chosen default category, so they stay empty when none was picked.
+	var schema []repository.SchemaAttribute
+	if categoryID != uuid.Nil {
+		_, schema, err = service.schemas.AttributeSchema(ctx, businessID, categoryID)
+		if err != nil {
+			return nil, err
+		}
 	}
 	suggestion, err := service.mapper.Suggest(ctx, ColumnMappingInput{
 		CategoryID: categoryID,

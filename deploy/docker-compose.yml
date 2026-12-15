@@ -1,0 +1,53 @@
+name: biztika
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: biztika_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: biztika
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
+      POSTGRES_DB: biztika
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - biztika_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U biztika -d biztika"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  api:
+    build: .
+    image: biztika-api:latest
+    container_name: biztika_api
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      APP_NAME: Biztika
+      ENVIRONMENT: production
+      PORT: 8080
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_USER: biztika
+      DB_PASSWORD: ${DB_PASSWORD}
+      DB_NAME: biztika
+      DB_SECURE: "false"
+      CORS_ALLOWED_ORIGINS: https://biztika.itsjetvory.com,https://www.biztika.itsjetvory.com,https://bizup.itsjetvory.com,https://www.bizup.itsjetvory.com
+      GOOGLE_REDIRECT_URL: https://apibizup.itsjetvory.com/api/v1/auth/google/callback
+      IMPORT_STORAGE_DIR: /app/var/imports
+    ports:
+      - "127.0.0.1:8091:8080"
+    volumes:
+      - biztika_imports:/app/var/imports
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  biztika_pgdata:
+  biztika_imports:

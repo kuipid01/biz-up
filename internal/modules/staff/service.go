@@ -240,10 +240,18 @@ func (s *Service) Invite(ctx context.Context, actorID, businessID uuid.UUID, in 
 		return nil, err
 	}
 	if !seats.Subscribed {
-		return nil, apperrors.Conflict(fmt.Errorf("choose a subscription plan before inviting staff"))
+		return nil, apperrors.WithCode(
+			apperrors.Conflict(fmt.Errorf("choose a subscription plan before inviting staff")),
+			"staff_plan_required",
+			"Choose a paid plan before you invite staff.",
+		)
 	}
 	if seats.Limit > 0 && seats.Used >= int64(seats.Limit) {
-		return nil, apperrors.Conflict(fmt.Errorf("your %s plan includes %d staff seat%s; upgrade your plan to invite more", seats.PlanName, seats.Limit, map[bool]string{true: "", false: "s"}[seats.Limit == 1]))
+		return nil, apperrors.WithCode(
+			apperrors.Conflict(fmt.Errorf("your %s plan includes %d staff seat%s; upgrade your plan to invite more", seats.PlanName, seats.Limit, map[bool]string{true: "", false: "s"}[seats.Limit == 1])),
+			"staff_seat_limit",
+			fmt.Sprintf("Your %s plan is full: %d of %d seats are used. Upgrade your plan to invite more people.", seats.PlanName, seats.Used, seats.Limit),
+		)
 	}
 
 	user, err := s.repo.UserByEmail(ctx, emailAddress)
@@ -269,7 +277,11 @@ func (s *Service) Invite(ctx context.Context, actorID, businessID uuid.UUID, in 
 		return nil, err
 	}
 	if existing != nil && existing.Status != models.MembershipStatusRemoved {
-		return nil, apperrors.Conflict(fmt.Errorf("this person is already a member or has a pending invitation"))
+		return nil, apperrors.WithCode(
+			apperrors.Conflict(fmt.Errorf("this person is already a member or has a pending invitation")),
+			"staff_already_invited",
+			"This email is already a member of this workspace or has a pending invitation. Resend the invitation instead.",
+		)
 	}
 	if err := s.repo.InvitedMembership(ctx, businessID, user.ID, actorID, string(role), permissions, strings.TrimSpace(in.JobTitle), strings.TrimSpace(in.Department)); err != nil {
 		if createdStub {

@@ -125,25 +125,39 @@ func (service *Service) StageCSV(ctx context.Context, input StageInput) (*models
 	default:
 		return nil, apperrors.Invalid(fmt.Errorf("unsupported source_platform"))
 	}
-	if input.Mapping.CategoryID == uuid.Nil {
-		return nil, apperrors.Invalid(fmt.Errorf("mapping category_id is required"))
+	input.Mapping.CategoryColumn = strings.TrimSpace(input.Mapping.CategoryColumn)
+	if input.Mapping.CategoryID == uuid.Nil && input.Mapping.CategoryColumn == "" {
+		return nil, apperrors.Invalid(fmt.Errorf("choose a default category or map the category column from your CSV"))
 	}
 	currency, err := service.repository.BusinessCurrency(ctx, input.BusinessID)
 	if err != nil {
 		return nil, err
 	}
 	priceExponent := currencyMinorUnitExponent(currency)
-	schemaVersionID, schema, err := service.schemas.AttributeSchema(ctx, input.BusinessID, input.Mapping.CategoryID)
-	if err != nil {
-		return nil, err
+	// The default category is optional when the CSV has its own category
+	// column. Without it, each row's category comes from that column and no
+	// category schema is pinned for the whole import.
+	var (
+		schemaVersionID      uuid.UUID
+		schema               []repository.SchemaAttribute
+		defaultCategory      productCategory
+		firstSchemaVersionID uuid.UUID
+	)
+	if input.Mapping.CategoryID != uuid.Nil {
+		schemaVersionID, schema, err = service.schemas.AttributeSchema(ctx, input.BusinessID, input.Mapping.CategoryID)
+		if err != nil {
+			return nil, err
+		}
+		firstSchemaVersionID = schemaVersionID
+		defaultCategory = productCategory{
+			ID:              input.Mapping.CategoryID,
+			SchemaVersionID: schemaVersionID,
+			Schema:          schema,
+		}
 	}
-	defaultCategory := productCategory{
-		ID:              input.Mapping.CategoryID,
-		SchemaVersionID: schemaVersionID,
-		Schema:          schema,
-	}
-	categories := map[string]productCategory{
-		strings.ToLower(strings.TrimSpace(input.Mapping.CategoryColumn)): defaultCategory,
+	categories := map[string]productCategory{}
+	if defaultCategory.ID != uuid.Nil {
+		categories[strings.ToLower(strings.TrimSpace(input.Mapping.CategoryColumn))] = defaultCategory
 	}
 	resolver, canResolveCategories := service.schemas.(CategoryResolver)
 	if input.Mapping.CategoryColumn != "" && !canResolveCategories {
@@ -152,6 +166,9 @@ func (service *Service) StageCSV(ctx context.Context, input StageInput) (*models
 	resolveCategory := func(name string) (productCategory, error) {
 		name = strings.TrimSpace(name)
 		if name == "" {
+			if defaultCategory.ID == uuid.Nil {
+				return productCategory{}, apperrors.Invalid(fmt.Errorf("this row has no category; fill the category column or choose a default category"))
+			}
 			return defaultCategory, nil
 		}
 		key := strings.ToLower(name)
@@ -168,6 +185,9 @@ func (service *Service) StageCSV(ctx context.Context, input StageInput) (*models
 		}
 		category := productCategory{ID: categoryID, SchemaVersionID: versionID, Schema: attributes}
 		categories[key] = category
+		if firstSchemaVersionID == uuid.Nil {
+			firstSchemaVersionID = versionID
+		}
 		return category, nil
 	}
 	reader := csv.NewReader(bytes.NewReader(input.CSV))
@@ -228,7 +248,7 @@ func (service *Service) StageCSV(ctx context.Context, input StageInput) (*models
 		if input.Mapping.CategoryColumn != "" {
 			category, err = resolveCategory(raw[input.Mapping.CategoryColumn])
 			if err != nil {
-				return nil, err
+				return nil, apperrors.Invalid(fmt.Errorf("CSV row %d: %w", total+1, err))
 			}
 		}
 		candidate, group, sku, validationErr := mapCandidate(input.Mapping, raw, category, total+1, priceExponent)
@@ -329,9 +349,12 @@ func (service *Service) StageCSV(ctx context.Context, input StageInput) (*models
 	if err != nil {
 		return nil, fmt.Errorf("encode import mapping: %w", err)
 	}
+	if firstSchemaVersionID == uuid.Nil {
+		return nil, apperrors.Invalid(fmt.Errorf("no category schema version was found for this import"))
+	}
 	mappingModel := &models.ProductImportMapping{
 		Version:               1,
-		TargetSchemaVersionID: schemaVersionID,
+		TargetSchemaVersionID: firstSchemaVersionID,
 		MappingConfig:         mappingJSON,
 		Status:                "approved",
 		CreatedByUserID:       input.CreatedByUserID,
@@ -565,6 +588,9 @@ func validateMappingHeaders(mapping Mapping, headers map[string]struct{}, schema
 	defined := make(map[string]struct{}, len(schema))
 	for _, attribute := range schema {
 		defined[attribute.Key] = struct{}{}
+	}
+	if len(mapping.AttributeColumns) > 0 && len(schema) == 0 {
+		return fmt.Errorf("choose a default category to map category-specific fields")
 	}
 	for key, header := range mapping.AttributeColumns {
 		if strings.TrimSpace(key) == "" || strings.TrimSpace(header) == "" {

@@ -293,14 +293,14 @@ func (r *Repository) InvitedMembership(ctx context.Context, businessID, userID, 
 	err = r.db.WithContext(ctx).Clauses(clause.OnConflict{
 		Columns: []clause.Column{{Name: "business_id"}, {Name: "user_id"}},
 		DoUpdates: clause.Assignments(map[string]any{
-			"role":         role,
-			"status":       models.MembershipStatusInvited,
-			"permissions":  models.JSONB(encoded),
-			"job_title":    jobTitle,
-			"department":   department,
-			"invited_by":   actorID,
-			"joined_at":    nil,
-			"updated_at":   now,
+			"role":        role,
+			"status":      models.MembershipStatusInvited,
+			"permissions": models.JSONB(encoded),
+			"job_title":   jobTitle,
+			"department":  department,
+			"invited_by":  actorID,
+			"joined_at":   nil,
+			"updated_at":  now,
 		}),
 	}).Create(&member).Error
 	if err != nil {
@@ -312,7 +312,11 @@ func (r *Repository) InvitedMembership(ctx context.Context, businessID, userID, 
 func (r *Repository) CreateInvitation(ctx context.Context, invitation *models.BusinessInvitation) error {
 	if err := r.db.WithContext(ctx).Create(invitation).Error; err != nil {
 		if errors.Is(err, gorm.ErrDuplicatedKey) {
-			return apperrors.Conflict(fmt.Errorf("this person already has a pending invitation"))
+			return apperrors.WithCode(
+				apperrors.Conflict(fmt.Errorf("this person already has a pending invitation")),
+				"staff_invitation_pending",
+				"This person already has a pending invitation. Resend it instead.",
+			)
 		}
 		return fmt.Errorf("create staff invitation: %w", err)
 	}

@@ -81,9 +81,12 @@ func (handler *Handler) StageCSV(c fiber.Ctx) error {
 	if err := json.Unmarshal([]byte(c.FormValue("mapping")), &request); err != nil {
 		return apperrors.Invalid(fmt.Errorf("mapping form field must contain valid JSON"))
 	}
-	categoryID, err := uuid.Parse(request.CategoryID)
-	if err != nil {
-		return apperrors.Invalid(fmt.Errorf("mapping category_id must be a UUID"))
+	var categoryID uuid.UUID
+	if rawCategoryID := strings.TrimSpace(request.CategoryID); rawCategoryID != "" && rawCategoryID != uuid.Nil.String() {
+		categoryID, err = uuid.Parse(rawCategoryID)
+		if err != nil {
+			return apperrors.Invalid(fmt.Errorf("mapping category_id must be a UUID"))
+		}
 	}
 	contentType := strings.TrimSpace(fileHeader.Header.Get("Content-Type"))
 	if parsed, _, parseErr := mimeParse(contentType); parseErr == nil {
@@ -141,9 +144,12 @@ func (handler *Handler) SuggestMapping(c fiber.Ctx) error {
 	if len(data) > requestFileLimit {
 		return apperrors.Invalid(fmt.Errorf("CSV file exceeds the 20 MiB limit"))
 	}
-	categoryID, err := uuid.Parse(strings.TrimSpace(c.FormValue("category_id")))
-	if err != nil {
-		return apperrors.Invalid(fmt.Errorf("category_id must be a UUID"))
+	var categoryID uuid.UUID
+	if rawCategoryID := strings.TrimSpace(c.FormValue("category_id")); rawCategoryID != "" && rawCategoryID != uuid.Nil.String() {
+		categoryID, err = uuid.Parse(rawCategoryID)
+		if err != nil {
+			return apperrors.Invalid(fmt.Errorf("category_id must be a UUID"))
+		}
 	}
 	suggestion, err := handler.imports.SuggestMapping(c.Context(), businessID, categoryID, data)
 	if err != nil {
