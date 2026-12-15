@@ -61,6 +61,19 @@ type MetaStatusResponse struct {
 	// ManualConnectAllowed tells the dashboard whether the signed-in account
 	// may use the developer-only manual connection form.
 	ManualConnectAllowed bool `json:"manual_connect_allowed"`
+	// Templates lists the four Biztika utility templates on the store
+	// account with their Meta status (PENDING, APPROVED, REJECTED, PAUSED),
+	// or MISSING when Meta has no template with that name yet. It is empty
+	// until the store connects WhatsApp. A live list failure yields an
+	// empty list, never an error: settings must still load.
+	Templates []MetaTemplateStatus `json:"templates,omitempty"`
+}
+
+// MetaTemplateStatus is one Biztika template and its Meta review state.
+type MetaTemplateStatus struct {
+	Name     string `json:"name"`
+	Status   string `json:"status"`
+	Category string `json:"category,omitempty"`
 }
 
 // ConnectMetaManualRequest is the developer-only manual connection. It takes
@@ -649,6 +662,8 @@ func (s *Service) MetaStatus(ctx context.Context, businessID uuid.UUID) (*MetaSt
 	tokenState, _ := metadata["token_state"].(string)
 	needsReconnect, _ := metadata["needs_reconnect"].(bool)
 
+	templates := s.biztikaTemplateStatuses(ctx, conn)
+
 	return &MetaStatusResponse{
 		IsConnected:            conn.Status == models.ChannelConnectionStatusConnected,
 		ConnectionID:           &conn.ID,
@@ -665,6 +680,7 @@ func (s *Service) MetaStatus(ctx context.Context, businessID uuid.UUID) (*MetaSt
 		TokenExpiresAt:         tokenExpiresAt,
 		TokenState:             tokenState,
 		NeedsReconnect:         needsReconnect,
+		Templates:              templates,
 	}, nil
 }
 
@@ -775,6 +791,14 @@ func (s *Service) sendMetaMessage(ctx context.Context, connection *models.Channe
 		delivery.Status = models.ChannelMessageDeliveryStatusFailed
 		delivery.LastError = err.Error()
 		_ = s.repository.CreateDelivery(ctx, delivery)
+		// A template send Meta refuses as not approved yet is a waiting-for-
+		// review state, not a send bug. Log it clearly so the operator (and
+		// the settings page) can tell the store the template is still
+		// pending Meta approval. The customer gets nothing until approval;
+		// the in-window free-text path is unaffected.
+		if strings.TrimSpace(req.TemplateName) != "" && meta.IsTemplateNotApproved(err) {
+			s.logMetaTemplateSendBlocked(connection, req.TemplateName, req.Recipient, err)
+		}
 		if meta.IsTokenError(err) {
 			_ = s.markMetaReconnect(ctx, connection, err)
 			return nil, apperrors.Conflict(fmt.Errorf("whatsapp access token expired; reconnect this number to keep sending"))

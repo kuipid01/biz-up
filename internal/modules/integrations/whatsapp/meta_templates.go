@@ -146,3 +146,68 @@ func (s *Service) EnsureTemplatesForAllConnections(ctx context.Context) {
 		s.EnsureTemplatesForConnection(ctx, conn)
 	}
 }
+
+// biztikaTemplateStatuses lists the store templates on Meta and maps each
+// Biztika template name to its review status. A name Meta does not return
+// is MISSING. Any list failure returns MISSING for all four: the settings
+// page must load even when Meta is down, and MISSING is the honest state
+// ("we could not confirm it") rather than a false APPROVED.
+func (s *Service) biztikaTemplateStatuses(ctx context.Context, conn *models.ChannelConnection) []MetaTemplateStatus {
+	out := make([]MetaTemplateStatus, 0, len(biztikaTemplates))
+	for _, tmpl := range biztikaTemplates {
+		out = append(out, MetaTemplateStatus{Name: tmpl.Name, Status: "MISSING", Category: "UTILITY"})
+	}
+	if s == nil || s.metaClient == nil || conn == nil || strings.TrimSpace(conn.BusinessAccountID) == "" {
+		return out
+	}
+	if conn.Status != models.ChannelConnectionStatusConnected {
+		return out
+	}
+	metadata := metaConnMetadata(conn)
+	if needsReconnect, _ := metadata["needs_reconnect"].(bool); needsReconnect {
+		return out
+	}
+	token := s.metaAccessToken(ctx, conn)
+	if strings.TrimSpace(token) == "" {
+		return out
+	}
+	existing, err := s.metaClient.WABATemplates(ctx, conn.BusinessAccountID, token)
+	if err != nil {
+		s.logMetaTemplate("list templates for status failed", err, conn.BusinessAccountID)
+		return out
+	}
+	byName := map[string]meta.TemplateInfo{}
+	for _, info := range existing {
+		byName[strings.ToLower(strings.TrimSpace(info.Name))] = info
+	}
+	for i, tmpl := range biztikaTemplates {
+		if info, ok := byName[strings.ToLower(tmpl.Name)]; ok {
+			status := strings.ToUpper(strings.TrimSpace(info.Status))
+			if status == "" {
+				status = "PENDING"
+			}
+			out[i].Status = status
+			if cat := strings.TrimSpace(info.Category); cat != "" {
+				out[i].Category = cat
+			}
+		}
+	}
+	return out
+}
+
+// logMetaTemplateSendBlocked writes the clear operator warning for a
+// template send Meta refused because the template is not approved yet.
+func (s *Service) logMetaTemplateSendBlocked(connection *models.ChannelConnection, templateName, recipient string, err error) {
+	businessID := uuid.Nil
+	wabaID := ""
+	if connection != nil {
+		businessID = connection.BusinessID
+		wabaID = strings.TrimSpace(connection.BusinessAccountID)
+	}
+	msg := fmt.Sprintf("whatsapp template send blocked: template %q is not approved by Meta yet (pending review, rejected, or missing); customer received nothing. Check WhatsApp settings template status. recipient=%s waba_id=%s business_id=%s error=%v", strings.TrimSpace(templateName), recipient, wabaID, businessID.String(), err)
+	if s.logger != nil {
+		s.logger.Warn(msg)
+		return
+	}
+	slog.Default().Warn(msg)
+}

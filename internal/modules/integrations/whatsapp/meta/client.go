@@ -529,6 +529,35 @@ func IsTokenError(err error) bool {
 	return apiErr.Type == "OAuthException"
 }
 
+// IsTemplateNotApproved reports whether Meta refused a template send
+// because the template is not approved yet (still pending review, rejected,
+// paused, or missing). Callers log a clear warning for this case instead of
+// a bare provider error, so operators can tell "waiting for Meta" apart
+// from a real send failure.
+func IsTemplateNotApproved(err error) bool {
+	if err == nil {
+		return false
+	}
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		text := strings.ToLower(apiErr.Message + " " + apiErr.Details)
+		if strings.Contains(text, "not approved") || strings.Contains(text, "not found") ||
+			strings.Contains(text, "pending") || strings.Contains(text, "paused") ||
+			strings.Contains(text, "rejected") || strings.Contains(text, "does not exist") ||
+			strings.Contains(text, "template") && (strings.Contains(text, "not") || strings.Contains(text, "no such")) {
+			return true
+		}
+		// Meta codes for a missing or unapproved template on send.
+		if apiErr.Code == 132000 || apiErr.Code == 132001 || apiErr.Code == 132005 || apiErr.Code == 132007 {
+			return true
+		}
+		return false
+	}
+	text := strings.ToLower(err.Error())
+	return strings.Contains(text, "not approved") || strings.Contains(text, "132000") ||
+		strings.Contains(text, "132001") || strings.Contains(text, "132005")
+}
+
 // SubscribeApp subscribes Biztika's app to a customer's WhatsApp Business Account
 // so Meta delivers that account's message webhooks to our callback.
 func (c *Client) SubscribeApp(ctx context.Context, wabaID, accessToken string) error {
