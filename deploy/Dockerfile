@@ -18,4 +18,4 @@ COPY --chown=biztika:biztika bin/migrate /app/bin/migrate
 USER biztika
 EXPOSE 8080
 
-ENTRYPOINT ["/app/bin/api"]
+CMD ["/app/bin/api"]
