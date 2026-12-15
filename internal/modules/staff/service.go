@@ -32,6 +32,7 @@ type SeatPolicy interface {
 // instead of trusting a stale session or client-supplied role.
 type AccessResolver interface {
 	ResolveWorkspace(context.Context, uuid.UUID, uuid.UUID) (*access.WorkspaceAccess, error)
+	InvalidateMembership(context.Context, uuid.UUID, uuid.UUID)
 }
 
 type Config struct {
@@ -154,15 +155,13 @@ func (s *Service) workspace(ctx context.Context, userID, businessID uuid.UUID, p
 }
 
 func (s *Service) SeatUsage(ctx context.Context, businessID uuid.UUID) (SeatUsage, error) {
-	workspaceIDs, err := s.repo.OwnedWorkspaceIDs(ctx, businessID)
+	// Seats belong to this business only. A person who also works in another
+	// business does not consume or share seats across businesses.
+	staffCount, err := s.repo.CountDistinctStaff(ctx, businessID)
 	if err != nil {
 		return SeatUsage{}, err
 	}
-	staffCount, err := s.repo.CountDistinctStaff(ctx, workspaceIDs)
-	if err != nil {
-		return SeatUsage{}, err
-	}
-	pending, err := s.repo.CountPendingInvitations(ctx, workspaceIDs)
+	pending, err := s.repo.CountPendingInvitations(ctx, businessID)
 	if err != nil {
 		return SeatUsage{}, err
 	}
@@ -376,6 +375,7 @@ func (s *Service) RevokeInvitation(ctx context.Context, actorID, businessID, inv
 	if err := s.repo.RemoveInvitedMembership(ctx, businessID, invitation.UserID); err != nil {
 		return err
 	}
+	s.invalidateMembership(ctx, businessID, invitation.UserID)
 	return s.repo.RecordAudit(ctx, businessID, &actorID, &invitation.UserID, "invitation.revoked", map[string]any{
 		"invitation_id": invitationID,
 	})
@@ -425,6 +425,7 @@ func (s *Service) AcceptInvitation(ctx context.Context, userID uuid.UUID, token 
 	if err := s.repo.AcceptInvitation(ctx, invitation.ID); err != nil {
 		return nil, err
 	}
+	s.invalidateMembership(ctx, invitation.BusinessID, userID)
 	return s.business(ctx, invitation.BusinessID)
 }
 
@@ -477,6 +478,7 @@ func (s *Service) ClaimAndAccept(ctx context.Context, token string, in ClaimInpu
 	if err := s.repo.AcceptInvitation(ctx, invitation.ID); err != nil {
 		return nil, nil, err
 	}
+	s.invalidateMembership(ctx, invitation.BusinessID, user.ID)
 	user, err = s.repo.UserByID(ctx, user.ID)
 	if err != nil {
 		return nil, nil, err
@@ -513,6 +515,7 @@ func (s *Service) AcceptInvitationByID(ctx context.Context, userID, invitationID
 	if err := s.repo.AcceptInvitation(ctx, invitationID); err != nil {
 		return nil, err
 	}
+	s.invalidateMembership(ctx, businessID, userID)
 	return s.business(ctx, businessID)
 }
 
@@ -656,6 +659,7 @@ func (s *Service) UpdateMember(ctx context.Context, actorID, businessID, memberI
 	if err := s.repo.UpdateMember(ctx, businessID, memberID, updates); err != nil {
 		return nil, err
 	}
+	s.invalidateMembership(ctx, businessID, member.UserID)
 	_ = s.repo.RecordAudit(ctx, businessID, &actorID, &member.UserID, "staff.member_updated", audit)
 	return s.repo.MemberByID(ctx, businessID, memberID)
 }
@@ -685,23 +689,30 @@ func (s *Service) RemoveMember(ctx context.Context, actorID, businessID, memberI
 	if err := s.repo.RemoveMember(ctx, businessID, memberID); err != nil {
 		return err
 	}
+	s.invalidateMembership(ctx, businessID, member.UserID)
 	return s.repo.RecordAudit(ctx, businessID, &actorID, &member.UserID, "staff.member_removed", map[string]any{
 		"role": targetRole,
 	})
 }
 
+// checkSeat enforces the business seat limit when an invitation is accepted.
+// An expired subscription must not block an already-issued invitation: staff
+// management stays available while the owner renews the plan.
 func (s *Service) checkSeat(ctx context.Context, businessID uuid.UUID) error {
 	seats, err := s.SeatUsage(ctx, businessID)
 	if err != nil {
 		return err
 	}
-	if !seats.Subscribed {
-		return apperrors.Conflict(fmt.Errorf("this workspace needs an active subscription before staff can join"))
-	}
 	if seats.Limit > 0 && seats.Used > int64(seats.Limit) {
-		return apperrors.Conflict(fmt.Errorf("this account has no free staff seat; ask the owner to upgrade the plan"))
+		return apperrors.Conflict(fmt.Errorf("this business has no free staff seat; ask the owner to upgrade the plan"))
 	}
 	return nil
+}
+
+func (s *Service) invalidateMembership(ctx context.Context, businessID, userID uuid.UUID) {
+	if s.access != nil {
+		s.access.InvalidateMembership(ctx, businessID, userID)
+	}
 }
 
 func (s *Service) business(ctx context.Context, businessID uuid.UUID) (*models.Business, error) {

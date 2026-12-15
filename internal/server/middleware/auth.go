@@ -34,6 +34,13 @@ type WorkspaceResolver interface {
 	ResolveWorkspace(context.Context, uuid.UUID, uuid.UUID) (*access.WorkspaceAccess, error)
 }
 
+// BusinessSubscriptionResolver resolves the subscription entitlements of one
+// business. It never reads a user subscription, so a staff member's own
+// business plan cannot affect another business they work in.
+type BusinessSubscriptionResolver interface {
+	Entitlements(context.Context, uuid.UUID) (*access.BusinessEntitlements, error)
+}
+
 func Authenticate(authenticator Authenticator) fiber.Handler {
 	return func(c fiber.Ctx) error {
 		userID, err := authenticate(authenticator, c)
@@ -151,6 +158,58 @@ func RequireBusinessPermission(
 			return permissionDenied(permission)
 		}
 		return c.Next()
+	}
+}
+
+// RequireBusinessSubscription checks the requested business's own
+// subscription on subscription-dependent routes. Management features (staff,
+// settings, billing, wallet) are exempt so an expired plan never locks the
+// owner out of renewing, managing staff, or keeping the business configured.
+// A lookup error is returned to the client and never treated as allowed.
+func RequireBusinessSubscription(resolver BusinessSubscriptionResolver) fiber.Handler {
+	return func(c fiber.Ctx) error {
+		if resolver == nil || subscriptionExempt(c.Path()) {
+			return c.Next()
+		}
+		businessID, ok := c.Locals("business_id").(uuid.UUID)
+		if !ok || businessID == uuid.Nil {
+			return apperrors.Unauthenticated(nil)
+		}
+		entitlements, err := resolver.Entitlements(c.Context(), businessID)
+		if err != nil {
+			return err
+		}
+		if entitlements == nil || !entitlements.Subscribed {
+			return apperrors.WithCode(
+				apperrors.Forbidden(fmt.Errorf("business subscription is not active")),
+				"subscription_required",
+				"This business subscription has ended. Renew the plan to use this feature. Settings, staff and billing stay available.",
+			)
+		}
+		c.Locals("entitlements", entitlements)
+		return c.Next()
+	}
+}
+
+// subscriptionExempt reports whether a workspace route belongs to business
+// management and must stay open when the subscription is expired.
+func subscriptionExempt(path string) bool {
+	parts := strings.Split(strings.Trim(path, "/"), "/")
+	businessIndex := -1
+	for index, part := range parts {
+		if part == "businesses" {
+			businessIndex = index
+			break
+		}
+	}
+	if businessIndex < 0 || len(parts) <= businessIndex+2 {
+		return true
+	}
+	switch parts[businessIndex+2] {
+	case "staff", "jobs", "settings", "billing", "subscriptions", "wallet":
+		return true
+	default:
+		return false
 	}
 }
 

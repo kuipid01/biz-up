@@ -117,8 +117,11 @@ type Config struct {
 	EmailLogoDarkURL string `json:"-"`
 	// PlatformAdminEmails bootstraps internal billing/pricing administrators.
 	PlatformAdminEmails []string `json:"-"`
-	DatabaseConfig      DbConfig `json:"database_config"`
-	LogLevel            string   `json:"log_level"`
+	// RedisURL enables the shared authorization cache. Empty falls back to an
+	// in-process cache for local development; production sets REDIS_URL.
+	RedisURL       string   `json:"-"`
+	DatabaseConfig DbConfig `json:"database_config"`
+	LogLevel       string   `json:"log_level"`
 	// LogPayloads controls how much event payload detail reaches the log:
 	// off, summary (production default) or full (development default).
 	LogPayloads string `json:"log_payloads"`
@@ -254,6 +257,7 @@ func Load() (*Config, error) {
 		EmailLogoURL:               strings.TrimSpace(os.Getenv("EMAIL_LOGO_URL")),
 		EmailLogoDarkURL:           strings.TrimSpace(os.Getenv("EMAIL_LOGO_DARK_URL")),
 		PlatformAdminEmails:        splitList(os.Getenv("PLATFORM_ADMIN_EMAILS")),
+		RedisURL:                   strings.TrimSpace(os.Getenv("REDIS_URL")),
 		DatabaseConfig: DbConfig{
 			Host:     GetEnv(os.Getenv("DB_HOST"), "localhost"),
 			Port:     dbPort,

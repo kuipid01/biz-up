@@ -37,6 +37,9 @@ services:
       DB_PASSWORD: ${DB_PASSWORD}
       DB_NAME: biztika
       DB_SECURE: "false"
+      # Redis runs outside this Compose project as the existing `redis-new`
+      # container on the server. The deploy script connects it to this network.
+      REDIS_URL: redis://redis-new:6379/0
       CORS_ALLOWED_ORIGINS: https://biztika.itsjetvory.com,https://www.biztika.itsjetvory.com,https://bizup.itsjetvory.com,https://www.bizup.itsjetvory.com
       GOOGLE_REDIRECT_URL: https://apibizup.itsjetvory.com/api/v1/auth/google/callback
       IMPORT_STORAGE_DIR: /app/var/imports

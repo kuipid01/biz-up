@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 
 	"github.com/kuipid01/bizup/internal/database/models"
 	"github.com/kuipid01/bizup/internal/platform/access"
+	"github.com/kuipid01/bizup/internal/platform/cache"
 	apperrors "github.com/kuipid01/bizup/internal/platform/errors"
 )
 
@@ -24,6 +26,7 @@ type Repository interface {
 	UpdateBusiness(context.Context, uuid.UUID, map[string]any) (*models.Business, error)
 	DeleteBusiness(context.Context, uuid.UUID) error
 	AddMember(context.Context, *models.BusinessMember) error
+	MemberUserIDs(context.Context, uuid.UUID) ([]uuid.UUID, error)
 }
 
 type WorkspacePolicy interface {
@@ -33,10 +36,17 @@ type WorkspacePolicy interface {
 type Service struct {
 	repository      Repository
 	workspacePolicy WorkspacePolicy
+	cache           *cache.Client
 }
 
 func New(repository Repository) *Service {
 	return &Service{repository: repository}
+}
+
+// SetCache wires the shared cache for resolved memberships. A nil client keeps
+// the direct database path used by unit tests.
+func (service *Service) SetCache(client *cache.Client) {
+	service.cache = client
 }
 
 // SetWorkspacePolicy wires the billing service after startup. It is kept as an
@@ -75,17 +85,40 @@ func (service *Service) CanAccess(
 	ctx context.Context,
 	userID, businessID uuid.UUID,
 ) (bool, error) {
-	allowed, err := service.repository.ActiveMembership(ctx, userID, businessID)
+	workspace, err := service.ResolveWorkspace(ctx, userID, businessID)
 	if err != nil {
 		return false, fmt.Errorf("authorize business access: %w", err)
 	}
-	return allowed, nil
+	return activeWorkspace(workspace), nil
 }
 
 // ResolveWorkspace is the source of truth for business access. It deliberately
 // returns inactive memberships so middleware can tell "not a member" from
-// "membership is suspended or not activated yet".
+// "membership is suspended or not activated yet". The result is cached per
+// business and user; staff and role changes delete the key.
 func (service *Service) ResolveWorkspace(
+	ctx context.Context,
+	userID, businessID uuid.UUID,
+) (*access.WorkspaceAccess, error) {
+	load := func(ctx context.Context) (*access.WorkspaceAccess, bool, error) {
+		workspace, err := service.resolveWorkspaceFromDatabase(ctx, userID, businessID)
+		if err != nil {
+			return nil, false, err
+		}
+		if workspace == nil {
+			return nil, false, nil
+		}
+		return workspace, true, nil
+	}
+	if service.cache == nil {
+		workspace, _, err := load(ctx)
+		return workspace, err
+	}
+	return cache.Load(ctx, service.cache, cache.MembershipKey(businessID, userID),
+		func(*access.WorkspaceAccess) time.Duration { return cache.MembershipTTL }, load)
+}
+
+func (service *Service) resolveWorkspaceFromDatabase(
 	ctx context.Context,
 	userID, businessID uuid.UUID,
 ) (*access.WorkspaceAccess, error) {
@@ -112,6 +145,22 @@ func (service *Service) ResolveWorkspace(
 	}, nil
 }
 
+// InvalidateMembership drops the cached membership and permissions for one
+// business user pair. Staff service calls it after every membership change.
+func (service *Service) InvalidateMembership(ctx context.Context, businessID, userID uuid.UUID) {
+	if service.cache == nil {
+		return
+	}
+	service.cache.Delete(ctx, cache.MembershipKey(businessID, userID))
+}
+
+func activeWorkspace(workspace *access.WorkspaceAccess) bool {
+	return workspace != nil &&
+		workspace.BusinessStatus == models.BusinessStatusActive &&
+		workspace.Status == models.MembershipStatusActive &&
+		workspace.JoinedAt != nil
+}
+
 func (service *Service) CanUse(
 	ctx context.Context,
 	userID, businessID uuid.UUID,
@@ -131,11 +180,14 @@ func (service *Service) CanManage(
 	ctx context.Context,
 	userID, businessID uuid.UUID,
 ) (bool, error) {
-	allowed, err := service.repository.CanManage(ctx, userID, businessID)
+	workspace, err := service.ResolveWorkspace(ctx, userID, businessID)
 	if err != nil {
 		return false, fmt.Errorf("authorize business admin access: %w", err)
 	}
-	return allowed, nil
+	if !activeWorkspace(workspace) {
+		return false, nil
+	}
+	return workspace.Role == models.BusinessRoleOwner || workspace.Role == models.BusinessRoleAdmin, nil
 }
 
 func (service *Service) GetForUser(
@@ -218,6 +270,13 @@ func (service *Service) DeleteForUser(
 	}
 	if err := service.repository.DeleteBusiness(ctx, businessID); err != nil {
 		return fmt.Errorf("delete business: %w", err)
+	}
+	if service.cache != nil {
+		if members, err := service.repository.MemberUserIDs(ctx, businessID); err == nil {
+			for _, memberID := range members {
+				service.cache.Delete(ctx, cache.MembershipKey(businessID, memberID))
+			}
+		}
 	}
 	return nil
 }

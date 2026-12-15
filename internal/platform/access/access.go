@@ -234,6 +234,22 @@ func CanAssignRole(actor, target models.BusinessRole) bool {
 	return Rank(target) < Rank(actor)
 }
 
+// BusinessEntitlements is the subscription state of one business. It is always
+// resolved from the business's own subscription row, never from the owner's or
+// a member's other businesses.
+type BusinessEntitlements struct {
+	BusinessID       uuid.UUID      `json:"business_id"`
+	Subscribed       bool           `json:"subscribed"`
+	Status           string         `json:"status"`
+	PlanID           string         `json:"plan_id,omitempty"`
+	PlanName         string         `json:"plan_name"`
+	PlanSlug         string         `json:"plan_slug,omitempty"`
+	Limits           map[string]int `json:"limits,omitempty"`
+	CurrentPeriodEnd *time.Time     `json:"current_period_end,omitempty"`
+	TrialEndsAt      *time.Time     `json:"trial_ends_at,omitempty"`
+	CancelledAt      *time.Time     `json:"cancelled_at,omitempty"`
+}
+
 type WorkspaceAccess struct {
 	MembershipID   uuid.UUID
 	UserID         uuid.UUID

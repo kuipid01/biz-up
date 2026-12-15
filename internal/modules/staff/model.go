@@ -20,21 +20,21 @@ const (
 // canonical row stores the invited user, so name, email and job details are
 // joined from users/business_members and never duplicated.
 type InvitationView struct {
-	ID          uuid.UUID `json:"id"`
-	BusinessID  uuid.UUID `json:"business_id"`
-	UserID      uuid.UUID `json:"user_id"`
-	Email       string    `json:"email"`
-	FirstName   string    `json:"first_name"`
-	LastName    string    `json:"last_name"`
-	Role        string    `json:"role"`
-	Permissions []string  `json:"permissions"`
-	JobTitle    string    `json:"job_title"`
-	Department  string    `json:"department"`
-	Status      string    `json:"status"`
-	InvitedBy   uuid.UUID `json:"invited_by"`
-	ExpiresAt   time.Time `json:"expires_at"`
+	ID          uuid.UUID  `json:"id"`
+	BusinessID  uuid.UUID  `json:"business_id"`
+	UserID      uuid.UUID  `json:"user_id"`
+	Email       string     `json:"email"`
+	FirstName   string     `json:"first_name"`
+	LastName    string     `json:"last_name"`
+	Role        string     `json:"role"`
+	Permissions []string   `json:"permissions"`
+	JobTitle    string     `json:"job_title"`
+	Department  string     `json:"department"`
+	Status      string     `json:"status"`
+	InvitedBy   uuid.UUID  `json:"invited_by"`
+	ExpiresAt   time.Time  `json:"expires_at"`
 	AcceptedAt  *time.Time `json:"accepted_at,omitempty"`
-	CreatedAt   time.Time `json:"created_at"`
+	CreatedAt   time.Time  `json:"created_at"`
 }
 
 type InvitationPreview struct {
@@ -74,9 +74,9 @@ type ContextMembership struct {
 }
 
 type MeContext struct {
-	User               MeContextUser         `json:"user"`
-	Memberships        []ContextMembership   `json:"memberships"`
-	PendingInvitations int64                 `json:"pending_invitations"`
+	User               MeContextUser       `json:"user"`
+	Memberships        []ContextMembership `json:"memberships"`
+	PendingInvitations int64               `json:"pending_invitations"`
 }
 
 type MeContextUser struct {

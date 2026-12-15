@@ -18,7 +18,7 @@ type AdminOverview struct {
 	SubscriptionRevenueMinor int64            `json:"subscription_revenue_minor"`
 	UsageChargesMinor        int64            `json:"usage_charges_minor"`
 	ProviderExpensesMinor    int64            `json:"provider_expenses_minor"`
-	BiztikaUsageFeesMinor      int64            `json:"biztika_usage_fees_minor"`
+	BiztikaUsageFeesMinor    int64            `json:"biztika_usage_fees_minor"`
 	GrossContributionMinor   int64            `json:"gross_contribution_minor"`
 	OutstandingPostpaidMinor int64            `json:"outstanding_postpaid_minor"`
 	UnpaidInvoicesMinor      int64            `json:"unpaid_invoices_minor"`
@@ -268,6 +268,9 @@ func (s *Service) UpdatePlan(ctx context.Context, actorID uuid.UUID, id uuid.UUI
 			return nil, err
 		}
 		plan, _ = s.repo.PlanByID(ctx, id)
+	}
+	if ids, err := s.repo.BusinessIDsForPlan(ctx, id); err == nil {
+		s.invalidateSubscription(ctx, ids...)
 	}
 	_ = s.repo.CreateAuditLog(ctx, &AuditLog{ActorUserID: &actorID, Action: "pricing.plan.update", EntityType: "subscription_plan",
 		EntityID: id.String(), After: jsonb(updates)})

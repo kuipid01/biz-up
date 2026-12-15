@@ -49,6 +49,7 @@ import (
 	"github.com/kuipid01/bizup/internal/modules/workflows"
 	"github.com/kuipid01/bizup/internal/platform/ai"
 	platformauth "github.com/kuipid01/bizup/internal/platform/auth"
+	"github.com/kuipid01/bizup/internal/platform/cache"
 	"github.com/kuipid01/bizup/internal/platform/cloudinary"
 	"github.com/kuipid01/bizup/internal/platform/crypto"
 	"github.com/kuipid01/bizup/internal/platform/email"
@@ -132,7 +133,15 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 	)
 
 	businesses := businessservice.New(businessrepository.New(db))
+	authorizationCache := cache.NewClientFromURL(cfg.RedisURL, logger)
+	businesses.SetCache(authorizationCache)
+	walletRepo := wallets.NewRepository(db)
+	billingRepo := billing.NewRepository(db)
+	billingService := billing.New(billingRepo, walletRepo, billing.Config{Currency: "NGN"})
+	billingService.SetCache(authorizationCache)
+	businesses.SetWorkspacePolicy(billingService)
 	businessHandler := businesshandler.New(businesses)
+	businessHandler.SetEntitlements(billingService)
 	protectedBusinesses := api.Group(
 		"/businesses",
 		middleware.Authenticate(authService),
@@ -229,6 +238,7 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 		middleware.Authenticate(authService),
 		middleware.RequireBusinessMembership(businesses),
 		middleware.RequireBusinessPermission(businesses, businessPermissionForRoute),
+		middleware.RequireBusinessSubscription(billingService),
 	)
 	cataloguehandler.RegisterRoutes(protectedCatalogue, catalogue)
 	importhandler.RegisterRoutes(protectedCatalogue, imports)
@@ -335,7 +345,6 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 
 	wallets.PaystackBaseURL = cfg.PaystackBaseURL
 	wallets.DPOPayURL = cfg.DPOPayURL
-	walletRepo := wallets.NewRepository(db)
 	paystackGateway := wallets.NewPaystackGateway(cfg.PaystackSecretKey)
 	dpoGateway := wallets.NewDPOGateway(cfg.DPOCompanyToken, cfg.DPOServiceType, cfg.DPOBaseURL)
 	walletService := wallets.NewService(
@@ -366,8 +375,6 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 		return deliveryService.RecordPingStatus(ctx, providerMessageID, status, failure)
 	})
 
-	billingRepo := billing.NewRepository(db)
-	billingService := billing.New(billingRepo, walletRepo, billing.Config{Currency: "NGN"})
 	billingService.ConfigureSubscriptionCheckout(gatewayRouter, cfg.SubscriptionCallbackURL)
 	walletService.SetPaymentFallback(func(ctx context.Context, provider, reference string) error {
 		_, err := billingService.VerifySubscriptionCheckoutByReference(ctx, reference)
@@ -375,7 +382,6 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 	})
 	billingHandler := billing.NewHandler(billingService)
 	billingHandler.SetWalletService(walletService)
-	businesses.SetWorkspacePolicy(billingService)
 
 	staffFrontendURL := cfg.PublicWebURL
 	staffHandler := staff.NewHandler(staff.New(

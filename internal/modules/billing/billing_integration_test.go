@@ -136,7 +136,7 @@ func TestPricingUsesProviderCostAndConfiguredMarkup(t *testing.T) {
 	}
 }
 
-func TestSubscriptionIsSharedAcrossOwnedWorkspaces(t *testing.T) {
+func TestSubscriptionsAreIndependentPerBusiness(t *testing.T) {
 	service, db, firstBusinessID := newBillingFixture(t, 1_000_000, nil, nil)
 	var ownerMember models.BusinessMember
 	if err := db.Where("business_id = ? AND role = ?", firstBusinessID, models.BusinessRoleOwner).First(&ownerMember).Error; err != nil {
@@ -149,6 +149,7 @@ func TestSubscriptionIsSharedAcrossOwnedWorkspaces(t *testing.T) {
 	t.Cleanup(func() {
 		db.Exec("DELETE FROM business_subscriptions WHERE business_id = ?", second.ID)
 		db.Exec("DELETE FROM business_members WHERE business_id = ?", second.ID)
+		db.Exec("DELETE FROM business_wallets WHERE business_id = ?", second.ID)
 		db.Exec("DELETE FROM businesses WHERE id = ?", second.ID)
 	})
 	joinedAt := time.Now().UTC()
@@ -168,10 +169,10 @@ func TestSubscriptionIsSharedAcrossOwnedWorkspaces(t *testing.T) {
 	}
 	secondSubscription, err := service.CurrentSubscription(context.Background(), second.ID)
 	if err != nil {
-		t.Fatalf("load subscription from second workspace: %v", err)
+		t.Fatalf("load subscription from second business: %v", err)
 	}
-	if secondSubscription == nil || secondSubscription.ID != subscription.ID {
-		t.Fatalf("second workspace subscription = %+v, want shared %s", secondSubscription, subscription.ID)
+	if secondSubscription != nil {
+		t.Fatalf("second business inherited subscription %s from the first business", secondSubscription.ID)
 	}
 	limit, planName, subscribed, err := service.WorkspaceAllowance(context.Background(), ownerMember.UserID)
 	if err != nil {
@@ -179,6 +180,20 @@ func TestSubscriptionIsSharedAcrossOwnedWorkspaces(t *testing.T) {
 	}
 	if limit != 3 || planName != "Growth" || !subscribed {
 		t.Fatalf("allowance = limit %d plan %q subscribed %v, want 3/Growth/true", limit, planName, subscribed)
+	}
+	ownTrial, err := service.StartTrial(context.Background(), ownerMember.UserID, second.ID, plan.ID)
+	if err != nil {
+		t.Fatalf("start trial on second business: %v", err)
+	}
+	if ownTrial.BusinessID != second.ID || ownTrial.ID == subscription.ID {
+		t.Fatalf("second business trial = %+v, want its own subscription", ownTrial)
+	}
+	entries, err := service.Entitlements(context.Background(), firstBusinessID)
+	if err != nil {
+		t.Fatalf("first business entitlements: %v", err)
+	}
+	if !entries.Subscribed || entries.BusinessID != firstBusinessID {
+		t.Fatalf("first business entitlements = %+v", entries)
 	}
 }
 

@@ -241,6 +241,23 @@ func (repository *Repository) CreateOwned(
 	})
 }
 
+// MemberUserIDs lists every user with a membership row in the business so the
+// service can clear cached memberships when the business is deleted.
+func (repository *Repository) MemberUserIDs(
+	ctx context.Context,
+	businessID uuid.UUID,
+) ([]uuid.UUID, error) {
+	var ids []uuid.UUID
+	err := repository.db.WithContext(ctx).
+		Model(&models.BusinessMember{}).
+		Where("business_id = ?", businessID).
+		Pluck("user_id", &ids).Error
+	if err != nil {
+		return nil, fmt.Errorf("list business member users: %w", err)
+	}
+	return ids, nil
+}
+
 func (repository *Repository) AddMember(
 	ctx context.Context,
 	member *models.BusinessMember,
