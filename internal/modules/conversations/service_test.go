@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"gorm.io/gorm"
 
 	"github.com/kuipid01/bizup/internal/database/models"
 	"github.com/kuipid01/bizup/internal/modules/customers"
@@ -76,6 +77,26 @@ func (m *mockConversationRepo) ListConversations(ctx context.Context, businessID
 func (m *mockConversationRepo) UpdateConversation(ctx context.Context, conv *Conversation) error {
 	m.conversations[conv.ID] = conv
 	return nil
+}
+
+func (m *mockConversationRepo) DeleteConversation(ctx context.Context, businessID, convID uuid.UUID) ([]string, error) {
+	conv, ok := m.conversations[convID]
+	if !ok || conv.BusinessID != businessID {
+		return nil, gorm.ErrRecordNotFound
+	}
+	delete(m.conversations, convID)
+	delete(m.messages, convID)
+	for hash, grant := range m.grants {
+		if grant.ConversationID == convID {
+			delete(m.grants, hash)
+		}
+	}
+	for hash, session := range m.sessions {
+		if session.ConversationID == convID {
+			delete(m.sessions, hash)
+		}
+	}
+	return nil, nil
 }
 
 func (m *mockConversationRepo) CreateMessage(ctx context.Context, msg *ConversationMessage) error {
@@ -435,6 +456,31 @@ func TestUpdateStatusAndMarkAsRead(t *testing.T) {
 	}
 	if conv.UnreadCount != 0 {
 		t.Errorf("expected unread count 0, got %d", conv.UnreadCount)
+	}
+}
+
+func TestDeleteConversation(t *testing.T) {
+	repo := newMockConversationRepo()
+	svc := NewService(repo, nil, nil)
+
+	businessID := uuid.New()
+	conv := &Conversation{ID: uuid.New(), BusinessID: businessID, Status: ConversationStatusAssistant}
+	_ = repo.CreateConversation(context.Background(), conv)
+	_ = repo.CreateMessage(context.Background(), &ConversationMessage{
+		ConversationID: conv.ID, BusinessID: businessID, Text: "hello",
+	})
+
+	if _, err := svc.DeleteConversation(context.Background(), businessID, conv.ID); err != nil {
+		t.Fatalf("delete conversation error: %v", err)
+	}
+	if _, ok := repo.conversations[conv.ID]; ok {
+		t.Error("expected conversation to be deleted")
+	}
+	if len(repo.messages[conv.ID]) != 0 {
+		t.Error("expected conversation messages to be deleted")
+	}
+	if _, err := svc.DeleteConversation(context.Background(), businessID, conv.ID); err == nil {
+		t.Error("expected deleting a missing conversation to fail")
 	}
 }
 

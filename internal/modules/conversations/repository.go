@@ -206,6 +206,38 @@ func (r *Repository) UpdateConversation(ctx context.Context, conv *Conversation)
 	return nil
 }
 
+// DeleteConversation permanently removes one conversation owned by the
+// business and returns its attachment URLs for media cleanup. Messages,
+// attachments, access grants, sessions and audit events cascade with it;
+// linked orders stay and lose only their conversation reference.
+func (r *Repository) DeleteConversation(ctx context.Context, businessID, convID uuid.UUID) ([]string, error) {
+	var urls []string
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Model(&ConversationAttachment{}).
+			Where("conversation_id = ? AND business_id = ?", convID, businessID).
+			Pluck("url", &urls).Error; err != nil {
+			return fmt.Errorf("load conversation attachments: %w", err)
+		}
+		if err := tx.Table("orders").
+			Where("business_id = ? AND conversation_id = ?", businessID, convID).
+			Update("conversation_id", nil).Error; err != nil {
+			return fmt.Errorf("detach conversation orders: %w", err)
+		}
+		result := tx.Where("id = ? AND business_id = ?", convID, businessID).Delete(&Conversation{})
+		if result.Error != nil {
+			return fmt.Errorf("delete conversation: %w", result.Error)
+		}
+		if result.RowsAffected == 0 {
+			return gorm.ErrRecordNotFound
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return urls, nil
+}
+
 // UpdateMessage saves provider result fields (or a failed marker) on one
 // already-saved message row. It updates only those columns, so the text and
 // client id stay untouched.

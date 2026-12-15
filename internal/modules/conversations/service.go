@@ -23,6 +23,7 @@ type ConversationRepository interface {
 	FindOpenForCustomer(ctx context.Context, businessID, customerID uuid.UUID, channel string) (*Conversation, error)
 	ListConversations(ctx context.Context, businessID uuid.UUID, filter ConversationFilter) ([]ConversationListItem, int64, ConversationCounts, error)
 	UpdateConversation(ctx context.Context, conv *Conversation) error
+	DeleteConversation(ctx context.Context, businessID, convID uuid.UUID) ([]string, error)
 	CreateMessage(ctx context.Context, msg *ConversationMessage) error
 	UpdateMessage(ctx context.Context, msg *ConversationMessage) error
 
@@ -229,6 +230,27 @@ func (s *Service) GetConversation(ctx context.Context, businessID, convID uuid.U
 		conv.CustomerOnline = online
 	}
 	return conv, nil
+}
+
+// DeleteConversation permanently removes one conversation from a business and
+// returns its attachment URLs so the caller can clean up stored media.
+func (s *Service) DeleteConversation(ctx context.Context, businessID, convID uuid.UUID) ([]string, error) {
+	if businessID == uuid.Nil || convID == uuid.Nil {
+		return nil, apperrors.Invalid(fmt.Errorf("business_id and conversation_id are required"))
+	}
+	attachmentURLs, err := s.repo.DeleteConversation(ctx, businessID, convID)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, apperrors.NotFound(fmt.Errorf("conversation not found"))
+		}
+		return nil, err
+	}
+	s.hub.Publish(Event{
+		Type:           "conversation.deleted",
+		ConversationID: convID,
+		Data:           map[string]any{"business_id": businessID.String()},
+	})
+	return attachmentURLs, nil
 }
 
 func (s *Service) UpdateStatus(ctx context.Context, businessID, convID uuid.UUID, dto UpdateConversationStatusDTO) (*Conversation, error) {
