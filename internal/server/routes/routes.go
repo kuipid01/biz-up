@@ -709,6 +709,9 @@ func refreshMetaTokens(service *whatsapp.Service, logger *slog.Logger) {
 		if refreshed > 0 || failed > 0 {
 			logger.Info("meta token maintenance", "refreshed", refreshed, "failed", failed)
 		}
+		// Same pass, low cost: create any missing Biztika templates. This
+		// heals stores connected before auto-create existed.
+		service.EnsureTemplatesForAllConnections(context.Background())
 		time.Sleep(6 * time.Hour)
 	}
 }

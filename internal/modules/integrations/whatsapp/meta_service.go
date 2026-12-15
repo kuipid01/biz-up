@@ -274,6 +274,9 @@ func (s *Service) ConnectMetaManual(ctx context.Context, req ConnectMetaManualRe
 		return nil, err
 	}
 
+	// Developer-manual connections get the same template auto-create.
+	go s.EnsureBiztikaTemplates(context.Background(), wabaID, accessToken)
+
 	return connectMetaResponse(conn), nil
 }
 
@@ -460,6 +463,12 @@ func (s *Service) ConnectMetaEmbedded(ctx context.Context, req ConnectMetaEmbedd
 	if err := s.storeMetaToken(ctx, conn.ID, accessToken); err != nil {
 		return nil, err
 	}
+
+	// Create the four Biztika utility templates on the store's account in
+	// the background. Signup must not wait for Meta, and a template failure
+	// must never fail the connection. Meta reviews each template before it
+	// can send; until approval the in-window reply path still works.
+	go s.EnsureBiztikaTemplates(context.Background(), wabaID, accessToken)
 
 	return &ConnectMetaEmbeddedResponse{
 		ConnectMetaResponse: ConnectMetaResponse{
