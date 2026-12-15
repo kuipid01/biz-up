@@ -229,8 +229,8 @@ func Load() (*Config, error) {
 		DPOPayURL:                  GetEnv(strings.TrimSpace(os.Getenv("DPO_PAY_URL")), "https://secure.3gdirectpay.com/payv2.php"),
 		WalletMinFundingMinor:      walletMin,
 		WalletAlertEmail:           strings.TrimSpace(os.Getenv("WALLET_ALERT_EMAIL")),
-		WalletCallbackURL:          strings.TrimSpace(os.Getenv("WALLET_CALLBACK_URL")),
-		SubscriptionCallbackURL:    subscriptionCallbackURL(strings.TrimSpace(os.Getenv("SUBSCRIPTION_CALLBACK_URL")), strings.TrimSpace(os.Getenv("WALLET_CALLBACK_URL"))),
+		WalletCallbackURL:          walletCallbackURL(strings.TrimSpace(os.Getenv("WALLET_CALLBACK_URL")), publicWebURL(os.Getenv("PUBLIC_WEB_URL"), corsOrigins)),
+		SubscriptionCallbackURL:    subscriptionCallbackURL(strings.TrimSpace(os.Getenv("SUBSCRIPTION_CALLBACK_URL")), walletCallbackURL(strings.TrimSpace(os.Getenv("WALLET_CALLBACK_URL")), publicWebURL(os.Getenv("PUBLIC_WEB_URL"), corsOrigins))),
 		WalletIntentTTL:            walletIntentTTL,
 		WalletJanitorInterval:      walletJanitorInterval,
 		GeminiAPIKey:               strings.TrimSpace(os.Getenv("GEMINI_API_KEY")),
@@ -429,6 +429,30 @@ func parseIntRange(value string, fallback, minValue, maxValue int) (int, error) 
 
 func isLocalHost(host string) bool {
 	return host == "localhost" || host == "127.0.0.1" || host == "::1"
+}
+
+// walletCallbackURL returns the explicit wallet return address, or builds it
+// from the public web address. Paystack needs this address to send the
+// browser back to the wallet page after payment. Without it, Paystack shows
+// its own success page and the user never returns. The /wallet page forwards
+// the payment reference to the business wallet, so one fixed address works
+// for every workspace.
+func walletCallbackURL(explicit, publicWeb string) string {
+	if value := strings.TrimSpace(explicit); value != "" {
+		return value
+	}
+	origin := strings.TrimRight(strings.TrimSpace(publicWeb), "/")
+	if origin == "" {
+		return ""
+	}
+	parsed, err := url.Parse(origin)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return ""
+	}
+	parsed.Path = "/wallet"
+	parsed.RawQuery = ""
+	parsed.Fragment = ""
+	return parsed.String()
 }
 
 func subscriptionCallbackURL(explicit, walletCallback string) string {
