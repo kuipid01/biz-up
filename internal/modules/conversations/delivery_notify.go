@@ -41,11 +41,14 @@ func (s *Service) NotifyDeliveryStatus(
 	if link := s.orderPageURL(businessID, orderID); link != "" {
 		text += "\n\nSee your order and the delivery progress here: " + link
 	}
+	templateName, templateParams := s.deliveryUpdateTemplate(ctx, businessID, conv, orderNumber, status)
 	_, err = s.AssistantStore().SendAssistantReply(ctx, assistant.ReplyRequest{
 		BusinessID:     businessID,
 		ConversationID: conv.ID,
 		Text:           text,
 		ClientID:       fmt.Sprintf("delivery-status:%s:%s", deliveryID.String(), strings.ToLower(strings.TrimSpace(status))),
+		TemplateName:   templateName,
+		TemplateParams: templateParams,
 	})
 	return err
 }

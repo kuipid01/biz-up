@@ -813,6 +813,30 @@ func (r *Repository) SaveDraftOrder(ctx context.Context, businessID, conversatio
 	return nil
 }
 
+// ListQuietConversations returns WhatsApp conversations that have been
+// quiet since before the cutoff, oldest first. The template sweeps use it
+// to find abandoned carts and unpaid orders. Only WhatsApp rows with a
+// connected channel are returned, because only they can receive a template.
+func (r *Repository) ListQuietConversations(ctx context.Context, before time.Time, limit int) ([]templateSweepRow, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	var rows []templateSweepRow
+	err := r.db.WithContext(ctx).
+		Table("conversations AS c").
+		Select("c.id AS conversation_id, c.business_id AS business_id, c.active_order_id AS active_order_id, c.last_message_at AS last_message_at, c.draft_order AS draft_order").
+		Where("c.channel = ? AND c.channel_connection_id IS NOT NULL", "whatsapp").
+		Where("c.status != ?", ConversationStatusClosed).
+		Where("c.last_message_at < ?", before).
+		Order("c.last_message_at ASC").
+		Limit(limit).
+		Scan(&rows).Error
+	if err != nil {
+		return nil, fmt.Errorf("list quiet conversations: %w", err)
+	}
+	return rows, nil
+}
+
 // FindConversationByActiveOrder locates the conversation whose checkout created
 // an order, so payment confirmations can be posted back into the chat.
 func (r *Repository) FindConversationByActiveOrder(ctx context.Context, businessID, orderID uuid.UUID) (*Conversation, error) {

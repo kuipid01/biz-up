@@ -518,6 +518,13 @@ type ReplyRequest struct {
 	ClientID       string
 	Text           string
 	ProductIDs     []uuid.UUID
+
+	// TemplateName and TemplateParams name an approved Meta template. When
+	// Meta blocks free-form text because the 24 hour window is closed, the
+	// send path retries once with this template so the customer still gets
+	// the message. Empty means no fallback: the old error behaviour stays.
+	TemplateName   string
+	TemplateParams []string
 }
 
 // HandoverRequest escalates a conversation from "assistant" to "needs_human"

@@ -102,6 +102,55 @@ type Service struct {
 	hub               *Hub
 	publicWebURL      string
 	orderLinkSecret   string
+	// Approved template names for the 24h-window fallback. Blank disables
+	// the fallback for that message type.
+	templateOrderConfirmed  string
+	templateDeliveryUpdate  string
+	templatePaymentReminder string
+	templateAbandonedCart   string
+}
+
+// SetWhatsAppTemplates sets the approved template names the 24h-window
+// fallback sends. Call it once at startup from env config.
+func (s *Service) SetWhatsAppTemplates(orderConfirmed, deliveryUpdate, paymentReminder, abandonedCart string) {
+	if s == nil {
+		return
+	}
+	s.templateOrderConfirmed = strings.TrimSpace(orderConfirmed)
+	s.templateDeliveryUpdate = strings.TrimSpace(deliveryUpdate)
+	s.templatePaymentReminder = strings.TrimSpace(paymentReminder)
+	s.templateAbandonedCart = strings.TrimSpace(abandonedCart)
+}
+
+// templateName returns the configured name for a template kind, or the
+// built-in default when startup never set it (tests, local runs).
+func (s *Service) templateName(kind string) string {
+	if s == nil {
+		return ""
+	}
+	switch kind {
+	case TemplateOrderConfirmed:
+		if s.templateOrderConfirmed != "" {
+			return s.templateOrderConfirmed
+		}
+		return TemplateOrderConfirmed
+	case TemplateDeliveryUpdate:
+		if s.templateDeliveryUpdate != "" {
+			return s.templateDeliveryUpdate
+		}
+		return TemplateDeliveryUpdate
+	case TemplatePaymentReminder:
+		if s.templatePaymentReminder != "" {
+			return s.templatePaymentReminder
+		}
+		return TemplatePaymentReminder
+	case TemplateAbandonedCart:
+		if s.templateAbandonedCart != "" {
+			return s.templateAbandonedCart
+		}
+		return TemplateAbandonedCart
+	}
+	return ""
 }
 
 func NewService(repo ConversationRepository, customerFinder CustomerFinder, whatsappSender WhatsAppMessageSender) *Service {

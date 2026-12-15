@@ -119,11 +119,14 @@ func (s *Service) confirmPaidOrder(ctx context.Context, businessID, orderID uuid
 			order.OrderNumber, money)
 	}
 
+	templateName, templateParams := s.orderConfirmedTemplate(ctx, businessID, conv, order)
 	_, err = s.AssistantStore().SendAssistantReply(ctx, assistant.ReplyRequest{
 		BusinessID:     businessID,
 		ConversationID: conv.ID,
 		Text:           text,
 		ClientID:       "order-paid:" + order.ID.String(),
+		TemplateName:   templateName,
+		TemplateParams: templateParams,
 	})
 	return err
 }

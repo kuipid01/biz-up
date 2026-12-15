@@ -251,6 +251,11 @@ func (a *assistantStoreAdapter) SendAssistantReply(ctx context.Context, req assi
 		ClientID:       strings.TrimSpace(req.ClientID),
 		Status:         "sent",
 	}
+	// Keep the template choice on the row. A retry after a provider failure
+	// must fall back to the same approved template, not lose it.
+	if strings.TrimSpace(req.TemplateName) != "" {
+		appendTemplateParams(msg, req.TemplateName, req.TemplateParams)
+	}
 	if err := a.svc.repo.CreateMessage(ctx, msg); err != nil {
 		return nil, fmt.Errorf("save assistant reply: %w", err)
 	}
@@ -259,7 +264,7 @@ func (a *assistantStoreAdapter) SendAssistantReply(ctx context.Context, req assi
 	// connected WhatsApp channel and customer phone. A provider failure marks
 	// the row failed (and returns the error) so the caller's retry re-sends
 	// the same row instead of stopping at the idempotency guard.
-	if err := a.sendWhatsAppText(ctx, conv, msg, replyText); err != nil {
+	if err := a.sendWhatsAppTextWithTemplate(ctx, conv, msg, replyText, req.TemplateName, req.TemplateParams); err != nil {
 		msg.Status = "failed"
 		msg.Text = replyText
 		_ = a.updateMessage(ctx, msg)
@@ -335,7 +340,8 @@ func (a *assistantStoreAdapter) SendAssistantReply(ctx context.Context, req assi
 // and client id and gains the provider result; on failure it stays failed
 // for the next retry.
 func (a *assistantStoreAdapter) resendAssistantReply(ctx context.Context, conv *Conversation, msg *ConversationMessage) (*assistant.ReplyResult, error) {
-	if err := a.sendWhatsAppText(ctx, conv, msg, strings.TrimSpace(msg.Text)); err != nil {
+	templateName, templateParams := storedTemplate(msg)
+	if err := a.sendWhatsAppTextWithTemplate(ctx, conv, msg, strings.TrimSpace(msg.Text), templateName, templateParams); err != nil {
 		msg.Status = "failed"
 		_ = a.updateMessage(ctx, msg)
 		return nil, fmt.Errorf("resend whatsapp reply: %w", err)
@@ -412,6 +418,15 @@ func (a *assistantStoreAdapter) HandoverToHuman(ctx context.Context, req assista
 }
 
 func (a *assistantStoreAdapter) sendWhatsAppText(ctx context.Context, conv *Conversation, msg *ConversationMessage, text string) error {
+	return a.sendWhatsAppTextWithTemplate(ctx, conv, msg, text, "", nil)
+}
+
+// sendWhatsAppTextWithTemplate sends free-form text. When Meta refuses it
+// because the 24 hour customer-service window is closed (error 131047) and
+// the caller named an approved template, it retries once with that template
+// so no customer message fails silently. Any other error keeps the old
+// behaviour: the row is marked failed and the caller can retry.
+func (a *assistantStoreAdapter) sendWhatsAppTextWithTemplate(ctx context.Context, conv *Conversation, msg *ConversationMessage, text, templateName string, templateParams []string) error {
 	if conv.Channel != "whatsapp" || a.svc.whatsappSender == nil || conv.ChannelConnectionID == nil {
 		return nil
 	}
@@ -427,6 +442,21 @@ func (a *assistantStoreAdapter) sendWhatsAppText(ctx context.Context, conv *Conv
 		Recipient:    recipient,
 		Text:         text,
 	})
+	if err != nil && strings.TrimSpace(templateName) != "" && isWhatsAppWindowClosedError(err) {
+		delivery, err = a.svc.whatsappSender.SendMessage(ctx, whatsapp.SendMessageRequest{
+			ConnectionID:    *conv.ChannelConnectionID,
+			Recipient:       recipient,
+			TemplateName:    strings.TrimSpace(templateName),
+			TemplateParams:  templateParams,
+			MessageCategory: "utility",
+		})
+		if err == nil && delivery != nil {
+			msg.ProviderMessageID = delivery.ProviderMessageID
+			msg.Status = string(delivery.Status)
+			appendTemplateNote(msg, templateName)
+			return nil
+		}
+	}
 	if err != nil {
 		return err
 	}
@@ -435,4 +465,49 @@ func (a *assistantStoreAdapter) sendWhatsAppText(ctx context.Context, conv *Conv
 		msg.Status = string(delivery.Status)
 	}
 	return nil
+}
+
+// appendTemplateNote records, inside the saved message metadata, that Meta
+// delivered this text as an approved template. The merchant inbox shows the
+// full saved text; WhatsApp shows the template wording.
+// appendTemplateParams stores the template name and params on the row.
+func appendTemplateParams(msg *ConversationMessage, templateName string, params []string) {
+	if msg == nil {
+		return
+	}
+	meta := map[string]any{}
+	_ = json.Unmarshal(msg.Metadata, &meta)
+	meta["template_name"] = strings.TrimSpace(templateName)
+	if len(params) > 0 {
+		meta["template_params"] = params
+	}
+	if raw, err := json.Marshal(meta); err == nil {
+		msg.Metadata = models.JSONB(raw)
+	}
+}
+
+// storedTemplate reads the template choice saved on a failed row.
+func storedTemplate(msg *ConversationMessage) (string, []string) {
+	if msg == nil {
+		return "", nil
+	}
+	var meta struct {
+		TemplateName   string   `json:"template_name"`
+		TemplateParams []string `json:"template_params"`
+	}
+	_ = json.Unmarshal(msg.Metadata, &meta)
+	return strings.TrimSpace(meta.TemplateName), meta.TemplateParams
+}
+
+func appendTemplateNote(msg *ConversationMessage, templateName string) {
+	if msg == nil {
+		return
+	}
+	meta := map[string]any{}
+	_ = json.Unmarshal(msg.Metadata, &meta)
+	meta["template_name"] = strings.TrimSpace(templateName)
+	meta["template_fallback"] = true
+	if raw, err := json.Marshal(meta); err == nil {
+		msg.Metadata = models.JSONB(raw)
+	}
 }

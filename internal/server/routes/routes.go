@@ -337,6 +337,7 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 	// Signed customer order-page links (status messages, tracking replies and
 	// progress posts) are signed with the same secret as API tokens.
 	conversationService.SetOrderLinkSecret(cfg.JWTSecret)
+	conversationService.SetWhatsAppTemplates(cfg.MetaTemplateOrderConfirmed, cfg.MetaTemplateDeliveryUpdate, cfg.MetaTemplatePaymentReminder, cfg.MetaTemplateAbandonedCart)
 	conversationHandler := conversations.NewHandler(conversationService)
 	conversationHandler.SetMediaStore(mediaStore)
 	conversationHandler.SetSecureCookies(cfg.Environment == "production")
@@ -509,6 +510,10 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 	// external providers cannot hold up the workflow dispatcher.
 	emailStudio.Start(dispatcherCtx)
 	assistantSink.Start(dispatcherCtx)
+	// Template sweeps remind quiet carts and unpaid orders hourly. The
+	// fallback itself (131047 -> template) needs no schedule; it runs inside
+	// every customer send.
+	conversationService.StartTemplateSchedules(dispatcherCtx)
 	app.Hooks().OnPreShutdown(func() error {
 		stopDispatcher()
 		return nil
