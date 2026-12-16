@@ -51,6 +51,20 @@ func TestPaidOrderEmitsOneAutomationEvent(t *testing.T) {
 	}
 }
 
+func TestRefundedOrderEmitsRefundEvent(t *testing.T) {
+	sink := &recordingEventSink{}
+	svc := &Service{sink: sink}
+	svc.emitStatusEvents(context.Background(), uuid.New(), &Order{
+		ID:            uuid.New(),
+		PaymentStatus: PaymentStatusRefunded,
+		OrderStatus:   OrderStatusProcessing,
+	})
+
+	if len(sink.events) != 1 || sink.events[0] != "order.refunded" {
+		t.Fatalf("refunded order emitted %v, want exactly [order.refunded]", sink.events)
+	}
+}
+
 func TestCreateOrderValidation(t *testing.T) {
 	svc := &Service{}
 	ctx := context.Background()

@@ -363,6 +363,9 @@ func (s *Service) emitStatusEvents(ctx context.Context, businessID uuid.UUID, or
 	if order.PaymentStatus == PaymentStatusFailed {
 		s.emit(ctx, businessID, "payment.failed", order)
 	}
+	if order.PaymentStatus == PaymentStatusRefunded {
+		s.emit(ctx, businessID, "order.refunded", order)
+	}
 	if order.OrderStatus == OrderStatusCancelled {
 		s.emit(ctx, businessID, "order.cancelled", order)
 	}

@@ -309,6 +309,7 @@ func (s *Service) notifyAbandonedCart(ctx context.Context, row templateSweepRow,
 	if err != nil || conv == nil {
 		return err
 	}
+	s.emitAbandonedCart(ctx, row.BusinessID, conv, draft)
 	if conv.Channel != "whatsapp" || conv.ChannelConnectionID == nil || conv.Status == ConversationStatusClosed {
 		return nil
 	}
@@ -332,6 +333,46 @@ func (s *Service) notifyAbandonedCart(ctx context.Context, row templateSweepRow,
 		TemplateParams: params,
 	})
 	return err
+}
+
+// emitAbandonedCart publishes the cart.abandoned event used by email
+// automations. The dedupe key is per conversation, matching the WhatsApp
+// reminder's client id, so a repeated sweep cannot send twice.
+func (s *Service) emitAbandonedCart(ctx context.Context, businessID uuid.UUID, conv *Conversation, draft assistant.DraftOrder) {
+	if s == nil || s.eventSink == nil || conv == nil || businessID == uuid.Nil {
+		return
+	}
+	customer := map[string]any{}
+	if conv.Customer != nil {
+		email := ""
+		if conv.Customer.Email != nil {
+			email = strings.TrimSpace(*conv.Customer.Email)
+		}
+		phone := ""
+		if conv.Customer.Phone != nil {
+			phone = strings.TrimSpace(*conv.Customer.Phone)
+		}
+		customer = map[string]any{
+			"id": conv.Customer.ID.String(), "first_name": conv.Customer.FirstName,
+			"last_name": conv.Customer.LastName, "email": email, "phone": phone,
+		}
+	}
+	currency := strings.TrimSpace(draft.Currency)
+	if currency == "" {
+		currency = "NGN"
+	}
+	data := map[string]any{
+		"conversation_id": conv.ID.String(),
+		"customer":        customer,
+		"cart": map[string]any{
+			"item_count": draft.ItemCount(), "total_minor": draft.TotalMinor, "currency": currency,
+		},
+	}
+	key := fmt.Sprintf("%s:cart:%s", businessID, conv.ID.String())
+	if err := s.eventSink.EmitEvent(ctx, businessID, "cart.abandoned", data, key); err != nil {
+		slog.Default().Warn("abandoned cart email event failed",
+			"conversation_id", conv.ID.String(), "business_id", businessID.String(), "error", err)
+	}
 }
 
 // runPaymentReminderSweep reminds customers with an unpaid order after at

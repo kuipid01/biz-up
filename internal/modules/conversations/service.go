@@ -88,8 +88,16 @@ type WhatsAppMessageSender interface {
 	SendMessage(ctx context.Context, req whatsapp.SendMessageRequest) (*models.ChannelMessageDelivery, error)
 }
 
+// EventSink writes a conversation lifecycle event to the shared outbox. The
+// workflow service implements it, so abandoned-cart emails fire from the same
+// place that sends the WhatsApp reminder.
+type EventSink interface {
+	EmitEvent(ctx context.Context, businessID uuid.UUID, eventType string, data map[string]any, dedupeKey string) error
+}
+
 type Service struct {
 	repo              ConversationRepository
+	eventSink         EventSink
 	customerFinder    CustomerFinder
 	whatsappSender    WhatsAppMessageSender
 	orderGateway      OrderGateway
@@ -108,6 +116,14 @@ type Service struct {
 	templateDeliveryUpdate  string
 	templatePaymentReminder string
 	templateAbandonedCart   string
+}
+
+// SetEventSink enables conversation lifecycle events. Call it once at startup.
+func (s *Service) SetEventSink(sink EventSink) {
+	if s == nil {
+		return
+	}
+	s.eventSink = sink
 }
 
 // SetWhatsAppTemplates sets the approved template names the 24h-window

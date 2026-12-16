@@ -152,6 +152,7 @@ type AutomationDTO struct {
 	EventKey          string     `json:"event_key"`
 	Label             string     `json:"label"`
 	Description       string     `json:"description"`
+	EmailType         string     `json:"email_type"`
 	Available         bool       `json:"available"`
 	UnavailableReason string     `json:"unavailable_reason,omitempty"`
 	Enabled           bool       `json:"enabled"`
@@ -428,6 +429,9 @@ func (s *Service) PublishTemplate(ctx context.Context, businessID, templateID uu
 	blocks, err := ParseBlocks(template.Blocks)
 	if err != nil {
 		return nil, err
+	}
+	if len(blocks) == 0 {
+		return nil, apperrors.Invalid(fmt.Errorf("add at least one section before publishing this template"))
 	}
 	settings, err := s.repo.GetSettings(ctx, businessID)
 	if err != nil {
@@ -765,8 +769,9 @@ func (s *Service) Automations(ctx context.Context, businessID uuid.UUID) ([]Auto
 		row := byKey[definition.Key]
 		dto := AutomationDTO{
 			EventKey: definition.Key, Label: definition.Label, Description: definition.Description,
-			Available: definition.Available, UnavailableReason: definition.UnavailableReason,
-			Enabled: row.Enabled, Subject: row.Subject, DelaySeconds: row.DelaySeconds,
+			EmailType: definition.EmailType, Available: definition.Available,
+			UnavailableReason: definition.UnavailableReason,
+			Enabled:           row.Enabled, Subject: row.Subject, DelaySeconds: row.DelaySeconds,
 		}
 		if row.TemplateID != nil {
 			dto.TemplateID = row.TemplateID.String()
@@ -806,13 +811,6 @@ func (s *Service) UpdateAutomation(ctx context.Context, businessID uuid.UUID, ev
 			if parseErr != nil {
 				return nil, apperrors.Invalid(fmt.Errorf("invalid template"))
 			}
-			template, templateErr := s.repo.GetTemplate(ctx, businessID, templateID)
-			if templateErr != nil {
-				return nil, templateErr
-			}
-			if template.PublishedVersion == nil {
-				return nil, apperrors.Invalid(fmt.Errorf("publish %q before using it in an automation", template.Name))
-			}
 			row.TemplateID = &templateID
 		}
 	}
@@ -830,15 +828,28 @@ func (s *Service) UpdateAutomation(ctx context.Context, businessID uuid.UUID, ev
 		row.DelaySeconds = *in.DelaySeconds
 	}
 	if in.Enabled != nil {
-		if *in.Enabled {
-			if row.TemplateID == nil {
-				return nil, apperrors.Invalid(fmt.Errorf("choose a published template before enabling this email"))
-			}
-			if strings.TrimSpace(row.Subject) == "" {
-				return nil, apperrors.Invalid(fmt.Errorf("add a subject before enabling this email"))
-			}
-		}
 		row.Enabled = *in.Enabled
+	}
+	// Every automation needs a complete provision before it is saved: a
+	// published template of the type this event renders, and a subject. A
+	// partial automation would silently send nothing, or send the wrong
+	// design, so it is rejected whether the toggle is on or off.
+	if row.TemplateID == nil {
+		return nil, apperrors.Invalid(fmt.Errorf("choose a published template for this email"))
+	}
+	template, err := s.repo.GetTemplate(ctx, businessID, *row.TemplateID)
+	if err != nil {
+		return nil, err
+	}
+	if template.PublishedVersion == nil {
+		return nil, apperrors.Invalid(fmt.Errorf("publish %q before using it in an automation", template.Name))
+	}
+	if template.EmailType != definition.EmailType {
+		return nil, apperrors.Invalid(fmt.Errorf("choose a %s template for this email; %q is a %s template",
+			strings.ToLower(emailTypeLabel(definition.EmailType)), template.Name, strings.ToLower(emailTypeLabel(template.EmailType))))
+	}
+	if strings.TrimSpace(row.Subject) == "" {
+		return nil, apperrors.Invalid(fmt.Errorf("add a subject for this email"))
 	}
 	if err := s.repo.UpsertAutomation(ctx, row); err != nil {
 		return nil, err
@@ -943,6 +954,26 @@ func isKnownEmailType(value string) bool {
 func isNotFound(err error) bool {
 	var appErr *apperrors.Error
 	return errors.As(err, &appErr) && appErr.Kind == apperrors.KindNotFound
+}
+
+func emailTypeLabel(emailType string) string {
+	switch emailType {
+	case "order_confirmation":
+		return "Order confirmation"
+	case "payment_receipt":
+		return "Payment receipt"
+	case "order_shipped":
+		return "Order shipped"
+	case "order_delivered":
+		return "Order delivered"
+	case "order_cancelled":
+		return "Order cancelled"
+	case "welcome":
+		return "Welcome"
+	case "campaign":
+		return "Campaign"
+	}
+	return "matching"
 }
 
 func subjectFor(emailType string) string {

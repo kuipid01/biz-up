@@ -210,6 +210,16 @@ type OrderEmailContext struct {
 	TrackingURL    string
 }
 
+// CustomerEmailContext is the recipient data for events that are not tied to
+// an order, such as a new customer welcome or an abandoned cart reminder.
+type CustomerEmailContext struct {
+	CustomerID uuid.UUID
+	FirstName  string
+	LastName   string
+	Email      string
+	Phone      string
+}
+
 type OrderItemEmail struct {
 	Name      string
 	Variant   string

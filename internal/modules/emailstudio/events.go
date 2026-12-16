@@ -41,33 +41,29 @@ var EventCatalog = []EventDefinition{
 	},
 	{
 		Key: "payment_failed", Label: "Payment failed", OutboxType: "payment.failed",
-		EmailType: "payment_receipt", Available: false,
-		Description:       "A notice when a payment attempt fails.",
-		UnavailableReason: "Payment failure notices are not part of this release.",
+		EmailType: "payment_receipt", Available: true,
+		Description: "Sent when a payment attempt for an order fails.",
 	},
 	{
 		Key: "customer_created", Label: "Customer created", OutboxType: "customer.created",
-		EmailType: "welcome", Available: false,
-		Description:       "A welcome email when a customer is added.",
-		UnavailableReason: "The backend does not publish a customer event yet.",
+		EmailType: "welcome", Available: true,
+		Description: "A welcome email when a customer with an email address is added.",
 	},
 	{
 		Key: "low_stock", Label: "Low stock", OutboxType: "inventory.low",
 		EmailType: "campaign", Available: false,
 		Description:       "A stock warning for the merchant.",
-		UnavailableReason: "The backend does not publish a stock event yet.",
+		UnavailableReason: "The catalogue does not track stock levels yet, so this email has no trigger.",
 	},
 	{
 		Key: "refund_processed", Label: "Refund processed", OutboxType: "order.refunded",
-		EmailType: "payment_receipt", Available: false,
-		Description:       "A confirmation when a refund is issued.",
-		UnavailableReason: "Refunds have no event or flow yet.",
+		EmailType: "payment_receipt", Available: true,
+		Description: "A confirmation when an order payment is marked as refunded.",
 	},
 	{
 		Key: "cart_abandoned", Label: "Abandoned cart", OutboxType: "cart.abandoned",
-		EmailType: "campaign", Available: false,
-		Description:       "A reminder when a customer leaves without checking out.",
-		UnavailableReason: "There is no cart in the data model yet.",
+		EmailType: "campaign", Available: true,
+		Description: "A reminder when a customer leaves items in a chat cart without checking out.",
 	},
 }
 

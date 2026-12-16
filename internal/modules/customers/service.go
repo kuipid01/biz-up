@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"strings"
 
 	"github.com/google/uuid"
@@ -16,12 +17,50 @@ import (
 	apperrors "github.com/kuipid01/bizup/internal/platform/errors"
 )
 
+// EventSink writes a customer lifecycle event to the shared outbox. The
+// workflow service implements it, so new-customer automations fire without
+// coupling this module to workflows.
+type EventSink interface {
+	EmitEvent(ctx context.Context, businessID uuid.UUID, eventType string, data map[string]any, dedupeKey string) error
+}
+
 type Service struct {
 	repo *Repository
+	sink EventSink
 }
 
 func NewCustomerService(repo *Repository) *Service {
 	return &Service{repo: repo}
+}
+
+// SetEventSink enables customer lifecycle events. Call it once at startup.
+func (s *Service) SetEventSink(sink EventSink) {
+	s.sink = sink
+}
+
+func (s *Service) emitCustomerCreated(ctx context.Context, businessID uuid.UUID, customer *Customer) {
+	if s == nil || s.sink == nil || customer == nil || businessID == uuid.Nil {
+		return
+	}
+	email := ""
+	if customer.Email != nil {
+		email = strings.TrimSpace(*customer.Email)
+	}
+	phone := ""
+	if customer.Phone != nil {
+		phone = strings.TrimSpace(*customer.Phone)
+	}
+	data := map[string]any{
+		"customer": map[string]any{
+			"id": customer.ID.String(), "first_name": customer.FirstName,
+			"last_name": customer.LastName, "email": email, "phone": phone,
+		},
+	}
+	key := fmt.Sprintf("%s:customer:%s", businessID, customer.ID.String())
+	if err := s.sink.EmitEvent(ctx, businessID, "customer.created", data, key); err != nil {
+		slog.Default().Warn("customer created event could not be emitted",
+			"customer_id", customer.ID.String(), "business_id", businessID.String(), "error", err)
+	}
 }
 
 // --- Customer CRUD ---
@@ -53,6 +92,7 @@ func (s *Service) CreateCustomer(ctx context.Context, businessID uuid.UUID, dto 
 	if err := s.repo.CreateCustomer(ctx, customer); err != nil {
 		return nil, err
 	}
+	s.emitCustomerCreated(ctx, businessID, customer)
 	return customer, nil
 }
 
@@ -462,7 +502,9 @@ func (s *Service) CommitImport(ctx context.Context, businessID, importID uuid.UU
 			Notes:      notes,
 			Status:     "active",
 		}
-		_ = s.repo.CreateCustomer(ctx, cust)
+		if err := s.repo.CreateCustomer(ctx, cust); err == nil {
+			s.emitCustomerCreated(ctx, businessID, cust)
+		}
 	}
 
 	if imp.ErrorCount > 0 {

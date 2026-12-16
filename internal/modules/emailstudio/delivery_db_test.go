@@ -172,6 +172,81 @@ func publishedTemplate(t *testing.T, svc *Service, businessID uuid.UUID, eventKe
 
 func strPtr(value string) *string { return &value }
 
+func TestAutomationSaveRequiresTemplateSubjectAndMatchingType(t *testing.T) {
+	db := studioDB(t)
+	fixture := newStudioFixture(t, db)
+	svc := newStudioService(db, &staticSender{id: "msg"}, false)
+	ctx := context.Background()
+
+	createAndPublish := func(name, emailType string) uuid.UUID {
+		t.Helper()
+		template, err := svc.CreateTemplate(ctx, fixture.businessID, nil, CreateTemplateInput{
+			Name: name, EmailType: emailType,
+		})
+		if err != nil {
+			t.Fatalf("create %s template: %v", emailType, err)
+		}
+		id := uuid.MustParse(template.ID)
+		if _, err := svc.PublishTemplate(ctx, fixture.businessID, id, nil); err != nil {
+			t.Fatalf("publish %s template: %v", emailType, err)
+		}
+		return id
+	}
+	orderTemplateID := createAndPublish("Order confirmation", "order_confirmation")
+	receiptTemplateID := createAndPublish("Payment receipt", "payment_receipt")
+	subject := "Your order is confirmed"
+
+	if _, err := svc.UpdateAutomation(ctx, fixture.businessID, "order_placed", UpdateAutomationInput{
+		Subject: &subject,
+	}); err == nil {
+		t.Fatal("an automation with no template must not be saved")
+	}
+	if _, err := svc.UpdateAutomation(ctx, fixture.businessID, "order_placed", UpdateAutomationInput{
+		TemplateID: strPtr(orderTemplateID.String()),
+	}); err == nil {
+		t.Fatal("an automation with no subject must not be saved")
+	}
+	if _, err := svc.UpdateAutomation(ctx, fixture.businessID, "order_placed", UpdateAutomationInput{
+		TemplateID: strPtr(receiptTemplateID.String()), Subject: &subject,
+	}); err == nil {
+		t.Fatal("an automation must reject a template of another email type")
+	}
+	if _, err := svc.UpdateAutomation(ctx, fixture.businessID, "order_placed", UpdateAutomationInput{
+		TemplateID: strPtr(""), Subject: &subject,
+	}); err == nil {
+		t.Fatal("clearing the template must not be allowed")
+	}
+	enabled := false
+	dto, err := svc.UpdateAutomation(ctx, fixture.businessID, "order_placed", UpdateAutomationInput{
+		TemplateID: strPtr(orderTemplateID.String()), Subject: &subject, Enabled: &enabled,
+	})
+	if err != nil {
+		t.Fatalf("valid automation save: %v", err)
+	}
+	if dto.EmailType != "order_confirmation" || dto.TemplateID != orderTemplateID.String() {
+		t.Fatalf("saved automation has email_type=%q template_id=%q", dto.EmailType, dto.TemplateID)
+	}
+
+	list, err := svc.Automations(ctx, fixture.businessID)
+	if err != nil {
+		t.Fatalf("list automations: %v", err)
+	}
+	for _, automation := range list {
+		if automation.EmailType == "" {
+			t.Fatalf("%s automation has no email type", automation.EventKey)
+		}
+		if automation.EventKey == "low_stock" {
+			if automation.Available {
+				t.Fatal("low_stock must stay unavailable until stock is tracked")
+			}
+			continue
+		}
+		if !automation.Available {
+			t.Fatalf("%s automation should be available", automation.EventKey)
+		}
+	}
+}
+
 func newStudioService(db *gorm.DB, sender Sender, live bool) *Service {
 	return NewService(
 		NewRepository(db),

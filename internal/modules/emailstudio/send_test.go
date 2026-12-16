@@ -363,6 +363,74 @@ func TestProviderErrorRecordsFailureWithoutBilling(t *testing.T) {
 	}
 }
 
+func TestCustomerCreatedSendsWelcomeEmail(t *testing.T) {
+	delivery := newFakeDelivery()
+	blocks := DefaultBlocks("welcome")
+	raw, _ := MarshalBlocks(blocks)
+	delivery.template.EmailType = "welcome"
+	delivery.template.Blocks = raw
+	delivery.version.Blocks = raw
+	sender := &fakeSender{message: "brevo-welcome"}
+	service := testService(delivery, sender, &fakeUsage{})
+
+	customerID := uuid.New()
+	service.processEvent(context.Background(), uuid.New(), "customer.created", map[string]any{
+		"customer": map[string]any{
+			"id": customerID.String(), "first_name": "Ada",
+			"last_name": "Okafor", "email": "ada@example.com",
+		},
+	})
+
+	if sender.count() != 1 {
+		t.Fatalf("expected one welcome email, got %d", sender.count())
+	}
+	if delivery.sendCount() != 1 || delivery.sends[0].Recipient != "ada@example.com" {
+		t.Fatalf("expected a welcome send to ada@example.com, got %+v", delivery.sends)
+	}
+	if delivery.sends[0].Category != "marketing" {
+		t.Fatalf("welcome email category = %q, want marketing", delivery.sends[0].Category)
+	}
+}
+
+func TestCartAbandonedSendsCampaignEmail(t *testing.T) {
+	delivery := newFakeDelivery()
+	blocks := DefaultBlocks("campaign")
+	raw, _ := MarshalBlocks(blocks)
+	delivery.template.EmailType = "campaign"
+	delivery.template.Blocks = raw
+	delivery.version.Blocks = raw
+	sender := &fakeSender{message: "brevo-cart"}
+	service := testService(delivery, sender, &fakeUsage{})
+
+	conversationID := uuid.New()
+	service.processEvent(context.Background(), uuid.New(), "cart.abandoned", map[string]any{
+		"conversation_id": conversationID.String(),
+		"customer": map[string]any{
+			"id": uuid.NewString(), "first_name": "Ada", "email": "ada@example.com",
+		},
+	})
+
+	if sender.count() != 1 {
+		t.Fatalf("expected one abandoned cart email, got %d", sender.count())
+	}
+	if delivery.sendCount() != 1 || delivery.sends[0].EntityID != conversationID.String() {
+		t.Fatalf("expected one send keyed on the conversation, got %+v", delivery.sends)
+	}
+}
+
+func TestAutomationTemplateTypeMustMatchEvent(t *testing.T) {
+	delivery := newFakeDelivery()
+	delivery.template.EmailType = "campaign"
+	sender := &fakeSender{message: "brevo-123"}
+	service := testService(delivery, sender, &fakeUsage{})
+
+	service.processEvent(context.Background(), uuid.New(), "order.created", orderPlacedPayload(delivery.order))
+
+	if sender.count() != 0 || delivery.sendCount() != 0 {
+		t.Fatalf("a mismatched template type must not send")
+	}
+}
+
 func TestDisabledAutomationIsIgnored(t *testing.T) {
 	delivery := newFakeDelivery()
 	delivery.automation.Enabled = false
