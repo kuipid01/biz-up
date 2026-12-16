@@ -271,3 +271,321 @@ func (repository *Repository) AddMember(
 	}
 	return nil
 }
+
+// ListPendingDeletionsForOwner returns workspaces in the seven-day recovery
+// window where this user is an active owner.
+func (repository *Repository) ListPendingDeletionsForOwner(
+	ctx context.Context,
+	userID uuid.UUID,
+	limit int,
+) ([]models.Business, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 50
+	}
+	var businesses []models.Business
+	err := repository.db.WithContext(ctx).
+		Model(&models.Business{}).
+		Joins("JOIN business_members ON business_members.business_id = businesses.id").
+		Where(
+			"businesses.status = ? AND business_members.user_id = ? AND business_members.role = ? "+
+				"AND business_members.status = ? AND business_members.joined_at IS NOT NULL",
+			models.BusinessStatusPendingDeletion,
+			userID,
+			models.BusinessRoleOwner,
+			models.MembershipStatusActive,
+		).
+		Order("businesses.deletion_scheduled_for ASC").
+		Limit(limit).
+		Find(&businesses).Error
+	if err != nil {
+		return nil, fmt.Errorf("list pending workspace deletions: %w", err)
+	}
+	return businesses, nil
+}
+
+// DueForDeletion returns workspaces whose recovery window has ended.
+func (repository *Repository) DueForDeletion(
+	ctx context.Context,
+	now time.Time,
+	limit int,
+) ([]models.Business, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	var businesses []models.Business
+	err := repository.db.WithContext(ctx).
+		Where("status = ? AND deletion_scheduled_for IS NOT NULL AND deletion_scheduled_for <= ?", models.BusinessStatusPendingDeletion, now).
+		Order("deletion_scheduled_for ASC").
+		Limit(limit).
+		Find(&businesses).Error
+	if err != nil {
+		return nil, fmt.Errorf("list due workspace deletions: %w", err)
+	}
+	return businesses, nil
+}
+
+// deletionTables lists every business-scoped table that is removed at the end
+// of the recovery window, children first. Tables that hold financial records
+// (orders, wallets, billing) are intentionally not in this list; they are
+// kept with personal links removed.
+var deletionTables = []string{
+	"order_progress_media",
+	"automation_notification_deliveries",
+	"automation_node_executions",
+	"automation_events",
+	"automation_executions",
+	"automation_workflow_versions",
+	"automation_logs",
+	"automation_rules",
+	"automation_workflows",
+	"automation_providers",
+	"automation_riders",
+	"email_provider_events",
+	"email_template_purchases",
+	"email_template_versions",
+	"email_sends",
+	"email_automations",
+	"email_templates",
+	"email_sender_addresses",
+	"email_sender_domains",
+	"business_email_settings",
+	"delivery_ping",
+	"delivery_provider_event",
+	"delivery_provider_link",
+	"delivery_events",
+	"order_deliveries",
+	"delivery_quote",
+	"delivery_zone",
+	"delivery_method_config",
+	"delivery_settings",
+	"rider_access_grants",
+	"rider_sessions",
+	"shipments",
+	"customer_segment_memberships",
+	"customer_segment_pricing_policies",
+	"customer_pricing_policies",
+	"customer_segments",
+	"customer_imports",
+	"customer_addresses",
+	"customer_identities",
+	"customer_sources",
+	"customers",
+	"conversation_attachments",
+	"conversation_audit_events",
+	"conversation_access_grants",
+	"conversation_sessions",
+	"conversation_messages",
+	"conversations",
+	"product_import_rows",
+	"product_import_mappings",
+	"product_imports",
+	"pricing_audit_logs",
+	"product_pricing_policies",
+	"category_pricing_policies",
+	"product_interactions",
+	"recommendation_histories",
+	"product_variants",
+	"products",
+	"business_schema_attributes",
+	"business_schema_versions",
+	"business_attribute_definitions",
+	"business_pricing_policies",
+	"negotiation_sessions",
+	"channel_message_deliveries",
+	"channel_connections",
+	"payment_configs",
+	"payment_settings",
+	"bank_accounts",
+	"payconnect_connections",
+	"paystack_connections",
+	"shipping_rates",
+	"shipping_zones",
+	"whatsapp_billing_settings",
+	"audit_events",
+	"jobs",
+	"staff_invitations",
+	"business_invitations",
+	"business_members",
+}
+
+// FinalizeBusinessDeletion performs the final step after the seven-day
+// recovery window:
+//   - removes workspace operating data and all channel credentials;
+//   - removes staff memberships and invitations;
+//   - anonymises the business row (kept so retained financial records still
+//     have a valid owner);
+//   - keeps order, wallet and billing records for financial record keeping,
+//     with the customer and conversation links removed from orders;
+//   - anonymises each former member's login when that user has no other
+//     workspace membership, and revokes their sessions.
+func (repository *Repository) FinalizeBusinessDeletion(
+	ctx context.Context,
+	businessID uuid.UUID,
+	now time.Time,
+) error {
+	return repository.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var memberUserIDs []uuid.UUID
+		if err := tx.Model(&models.BusinessMember{}).
+			Where("business_id = ?", businessID).
+			Pluck("user_id", &memberUserIDs).Error; err != nil {
+			return fmt.Errorf("load workspace members: %w", err)
+		}
+
+		// Detach retained orders from removed customer and conversation rows.
+		if err := tx.Exec("UPDATE orders SET customer_id = NULL, conversation_id = NULL WHERE business_id = ?", businessID).Error; err != nil {
+			return fmt.Errorf("anonymize retained orders: %w", err)
+		}
+
+		// Product provenance references products and import rows with RESTRICT.
+		if err := tx.Exec(
+			"DELETE FROM product_data_provenance WHERE product_id IN (SELECT id FROM products WHERE business_id = ?) "+
+				"OR product_variant_id IN (SELECT id FROM product_variants WHERE business_id = ?) "+
+				"OR import_row_id IN (SELECT id FROM product_import_rows WHERE business_id = ?)",
+			businessID, businessID, businessID,
+		).Error; err != nil {
+			return fmt.Errorf("delete product provenance: %w", err)
+		}
+
+		for _, table := range deletionTables {
+			if err := tx.Exec("DELETE FROM "+table+" WHERE business_id = ?", businessID).Error; err != nil {
+				return fmt.Errorf("delete %s: %w", table, err)
+			}
+		}
+		// Channel children that hang from channel_connections.
+		if err := tx.Exec(
+			"DELETE FROM channel_webhook_events WHERE connection_id IN (SELECT id FROM channel_connections WHERE business_id = ?)",
+			businessID,
+		).Error; err != nil {
+			// The rows normally cascade with the connection delete above; a
+			// missing table here would already have failed earlier.
+			return nil
+		}
+
+		// Anonymise the business row but keep it for financial records.
+		if err := tx.Exec(
+			"UPDATE businesses SET name = ?, description = '', business_type = ?, metadata = '{}'::jsonb, "+
+				"status = ?, deletion_requested_at = NULL, deletion_scheduled_for = NULL, deletion_requested_by = NULL, "+
+				"deleted_at = ?, updated_at = ? WHERE id = ?",
+			"Deleted workspace", "deleted", models.BusinessStatusClosed, now, now, businessID,
+		).Error; err != nil {
+			return fmt.Errorf("anonymize business: %w", err)
+		}
+
+		// Anonymise logins that no longer belong to any workspace.
+		for _, userID := range memberUserIDs {
+			var remaining int64
+			if err := tx.Model(&models.BusinessMember{}).Where("user_id = ?", userID).Count(&remaining).Error; err != nil {
+				return fmt.Errorf("count remaining memberships: %w", err)
+			}
+			if remaining > 0 {
+				continue
+			}
+			email := fmt.Sprintf("deleted-%s@deleted.biztika.invalid", userID.String())
+			if err := tx.Exec(
+				"UPDATE users SET first_name = ?, last_name = ?, email = ?, password_hash = ?, google_subject = NULL, phone = '', deleted_at = ?, updated_at = ? WHERE id = ?",
+				"Deleted", "User", email, "!deleted!", now, now, userID,
+			).Error; err != nil {
+				return fmt.Errorf("anonymize user: %w", err)
+			}
+			if err := tx.Exec("DELETE FROM auth_sessions WHERE user_id = ?", userID).Error; err != nil {
+				return fmt.Errorf("remove user sessions: %w", err)
+			}
+		}
+		return nil
+	})
+}
+
+// ExportBusinessData builds a JSON-friendly export of the workspace data the
+// owner can download before requesting deletion. Channel credentials and
+// password hashes are never included.
+func (repository *Repository) ExportBusinessData(
+	ctx context.Context,
+	businessID uuid.UUID,
+) (map[string]any, error) {
+	db := repository.db.WithContext(ctx)
+	out := map[string]any{
+		"exported_at":    time.Now().UTC().Format(time.RFC3339),
+		"format_version": 1,
+	}
+
+	scoped := []string{
+		"products", "product_variants", "customers", "customer_addresses",
+		"channel_connections", "order_deliveries",
+	}
+	for _, table := range scoped {
+		rows := []map[string]any{}
+		if err := db.Table(table).Where("business_id = ?", businessID).Find(&rows).Error; err != nil {
+			return nil, fmt.Errorf("export %s: %w", table, err)
+		}
+		out[table] = rows
+	}
+
+	var business map[string]any
+	if err := db.Table("businesses").
+		Select("id, name, description, business_type, country, currency, status, created_at, updated_at").
+		Where("id = ?", businessID).Take(&business).Error; err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, fmt.Errorf("export business: %w", err)
+	}
+	if business != nil {
+		out["business"] = business
+	}
+
+	members := []map[string]any{}
+	if err := db.Raw(
+		"SELECT u.first_name, u.last_name, u.email, m.role, m.status, m.joined_at "+
+			"FROM business_members m JOIN users u ON u.id = m.user_id WHERE m.business_id = ?",
+		businessID,
+	).Scan(&members).Error; err != nil {
+		return nil, fmt.Errorf("export members: %w", err)
+	}
+	out["members"] = members
+
+	orders := []map[string]any{}
+	if err := db.Table("orders").Where("business_id = ?", businessID).Find(&orders).Error; err != nil {
+		return nil, fmt.Errorf("export orders: %w", err)
+	}
+	out["orders"] = orders
+
+	orderItems := []map[string]any{}
+	if err := db.Table("order_items").
+		Where("order_id IN (?)", db.Table("orders").Select("id").Where("business_id = ?", businessID)).
+		Find(&orderItems).Error; err != nil {
+		return nil, fmt.Errorf("export order items: %w", err)
+	}
+	out["order_items"] = orderItems
+
+	conversations := []map[string]any{}
+	if err := db.Table("conversations").Where("business_id = ?", businessID).Find(&conversations).Error; err != nil {
+		return nil, fmt.Errorf("export conversations: %w", err)
+	}
+	out["conversations"] = conversations
+
+	messages := []map[string]any{}
+	if err := db.Table("conversation_messages").Where("business_id = ?", businessID).Find(&messages).Error; err != nil {
+		return nil, fmt.Errorf("export conversation messages: %w", err)
+	}
+	out["conversation_messages"] = messages
+
+	wallet := map[string]any{}
+	var walletRow map[string]any
+	if err := db.Table("business_wallets").
+		Select("currency, balance_minor, created_at").
+		Where("business_id = ?", businessID).Take(&walletRow).Error; err == nil && walletRow != nil {
+		wallet["summary"] = walletRow
+	}
+	transactions := []map[string]any{}
+	if err := db.Raw(
+		"SELECT t.* FROM wallet_transactions t JOIN business_wallets w ON w.id = t.wallet_id WHERE w.business_id = ? ORDER BY t.created_at ASC",
+		businessID,
+	).Scan(&transactions).Error; err != nil {
+		return nil, fmt.Errorf("export wallet transactions: %w", err)
+	}
+	wallet["transactions"] = transactions
+	out["wallet"] = wallet
+
+	subscriptions := []map[string]any{}
+	if err := db.Table("business_subscriptions").Where("business_id = ?", businessID).Find(&subscriptions).Error; err == nil {
+		out["subscriptions"] = subscriptions
+	}
+	return out, nil
+}

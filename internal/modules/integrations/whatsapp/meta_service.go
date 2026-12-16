@@ -90,13 +90,14 @@ type ConnectMetaManualRequest struct {
 // Signup popup. The browser returns a one-time code plus the customer's WABA and
 // phone number IDs; the code is exchanged server-side for a business token.
 type ConnectMetaEmbeddedRequest struct {
-	BusinessID    uuid.UUID `json:"business_id"`
-	Code          string    `json:"code"`
-	WABAID        string    `json:"waba_id"`
-	PhoneNumberID string    `json:"phone_number_id"`
-	Mode          string    `json:"mode,omitempty"`
-	DisplayName   string    `json:"display_name,omitempty"`
-	PIN           string    `json:"pin,omitempty"`
+	BusinessID     uuid.UUID `json:"business_id"`
+	FacebookUserID string    `json:"facebook_user_id,omitempty"`
+	Code           string    `json:"code"`
+	WABAID         string    `json:"waba_id"`
+	PhoneNumberID  string    `json:"phone_number_id"`
+	Mode           string    `json:"mode,omitempty"`
+	DisplayName    string    `json:"display_name,omitempty"`
+	PIN            string    `json:"pin,omitempty"`
 }
 
 type ConnectMetaEmbeddedResponse struct {
@@ -130,6 +131,10 @@ func (s *Service) SetMetaConfig(appSecret, verifyToken, graphVersion, defaultBus
 func (s *Service) SetMetaApp(appID, embeddedSignupConfigID string) {
 	s.metaAppID = strings.TrimSpace(appID)
 	s.metaEmbeddedSignupConfigID = strings.TrimSpace(embeddedSignupConfigID)
+}
+
+func (s *Service) SetPublicWebURL(publicWebURL string) {
+	s.publicWebURL = strings.TrimRight(strings.TrimSpace(publicWebURL), "/")
 }
 
 // SetMediaStore lets inbound WhatsApp images and videos be copied into Biztika's
@@ -476,6 +481,11 @@ func (s *Service) ConnectMetaEmbedded(ctx context.Context, req ConnectMetaEmbedd
 	if err := s.storeMetaToken(ctx, conn.ID, accessToken); err != nil {
 		return nil, err
 	}
+	if fbUserID := strings.TrimSpace(req.FacebookUserID); fbUserID != "" {
+		if err := s.storeMetaUserID(ctx, conn.ID, fbUserID); err != nil {
+			return nil, err
+		}
+	}
 
 	// Create the four Biztika utility templates on the store's account in
 	// the background. Signup must not wait for Meta, and a template failure
@@ -696,7 +706,7 @@ func (s *Service) DisconnectMeta(ctx context.Context, businessID uuid.UUID) erro
 	if conn == nil {
 		return nil
 	}
-	return s.repository.DeleteConnection(ctx, conn.ID)
+	return s.repository.HardDeleteConnection(ctx, conn.ID)
 }
 
 // TestMetaConnection sends a live Cloud API ping through the stored connection.
@@ -1085,6 +1095,30 @@ func (s *Service) metaAccessToken(ctx context.Context, connection *models.Channe
 		return ""
 	}
 	return decrypted
+}
+
+func (s *Service) storeMetaUserID(ctx context.Context, connectionID uuid.UUID, userID string) error {
+	encrypted, err := s.encryptCredential(userID)
+	if err != nil {
+		return fmt.Errorf("encrypt meta user id: %w", err)
+	}
+	existing, err := s.repository.GetCredential(ctx, connectionID, models.ChannelCredentialTypeMetaUserID)
+	if err != nil {
+		return fmt.Errorf("load meta user credential: %w", err)
+	}
+	if existing != nil {
+		existing.ValueEncrypted = encrypted
+		existing.ExpiresAt = nil
+		if err := s.repository.UpdateCredential(ctx, existing); err != nil {
+			return fmt.Errorf("update meta user credential: %w", err)
+		}
+		return nil
+	}
+	cred := &models.ChannelCredential{ID: uuid.New(), ConnectionID: connectionID, CredentialType: models.ChannelCredentialTypeMetaUserID, ValueEncrypted: encrypted}
+	if err := s.repository.CreateCredential(ctx, cred); err != nil {
+		return fmt.Errorf("create meta user credential: %w", err)
+	}
+	return nil
 }
 
 func (s *Service) storeMetaToken(ctx context.Context, connectionID uuid.UUID, accessToken string) error {

@@ -74,21 +74,29 @@ const (
 	BusinessStatusActive    BusinessStatus = "active"
 	BusinessStatusSuspended BusinessStatus = "suspended"
 	BusinessStatusClosed    BusinessStatus = "closed"
+	// BusinessStatusPendingDeletion blocks normal workspace access while the
+	// seven-day recovery period for a voluntary deletion request is running.
+	BusinessStatusPendingDeletion BusinessStatus = "pending_deletion"
 )
 
 type Business struct {
-	ID           uuid.UUID        `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
-	Name         string           `gorm:"type:varchar(200);not null" json:"name"`
-	Description  string           `gorm:"type:text;not null;default:''" json:"description"`
-	BusinessType string           `gorm:"type:varchar(100);not null" json:"business_type"`
-	Country      string           `gorm:"type:varchar(2);not null" json:"country"`
-	Currency     string           `gorm:"type:varchar(3);not null" json:"currency"`
-	Metadata     JSONB            `gorm:"type:jsonb;not null;default:'{}'" json:"metadata"`
-	Status       BusinessStatus   `gorm:"type:varchar(20);not null;default:active;index" json:"status"`
-	Memberships  []BusinessMember `gorm:"foreignKey:BusinessID" json:"-"`
-	CreatedAt    time.Time        `gorm:"not null;default:now()" json:"created_at"`
-	UpdatedAt    time.Time        `gorm:"not null;default:now()" json:"updated_at"`
-	DeletedAt    gorm.DeletedAt   `gorm:"index" json:"-"`
+	ID           uuid.UUID      `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
+	Name         string         `gorm:"type:varchar(200);not null" json:"name"`
+	Description  string         `gorm:"type:text;not null;default:''" json:"description"`
+	BusinessType string         `gorm:"type:varchar(100);not null" json:"business_type"`
+	Country      string         `gorm:"type:varchar(2);not null" json:"country"`
+	Currency     string         `gorm:"type:varchar(3);not null" json:"currency"`
+	Metadata     JSONB          `gorm:"type:jsonb;not null;default:'{}'" json:"metadata"`
+	Status       BusinessStatus `gorm:"type:varchar(20);not null;default:active;index" json:"status"`
+	// Voluntary deletion recovery window. A workspace with status
+	// pending_deletion is scheduled for final deletion at DeletionScheduledFor.
+	DeletionRequestedAt  *time.Time       `gorm:"type:timestamptz" json:"deletion_requested_at,omitempty"`
+	DeletionScheduledFor *time.Time       `gorm:"type:timestamptz;index" json:"deletion_scheduled_for,omitempty"`
+	DeletionRequestedBy  *uuid.UUID       `gorm:"type:uuid" json:"-"`
+	Memberships          []BusinessMember `gorm:"foreignKey:BusinessID" json:"-"`
+	CreatedAt            time.Time        `gorm:"not null;default:now()" json:"created_at"`
+	UpdatedAt            time.Time        `gorm:"not null;default:now()" json:"updated_at"`
+	DeletedAt            gorm.DeletedAt   `gorm:"index" json:"-"`
 }
 
 type BusinessRole string
@@ -208,6 +216,10 @@ const (
 	ChannelCredentialTypeAccessToken   ChannelCredentialType = "access_token"
 	ChannelCredentialTypeWebhookSecret ChannelCredentialType = "webhook_secret"
 	ChannelCredentialTypeAPIKey        ChannelCredentialType = "api_key"
+	// ChannelCredentialTypeMetaUserID stores the app-scoped Facebook user ID
+	// returned by Embedded Signup so Meta data deletion requests can be tied
+	// back to the connection they belong to.
+	ChannelCredentialTypeMetaUserID ChannelCredentialType = "meta_user_id"
 )
 
 type ChannelCredential struct {
@@ -286,3 +298,20 @@ type AuthSession struct {
 	CreatedAt        time.Time  `gorm:"not null;default:now()" json:"-"`
 	UpdatedAt        time.Time  `gorm:"not null;default:now()" json:"-"`
 }
+
+// MetaDataDeletionRequest records one verified Meta data deletion callback.
+// The provider user ID is stored only as a one-way hash. The raw signed
+// request is never stored. ConfirmationCode is the public status lookup key
+// returned to Meta; it identifies the request, not the person.
+type MetaDataDeletionRequest struct {
+	ID                 uuid.UUID `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
+	ProviderUserHash   string    `gorm:"type:char(64);not null;index" json:"-"`
+	ConfirmationCode   string    `gorm:"type:varchar(64);not null;uniqueIndex" json:"confirmation_code"`
+	Status             string    `gorm:"type:varchar(32);not null;default:'received';index" json:"status"`
+	ConnectionsFound   int       `gorm:"not null;default:0" json:"connections_found"`
+	ConnectionsDeleted int       `gorm:"not null;default:0" json:"connections_deleted"`
+	CreatedAt          time.Time `gorm:"not null;default:now()" json:"created_at"`
+	UpdatedAt          time.Time `gorm:"not null;default:now()" json:"updated_at"`
+}
+
+func (MetaDataDeletionRequest) TableName() string { return "meta_data_deletion_requests" }

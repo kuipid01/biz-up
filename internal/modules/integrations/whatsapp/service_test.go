@@ -44,18 +44,20 @@ func (fn roundTripperFunc) RoundTrip(req *http.Request) (*http.Response, error) 
 }
 
 type mockRepository struct {
-	connections map[uuid.UUID]*models.ChannelConnection
-	credentials map[uuid.UUID]*models.ChannelCredential
-	events      map[string]*models.ChannelWebhookEvent
-	deliveries  []*models.ChannelMessageDelivery
+	connections          map[uuid.UUID]*models.ChannelConnection
+	credentials          map[uuid.UUID]*models.ChannelCredential
+	events               map[string]*models.ChannelWebhookEvent
+	deliveries           []*models.ChannelMessageDelivery
+	metaDeletionRequests map[string]*models.MetaDataDeletionRequest
 }
 
 func newMockRepository() *mockRepository {
 	return &mockRepository{
-		connections: make(map[uuid.UUID]*models.ChannelConnection),
-		credentials: make(map[uuid.UUID]*models.ChannelCredential),
-		events:      make(map[string]*models.ChannelWebhookEvent),
-		deliveries:  make([]*models.ChannelMessageDelivery, 0),
+		connections:          make(map[uuid.UUID]*models.ChannelConnection),
+		credentials:          make(map[uuid.UUID]*models.ChannelCredential),
+		events:               make(map[string]*models.ChannelWebhookEvent),
+		deliveries:           make([]*models.ChannelMessageDelivery, 0),
+		metaDeletionRequests: make(map[string]*models.MetaDataDeletionRequest),
 	}
 }
 

@@ -15,6 +15,7 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/kuipid01/bizup/internal/config"
+	"github.com/kuipid01/bizup/internal/database/models"
 	authhandler "github.com/kuipid01/bizup/internal/modules/auth/handler"
 	authrepository "github.com/kuipid01/bizup/internal/modules/auth/repository"
 	authservice "github.com/kuipid01/bizup/internal/modules/auth/service"
@@ -153,6 +154,12 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 		middleware.RequireBusinessMembership(businesses),
 		middleware.RequireBusinessAdmin(businesses),
 	)
+
+	// Account-level workspace recovery. These routes work while a workspace is
+	// pending deletion, when the normal workspace middleware denies access.
+	accountGroup := api.Group("/account", middleware.Authenticate(authService))
+	accountGroup.Get("/workspace-deletions", businessHandler.PendingDeletions)
+	accountGroup.Post("/workspace-deletions/:businessID/cancel", businessHandler.CancelDeletion)
 
 	mediaStore, mediaProvider, err := newMediaStore(cfg)
 	if err != nil {
@@ -309,6 +316,7 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 		cfg.PublicAPIBaseURL,
 	)
 	whatsappService.SetMetaApp(cfg.MetaAppID, cfg.MetaEmbeddedSignupConfigID)
+	whatsappService.SetPublicWebURL(cfg.PublicWebURL)
 	go refreshMetaTokens(whatsappService, logger)
 	if mediaStore != nil {
 		whatsappService.SetMediaStore(mediaStore)
@@ -425,6 +433,12 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 	walletService.StartFundingJanitor(walletJanitorCtx, cfg.WalletJanitorInterval)
 	app.Hooks().OnPreShutdown(func() error {
 		stopWalletJanitor()
+		return nil
+	})
+	deletionCtx, stopDeletionFinalizer := context.WithCancel(context.Background())
+	businesses.StartDeletionFinalizer(deletionCtx, time.Minute)
+	app.Hooks().OnPreShutdown(func() error {
+		stopDeletionFinalizer()
 		return nil
 	})
 	logger.Info("wallet routes registered",
@@ -564,6 +578,17 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 	// Inbound WhatsApp messages are saved to the conversation, then emitted as
 	// a message.received automation event so a workflow can answer the reply.
 	ingestInboundWhatsApp := func(ctx context.Context, msg *whatsapp.NormalizedInboundMessage) error {
+		// Workspaces that are suspended, closed or pending deletion must not
+		// process new customer messages. Acknowledge the webhook and stop.
+		if msg.BusinessID == uuid.Nil {
+			return nil
+		}
+		var businessStatus models.BusinessStatus
+		if err := db.WithContext(ctx).Model(&models.Business{}).
+			Select("status").Where("id = ?", msg.BusinessID).Take(&businessStatus).Error; err != nil || businessStatus != models.BusinessStatusActive {
+			logger.Info("inbound message ignored: workspace is not active", "business_id", msg.BusinessID)
+			return nil
+		}
 		// A registered rider who taps a status button is answered by the rider
 		// flow. Every other message keeps the customer path unchanged.
 		if msg.BusinessID != uuid.Nil {

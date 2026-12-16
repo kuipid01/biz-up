@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"time"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/google/uuid"
@@ -149,6 +150,8 @@ func (handler *Handler) Update(c fiber.Ctx) error {
 	return c.JSON(businessResponse(business))
 }
 
+// Delete requests voluntary workspace deletion. It does not delete at once:
+// it starts the seven-day recovery window (owner only).
 func (handler *Handler) Delete(c fiber.Ctx) error {
 	userID, ok := c.Locals("user_id").(uuid.UUID)
 	if !ok {
@@ -158,24 +161,81 @@ func (handler *Handler) Delete(c fiber.Ctx) error {
 	if err != nil {
 		return apperrors.NotFound(err)
 	}
-	if err := handler.service.DeleteForUser(c.Context(), userID, businessID); err != nil {
+	business, err := handler.service.RequestDeletionForUser(c.Context(), userID, businessID)
+	if err != nil {
 		return err
 	}
-	return c.SendStatus(fiber.StatusNoContent)
+	return c.Status(fiber.StatusAccepted).JSON(businessResponse(business))
+}
+
+// Export downloads the workspace data as JSON for an owner or admin.
+func (handler *Handler) Export(c fiber.Ctx) error {
+	userID, ok := c.Locals("user_id").(uuid.UUID)
+	if !ok {
+		return apperrors.Unauthenticated(nil)
+	}
+	businessID, err := uuid.Parse(c.Params("businessID"))
+	if err != nil {
+		return apperrors.NotFound(err)
+	}
+	payload, err := handler.service.ExportForUser(c.Context(), userID, businessID)
+	if err != nil {
+		return err
+	}
+	filename := fmt.Sprintf("biztika-workspace-export-%s.json", time.Now().UTC().Format("2006-01-02"))
+	c.Set(fiber.HeaderContentDisposition, `attachment; filename="`+filename+`"`)
+	return c.JSON(payload)
+}
+
+// PendingDeletions lists workspaces in the recovery window that the signed-in
+// owner can restore. It is registered outside the active workspace middleware.
+func (handler *Handler) PendingDeletions(c fiber.Ctx) error {
+	userID, ok := c.Locals("user_id").(uuid.UUID)
+	if !ok {
+		return apperrors.Unauthenticated(nil)
+	}
+	workspaces, err := handler.service.PendingDeletionsForOwner(c.Context(), userID)
+	if err != nil {
+		return err
+	}
+	out := make([]dto.BusinessResponse, 0, len(workspaces))
+	for i := range workspaces {
+		out = append(out, businessResponse(&workspaces[i]))
+	}
+	return c.JSON(fiber.Map{"workspaces": out})
+}
+
+// CancelDeletion restores a workspace while its recovery window is open.
+func (handler *Handler) CancelDeletion(c fiber.Ctx) error {
+	userID, ok := c.Locals("user_id").(uuid.UUID)
+	if !ok {
+		return apperrors.Unauthenticated(nil)
+	}
+	businessID, err := uuid.Parse(c.Params("businessID"))
+	if err != nil {
+		return apperrors.NotFound(err)
+	}
+	business, err := handler.service.CancelDeletionForUser(c.Context(), userID, businessID)
+	if err != nil {
+		return err
+	}
+	return c.JSON(businessResponse(business))
 }
 
 func businessResponse(business *models.Business) dto.BusinessResponse {
 	return dto.BusinessResponse{
-		ID:           business.ID.String(),
-		Name:         business.Name,
-		Description:  business.Description,
-		BusinessType: business.BusinessType,
-		Country:      business.Country,
-		Currency:     business.Currency,
-		Metadata:     json.RawMessage(business.Metadata),
-		Status:       string(business.Status),
-		CreatedAt:    business.CreatedAt,
-		UpdatedAt:    business.UpdatedAt,
+		ID:                   business.ID.String(),
+		Name:                 business.Name,
+		Description:          business.Description,
+		BusinessType:         business.BusinessType,
+		Country:              business.Country,
+		Currency:             business.Currency,
+		Metadata:             json.RawMessage(business.Metadata),
+		Status:               string(business.Status),
+		DeletionRequestedAt:  business.DeletionRequestedAt,
+		DeletionScheduledFor: business.DeletionScheduledFor,
+		CreatedAt:            business.CreatedAt,
+		UpdatedAt:            business.UpdatedAt,
 	}
 }
 

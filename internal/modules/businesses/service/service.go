@@ -25,6 +25,10 @@ type Repository interface {
 	CountOwned(context.Context, uuid.UUID) (int64, error)
 	UpdateBusiness(context.Context, uuid.UUID, map[string]any) (*models.Business, error)
 	DeleteBusiness(context.Context, uuid.UUID) error
+	ListPendingDeletionsForOwner(context.Context, uuid.UUID, int) ([]models.Business, error)
+	DueForDeletion(context.Context, time.Time, int) ([]models.Business, error)
+	FinalizeBusinessDeletion(context.Context, uuid.UUID, time.Time) error
+	ExportBusinessData(context.Context, uuid.UUID) (map[string]any, error)
 	AddMember(context.Context, *models.BusinessMember) error
 	MemberUserIDs(context.Context, uuid.UUID) ([]uuid.UUID, error)
 }
@@ -255,6 +259,150 @@ func (service *Service) UpdateForUser(
 		return nil, fmt.Errorf("update business: %w", err)
 	}
 	return business, nil
+}
+
+// DeletionRecoveryPeriod is the time a workspace owner has to cancel a
+// voluntary workspace deletion before the final deletion runs.
+const DeletionRecoveryPeriod = 7 * 24 * time.Hour
+
+// RequestDeletionForUser starts the seven-day recovery window. Only the
+// workspace owner can request it. Normal access stops immediately because
+// membership and workspace queries require an active business.
+func (service *Service) RequestDeletionForUser(ctx context.Context, userID, businessID uuid.UUID) (*models.Business, error) {
+	business, member, err := service.repository.WorkspaceMembership(ctx, userID, businessID)
+	if err != nil {
+		return nil, fmt.Errorf("load workspace for deletion: %w", err)
+	}
+	if business == nil || member == nil {
+		return nil, apperrors.NotFound(fmt.Errorf("workspace not found"))
+	}
+	if member.Role != models.BusinessRoleOwner || member.Status != models.MembershipStatusActive || member.JoinedAt == nil {
+		return nil, apperrors.Forbidden(fmt.Errorf("only the workspace owner can delete the workspace"))
+	}
+	if business.Status == models.BusinessStatusPendingDeletion {
+		return business, nil
+	}
+	if business.Status != models.BusinessStatusActive {
+		return nil, apperrors.Invalid(fmt.Errorf("workspace is not active"))
+	}
+	now := time.Now().UTC()
+	scheduledFor := now.Add(DeletionRecoveryPeriod)
+	updated, err := service.repository.UpdateBusiness(ctx, businessID, map[string]any{
+		"status":                 models.BusinessStatusPendingDeletion,
+		"deletion_requested_at":  now,
+		"deletion_scheduled_for": scheduledFor,
+		"deletion_requested_by":  userID,
+	})
+	if err != nil {
+		return nil, err
+	}
+	service.invalidateMemberships(ctx, businessID)
+	return updated, nil
+}
+
+// PendingDeletionsForOwner lists workspaces in the recovery window that this
+// owner can still restore.
+func (service *Service) PendingDeletionsForOwner(ctx context.Context, userID uuid.UUID) ([]models.Business, error) {
+	return service.repository.ListPendingDeletionsForOwner(ctx, userID, 50)
+}
+
+// CancelDeletionForUser restores a workspace while the recovery window is open.
+func (service *Service) CancelDeletionForUser(ctx context.Context, userID, businessID uuid.UUID) (*models.Business, error) {
+	business, member, err := service.repository.WorkspaceMembership(ctx, userID, businessID)
+	if err != nil {
+		return nil, fmt.Errorf("load workspace for recovery: %w", err)
+	}
+	if business == nil || member == nil {
+		return nil, apperrors.NotFound(fmt.Errorf("workspace not found"))
+	}
+	if member.Role != models.BusinessRoleOwner || member.Status != models.MembershipStatusActive || member.JoinedAt == nil {
+		return nil, apperrors.Forbidden(fmt.Errorf("only the workspace owner can cancel deletion"))
+	}
+	if business.Status != models.BusinessStatusPendingDeletion {
+		return nil, apperrors.Invalid(fmt.Errorf("workspace is not pending deletion"))
+	}
+	if business.DeletionScheduledFor != nil && !time.Now().UTC().Before(*business.DeletionScheduledFor) {
+		return nil, apperrors.Conflict(fmt.Errorf("the recovery period has ended"))
+	}
+	updated, err := service.repository.UpdateBusiness(ctx, businessID, map[string]any{
+		"status":                 models.BusinessStatusActive,
+		"deletion_requested_at":  nil,
+		"deletion_scheduled_for": nil,
+		"deletion_requested_by":  nil,
+	})
+	if err != nil {
+		return nil, err
+	}
+	service.invalidateMemberships(ctx, businessID)
+	return updated, nil
+}
+
+// ExportForUser returns the workspace export for an owner or admin.
+func (service *Service) ExportForUser(ctx context.Context, userID, businessID uuid.UUID) (map[string]any, error) {
+	allowed, err := service.repository.CanManage(ctx, userID, businessID)
+	if err != nil {
+		return nil, fmt.Errorf("authorize workspace export: %w", err)
+	}
+	if !allowed {
+		return nil, apperrors.Forbidden(fmt.Errorf("workspace owner or admin role required"))
+	}
+	return service.repository.ExportBusinessData(ctx, businessID)
+}
+
+// FinalizeDueDeletions runs the final deletion for workspaces whose recovery
+// window ended. It is idempotent: once a workspace is closed it is no longer
+// returned by DueForDeletion.
+func (service *Service) FinalizeDueDeletions(ctx context.Context, now time.Time, limit int) (int, error) {
+	due, err := service.repository.DueForDeletion(ctx, now, limit)
+	if err != nil {
+		return 0, err
+	}
+	finalized := 0
+	var firstErr error
+	for i := range due {
+		business := due[i]
+		if err := service.repository.FinalizeBusinessDeletion(ctx, business.ID, now); err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("finalize workspace %s: %w", business.ID, err)
+			}
+			continue
+		}
+		service.invalidateMemberships(ctx, business.ID)
+		finalized++
+	}
+	return finalized, firstErr
+}
+
+// StartDeletionFinalizer runs the due-deletion pass in the background.
+func (service *Service) StartDeletionFinalizer(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		interval = 5 * time.Minute
+	}
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				_, _ = service.FinalizeDueDeletions(ctx, time.Now().UTC(), 50)
+			}
+		}
+	}()
+}
+
+// invalidateMemberships drops cached membership lookups so access changes take
+// effect immediately.
+func (service *Service) invalidateMemberships(ctx context.Context, businessID uuid.UUID) {
+	if service.cache == nil {
+		return
+	}
+	if members, err := service.repository.MemberUserIDs(ctx, businessID); err == nil {
+		for _, memberID := range members {
+			service.cache.Delete(ctx, cache.MembershipKey(businessID, memberID))
+		}
+	}
 }
 
 func (service *Service) DeleteForUser(

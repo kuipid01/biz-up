@@ -41,6 +41,15 @@ type LocalizedPricing struct {
 	GDPMultiplierBPS int64                  `json:"gdp_multiplier_bps"`
 	Plans            []LocalizedPlan        `json:"plans"`
 	Countries        []CountryPricingOption `json:"countries"`
+	// Detected is true when the requested or detected country has its own
+	// local pricing profile. RequiresCountry is true when no country was
+	// supplied; the client must then ask the user to select a country instead
+	// of showing a guessed currency. IsFallback is true when a country was
+	// supplied but has no local profile, so clearly labelled USD fallback
+	// prices are returned.
+	Detected        bool `json:"detected"`
+	RequiresCountry bool `json:"requires_country"`
+	IsFallback      bool `json:"is_fallback"`
 }
 
 // gdpMultiplierBPS prices richer markets above the NGN base and poorer markets
@@ -152,12 +161,24 @@ func (s *Service) LocalizedPlans(ctx context.Context, requestedCountry string) (
 		})
 	}
 	requestedCountry = strings.ToUpper(strings.TrimSpace(requestedCountry))
-	profile, ok := byCode[requestedCountry]
-	if !ok {
-		profile, ok = byCode["US"]
+	// No country information: never guess USD or another currency. The client
+	// asks the user to pick a country from Countries.
+	if requestedCountry == "" {
+		return &LocalizedPricing{Countries: countries, Plans: []LocalizedPlan{}, RequiresCountry: true}, nil
 	}
+	profile, ok := byCode[requestedCountry]
+	detected := ok
+	isFallback := false
 	if !ok {
-		profile = profiles[0]
+		// A country was supplied but has no local profile: use the USD fallback
+		// profile when one exists and label it as a fallback.
+		profile, ok = byCode["US"]
+		if !ok {
+			return &LocalizedPricing{
+				Country: requestedCountry, Countries: countries, Plans: []LocalizedPlan{}, RequiresCountry: true,
+			}, nil
+		}
+		isFallback = true
 	}
 
 	plans, err := s.repo.ListPlans(ctx, true)
@@ -184,16 +205,25 @@ func (s *Service) LocalizedPlans(ctx context.Context, requestedCountry string) (
 		if err != nil {
 			return nil, err
 		}
+		countryCode := profile.CountryCode
+		if isFallback {
+			countryCode = requestedCountry
+		}
 		localized = append(localized, LocalizedPlan{
 			ID: plan.ID.String(), Name: plan.Name, Slug: plan.Slug, Description: plan.Description,
 			BillingInterval: plan.BillingInterval, Currency: profile.Currency,
 			PriceMinor: roundPriceMinor(priceMinor), BaseCurrency: plan.Currency, BasePriceMinor: baseMinor,
-			CountryCode: profile.CountryCode, Active: plan.Active, Entitlements: plan.Entitlements,
+			CountryCode: countryCode, Active: plan.Active, Entitlements: plan.Entitlements,
 		})
 	}
+	countryName := profile.CountryName
+	if isFallback {
+		countryName = ""
+	}
 	return &LocalizedPricing{
-		Country: profile.CountryCode, CountryName: profile.CountryName, Currency: profile.Currency,
+		Country: requestedCountry, CountryName: countryName, Currency: profile.Currency,
 		GDPPerCapitaUSD: profile.GDPPerCapitaUSD, GDPMultiplierBPS: multiplier,
 		Plans: localized, Countries: countries,
+		Detected: detected, IsFallback: isFallback,
 	}, nil
 }

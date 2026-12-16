@@ -56,6 +56,11 @@ type Repository interface {
 	UpdateDeliveryStatusByProviderID(ctx context.Context, connectionID uuid.UUID, providerMessageID string, status models.ChannelMessageDeliveryStatus, lastError string) error
 	DeliveryByProviderID(ctx context.Context, connectionID uuid.UUID, providerMessageID string) (*models.ChannelMessageDelivery, error)
 	FindWebhookEventByProviderID(ctx context.Context, connectionID uuid.UUID, providerMessageID string) (*models.ChannelWebhookEvent, error)
+	MetaUserCredentials(ctx context.Context) ([]models.ChannelCredential, error)
+	HardDeleteConnection(ctx context.Context, connectionID uuid.UUID) error
+	CreateMetaDeletionRequest(ctx context.Context, req *models.MetaDataDeletionRequest) error
+	UpdateMetaDeletionRequest(ctx context.Context, req *models.MetaDataDeletionRequest) error
+	MetaDeletionRequestByCode(ctx context.Context, confirmationCode string) (*models.MetaDataDeletionRequest, error)
 }
 
 type Service struct {
@@ -74,6 +79,7 @@ type Service struct {
 	metaVerifyToken            string
 	metaDefaultBusinessID      string
 	publicBaseURL              string
+	publicWebURL               string
 	mediaStore                 media.Store
 	encryptor                  crypto.Encryptor
 	logger                     *slog.Logger
@@ -356,7 +362,7 @@ func (s *Service) DisconnectTwilio(ctx context.Context, businessID uuid.UUID) er
 		return nil
 	}
 
-	return s.repository.DeleteConnection(ctx, conn.ID)
+	return s.repository.HardDeleteConnection(ctx, conn.ID)
 }
 
 func extractBusinessRef(text string) (uuid.UUID, bool) {
@@ -703,7 +709,7 @@ func (s *Service) DeleteConnection(ctx context.Context, businessID, connectionID
 	if connection.BusinessID != businessID {
 		return apperrors.Forbidden(fmt.Errorf("connection does not belong to this business"))
 	}
-	return s.repository.DeleteConnection(ctx, connectionID)
+	return s.repository.HardDeleteConnection(ctx, connectionID)
 }
 
 // --- GORM Repository Implementation ---
@@ -916,4 +922,49 @@ func (r *GormRepository) FirstBusinessID(ctx context.Context) (uuid.UUID, error)
 		return uuid.Nil, fmt.Errorf("load first business: %w", err)
 	}
 	return business.ID, nil
+}
+
+func (r *GormRepository) MetaUserCredentials(ctx context.Context) ([]models.ChannelCredential, error) {
+	var credentials []models.ChannelCredential
+	if err := r.db.WithContext(ctx).Where("credential_type = ?", string(models.ChannelCredentialTypeMetaUserID)).Find(&credentials).Error; err != nil {
+		return nil, fmt.Errorf("load meta user credentials: %w", err)
+	}
+	return credentials, nil
+}
+
+func (r *GormRepository) HardDeleteConnection(ctx context.Context, connectionID uuid.UUID) error {
+	result := r.db.WithContext(ctx).Unscoped().Delete(&models.ChannelConnection{}, "id = ?", connectionID)
+	if result.Error != nil {
+		return fmt.Errorf("hard delete connection: %w", result.Error)
+	}
+	if result.RowsAffected == 0 {
+		return apperrors.NotFound(fmt.Errorf("connection not found"))
+	}
+	return nil
+}
+
+func (r *GormRepository) CreateMetaDeletionRequest(ctx context.Context, req *models.MetaDataDeletionRequest) error {
+	if err := r.db.WithContext(ctx).Create(req).Error; err != nil {
+		return fmt.Errorf("create meta deletion request: %w", err)
+	}
+	return nil
+}
+
+func (r *GormRepository) UpdateMetaDeletionRequest(ctx context.Context, req *models.MetaDataDeletionRequest) error {
+	if err := r.db.WithContext(ctx).Save(req).Error; err != nil {
+		return fmt.Errorf("update meta deletion request: %w", err)
+	}
+	return nil
+}
+
+func (r *GormRepository) MetaDeletionRequestByCode(ctx context.Context, confirmationCode string) (*models.MetaDataDeletionRequest, error) {
+	var req models.MetaDataDeletionRequest
+	err := r.db.WithContext(ctx).First(&req, "confirmation_code = ?", confirmationCode).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("load meta deletion request: %w", err)
+	}
+	return &req, nil
 }

@@ -35,6 +35,12 @@ func RegisterPublicRoutes(router fiber.Router, handler *Handler) {
 	router.Get("/webhook/meta", handler.MetaWebhookVerify)
 	router.Post("/webhook/meta", handler.MetaWebhook)
 
+	// Meta data deletion callback (signed_request) and its public status
+	// lookup. Set the callback URL in the Meta app dashboard to
+	// PUBLIC_API_BASE_URL + /api/v1/integrations/whatsapp/data-deletion.
+	router.Post("/data-deletion", handler.MetaDataDeletion)
+	router.Get("/data-deletion/status", handler.MetaDataDeletionStatus)
+
 	router.Post("/webhook/:connectionId", handler.Webhook)
 	router.Post("/webhook", handler.Webhook)
 }
