@@ -307,6 +307,27 @@ func (service *Service) ResetPassword(
 	return nil
 }
 
+// VerifyDeletionConfirmation re-checks the account owner before a destructive
+// workspace action. Accounts that sign in with email must confirm their
+// password. Google-only accounts have no password hash; they rely on the
+// active owner session and the workspace name typed on the confirmation form.
+func (service *Service) VerifyDeletionConfirmation(ctx context.Context, userID uuid.UUID, password string) error {
+	user, err := service.users.ByID(ctx, userID)
+	if err != nil {
+		return fmt.Errorf("find account for deletion confirmation: %w", err)
+	}
+	if user.PasswordHash == nil || strings.TrimSpace(*user.PasswordHash) == "" {
+		return nil
+	}
+	if strings.TrimSpace(password) == "" {
+		return apperrors.Invalid(fmt.Errorf("enter your account password to confirm workspace deletion"))
+	}
+	if bcrypt.CompareHashAndPassword([]byte(*user.PasswordHash), []byte(password)) != nil {
+		return apperrors.Unauthenticated(fmt.Errorf("account password is incorrect"))
+	}
+	return nil
+}
+
 func (service *Service) ChangePassword(
 	ctx context.Context,
 	userID uuid.UUID,

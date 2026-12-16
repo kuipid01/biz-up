@@ -49,6 +49,7 @@ type Config struct {
 	GoogleClientSecret      string `json:"-"`
 	GoogleRedirectURL       string `json:"-"`
 	ImportStorageDir        string `json:"-"`
+	ExportStorageDir        string `json:"-"`
 	MediaProvider           string `json:"-"`
 	SpacesKey               string `json:"-"`
 	SpacesSecret            string `json:"-"`
@@ -210,6 +211,7 @@ func Load() (*Config, error) {
 		GoogleClientSecret:          os.Getenv("GOOGLE_CLIENT_SECRET"),
 		GoogleRedirectURL:           os.Getenv("GOOGLE_REDIRECT_URL"),
 		ImportStorageDir:            GetEnv(os.Getenv("IMPORT_STORAGE_DIR"), "var/imports"),
+		ExportStorageDir:            GetEnv(os.Getenv("EXPORT_STORAGE_DIR"), "var/exports"),
 		MediaProvider:               strings.ToLower(strings.TrimSpace(GetEnv(os.Getenv("MEDIA_PROVIDER"), "cloudinary"))),
 		SpacesKey:                   strings.TrimSpace(os.Getenv("DO_SPACES_KEY")),
 		SpacesSecret:                strings.TrimSpace(os.Getenv("DO_SPACES_SECRET")),

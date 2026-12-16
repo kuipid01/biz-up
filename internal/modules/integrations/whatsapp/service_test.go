@@ -1,6 +1,7 @@
 package whatsapp
 
 import (
+	"sync"
 	"bytes"
 	"context"
 	"fmt"
@@ -44,6 +45,7 @@ func (fn roundTripperFunc) RoundTrip(req *http.Request) (*http.Response, error) 
 }
 
 type mockRepository struct {
+	metaMu               sync.Mutex
 	connections          map[uuid.UUID]*models.ChannelConnection
 	credentials          map[uuid.UUID]*models.ChannelCredential
 	events               map[string]*models.ChannelWebhookEvent

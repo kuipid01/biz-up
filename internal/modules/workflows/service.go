@@ -898,6 +898,20 @@ func (s *Service) processEvent(ctx context.Context, event *Event) (eventOutcome,
 	outcome := eventOutcome{
 		EventID: event.ID, EventType: event.EventType, BusinessID: event.BusinessID,
 	}
+	active, activeErr := s.repo.BusinessActive(ctx, event.BusinessID)
+	if activeErr != nil {
+		outcome.Duration = time.Since(started)
+		outcome.Status = eventStatusFailed
+		outcome.Err = activeErr
+		return outcome, activeErr
+	}
+	if !active {
+		// Workspaces pending deletion (or otherwise inactive) stop all
+		// outbound automations, campaigns and AI-triggered workflow steps.
+		outcome.Duration = time.Since(started)
+		outcome.Status = eventStatusNoMatch
+		return outcome, nil
+	}
 
 	workflows, err := s.repo.ActiveWorkflowsForEvent(ctx, event.BusinessID)
 	if err != nil {
@@ -1259,6 +1273,10 @@ func (s *Service) enrichContext(
 	// --------------------------------------------------
 	// 2. Enrich merchant information
 	// --------------------------------------------------
+
+	if s.userRepo == nil {
+		return
+	}
 
 	user, err := s.userRepo.GetUserFromBusinessId(ctx, businessID)
 

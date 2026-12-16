@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 
@@ -22,24 +23,30 @@ import (
 //
 // Meta POSTs a form field named "signed_request": an HMAC-SHA256 signature
 // over a base64url JSON payload, made with the Meta app secret. The payload
-// carries "user_id", the app-scoped Facebook user ID. On a verified request
-// we hard-delete every Meta WhatsApp connection bound to that user (the
-// connection row and, by foreign key cascade, its encrypted credentials,
-// webhook events and delivery rows), record an audit row keyed by a
-// confirmation code, and answer with {url, confirmation_code} as Meta
-// requires. The raw user ID and the raw signed request are never stored:
-// the audit row keeps only a SHA-256 hash of the user ID.
+// carries "user_id", the app-scoped Facebook user ID.
+//
+// The callback records a durable request row and answers immediately with
+// {url, confirmation_code}. A background worker claims the row, decrypts the
+// stored provider user ID (kept encrypted only until the request reaches a
+// terminal status), hard-deletes every matching Meta WhatsApp connection and
+// its encrypted credentials, and records the outcome. The raw signed request
+// is never stored; the audit row keeps a SHA-256 hash of the user ID.
 //
 // What this does not do: it does not delete the Biztika business workspace,
 // staff accounts, customers, orders or conversations. Those belong to the
-// business, not to the Facebook login, and are handled through the manual
-// privacy@biztika.com process described on /data-deletion.
+// business, not to the Facebook login, and are handled through the workspace
+// deletion flow or the privacy@biztika.com process.
 
 const (
-	metaDeletionStatusReceived  = "received"
-	metaDeletionStatusCompleted = "completed"
-	metaDeletionStatusNone      = "matched_none"
-	metaDeletionStatusFailed    = "failed"
+	metaDeletionStatusReceived   = "received"
+	metaDeletionStatusProcessing = "processing"
+	metaDeletionStatusCompleted  = "completed"
+	metaDeletionStatusNone       = "matched_none"
+	metaDeletionStatusFailed     = "failed"
+
+	// metaDeletionMaxAttempts bounds background retries before a request is
+	// marked failed for manual follow-up.
+	metaDeletionMaxAttempts = 5
 )
 
 // MetaDeletionResult is the JSON body Meta requires in reply.
@@ -53,6 +60,14 @@ type MetaDeletionStatus struct {
 	ConfirmationCode string `json:"confirmation_code"`
 	Status           string `json:"status"`
 	ReceivedAt       string `json:"received_at,omitempty"`
+	ProcessedAt      string `json:"processed_at,omitempty"`
+}
+
+// SetClock replaces the service clock for tests.
+func (s *Service) SetClock(now func() time.Time) {
+	if now != nil {
+		s.now = now
+	}
 }
 
 // ParseMetaSignedRequest verifies a Meta signed_request and returns the
@@ -120,58 +135,225 @@ func newMetaConfirmationCode() (string, error) {
 
 // MetaDeletionStatusURL builds the public status link for one request.
 func (s *Service) MetaDeletionStatusURL(code string) string {
+	path := "/data-deletion/status/" + url.PathEscape(code)
 	base := strings.TrimRight(s.publicWebURL, "/")
 	if base == "" {
 		base = strings.TrimRight(s.publicBaseURL, "/")
 	}
 	if base == "" {
-		return "/data-deletion/status?code=" + code
+		return path
 	}
-	return base + "/data-deletion/status?code=" + code
+	return base + path
 }
 
-// HandleMetaDeletion processes one verified deletion request: it records
-// the request, hard-deletes every matching Meta connection, marks the
-// outcome, and returns the confirmation code Meta expects.
-func (s *Service) HandleMetaDeletion(ctx context.Context, signedRequest string) (*MetaDeletionResult, error) {
+// SubmitMetaDeletion verifies one Meta callback, records a durable request if
+// no active or still-relevant request exists, and returns the confirmation
+// code immediately. Deletion runs in the background worker.
+func (s *Service) SubmitMetaDeletion(ctx context.Context, signedRequest string) (*MetaDeletionResult, error) {
 	userID, err := s.ParseMetaSignedRequest(signedRequest)
 	if err != nil {
 		return nil, err
+	}
+	hash := hashMetaUserID(userID)
+
+	existing, err := s.repository.MetaDeletionRequestsByHash(ctx, hash)
+	if err != nil {
+		return nil, err
+	}
+	if len(existing) > 0 {
+		latest := existing[0]
+		active := latest.Status == metaDeletionStatusReceived ||
+			latest.Status == metaDeletionStatusProcessing ||
+			(latest.Status == metaDeletionStatusFailed && latest.Attempts < metaDeletionMaxAttempts)
+		if active {
+			return &MetaDeletionResult{URL: s.MetaDeletionStatusURL(latest.ConfirmationCode), ConfirmationCode: latest.ConfirmationCode}, nil
+		}
+		// A terminal request stays the answer while no matching live
+		// connection exists. If the user reconnected after deletion and Meta
+		// sends a fresh callback, create a new deletion request.
+		hasLive, err := s.hasMetaConnectionsForUser(ctx, userID)
+		if err != nil {
+			return nil, err
+		}
+		if !hasLive {
+			return &MetaDeletionResult{URL: s.MetaDeletionStatusURL(latest.ConfirmationCode), ConfirmationCode: latest.ConfirmationCode}, nil
+		}
+	}
+
+	ciphertext, err := s.encryptCredential(userID)
+	if err != nil {
+		return nil, fmt.Errorf("protect meta user id: %w", err)
 	}
 	code, err := newMetaConfirmationCode()
 	if err != nil {
 		return nil, fmt.Errorf("create confirmation code: %w", err)
 	}
+	now := s.now().UTC()
 	req := &models.MetaDataDeletionRequest{
-		ID: uuid.New(), ProviderUserHash: hashMetaUserID(userID),
-		ConfirmationCode: code, Status: metaDeletionStatusReceived,
+		ID: uuid.New(), ProviderUserHash: hash, ProviderUserCiphertext: ciphertext,
+		ConfirmationCode: code, Status: metaDeletionStatusReceived, CreatedAt: now, UpdatedAt: now,
 	}
-	if err := s.repository.CreateMetaDeletionRequest(ctx, req); err != nil {
+	existingActive, err := s.repository.CreateOrGetActiveMetaDeletion(ctx, req)
+	if err != nil {
 		return nil, err
 	}
-	found, deleted, delErr := s.deleteMetaConnectionsForUser(ctx, userID)
-	req.ConnectionsFound = found
-	req.ConnectionsDeleted = deleted
-	switch {
-	case delErr != nil:
-		req.Status = metaDeletionStatusFailed
-	case found == 0:
-		req.Status = metaDeletionStatusNone
-	default:
-		req.Status = metaDeletionStatusCompleted
-	}
-	if updErr := s.repository.UpdateMetaDeletionRequest(ctx, req); updErr != nil {
-		return nil, updErr
-	}
-	if delErr != nil {
-		return nil, delErr
+	if existingActive != nil {
+		return &MetaDeletionResult{
+			URL:              s.MetaDeletionStatusURL(existingActive.ConfirmationCode),
+			ConfirmationCode: existingActive.ConfirmationCode,
+		}, nil
 	}
 	return &MetaDeletionResult{URL: s.MetaDeletionStatusURL(code), ConfirmationCode: code}, nil
 }
 
+// HandleMetaDeletion is kept as an alias for SubmitMetaDeletion.
+func (s *Service) HandleMetaDeletion(ctx context.Context, signedRequest string) (*MetaDeletionResult, error) {
+	return s.SubmitMetaDeletion(ctx, signedRequest)
+}
+
+func (s *Service) hasMetaConnectionsForUser(ctx context.Context, userID string) (bool, error) {
+	credentials, err := s.repository.MetaUserCredentials(ctx)
+	if err != nil {
+		return false, err
+	}
+	checked := map[uuid.UUID]bool{}
+	for _, cred := range credentials {
+		if checked[cred.ConnectionID] {
+			continue
+		}
+		checked[cred.ConnectionID] = true
+		plain, decErr := s.decryptCredential(cred.ValueEncrypted)
+		if decErr != nil || plain != userID {
+			continue
+		}
+		conn, getErr := s.repository.ByID(ctx, cred.ConnectionID)
+		if getErr != nil {
+			return false, getErr
+		}
+		if conn != nil && conn.Provider == ProviderMetaCloud {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// ProcessDueMetaDeletions claims and processes due requests in the
+// background worker. Safe to run on every instance: claims use row locks.
+func (s *Service) ProcessDueMetaDeletions(ctx context.Context, now time.Time, limit int) (int, error) {
+	if limit <= 0 || limit > 50 {
+		limit = 10
+	}
+	due, err := s.repository.ListDueMetaDeletionRequests(ctx, now, limit, metaDeletionMaxAttempts)
+	if err != nil {
+		return 0, err
+	}
+	processed := 0
+	var firstErr error
+	for i := range due {
+		claimed, claimErr := s.repository.ClaimDueMetaDeletionRequest(ctx, due[i].ID, now, metaDeletionMaxAttempts)
+		if claimErr != nil {
+			if firstErr == nil {
+				firstErr = claimErr
+			}
+			continue
+		}
+		if claimed == nil {
+			continue
+		}
+		if err := s.completeMetaDeletionRequest(ctx, claimed, now); err != nil {
+			if s.logger != nil {
+				s.logger.Error("meta deletion processing failed",
+					"confirmation_code", claimed.ConfirmationCode,
+					"attempts", claimed.Attempts,
+					"error", err.Error(),
+				)
+			}
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		processed++
+	}
+	return processed, firstErr
+}
+
+func (s *Service) completeMetaDeletionRequest(ctx context.Context, req *models.MetaDataDeletionRequest, now time.Time) error {
+	req.UpdatedAt = now
+	userID, err := s.decryptCredential(req.ProviderUserCiphertext)
+	if err != nil || strings.TrimSpace(req.ProviderUserCiphertext) == "" {
+		req.Status = metaDeletionStatusFailed
+		req.ProviderUserCiphertext = ""
+		req.NextAttemptAt = nil
+		req.LastError = "provider identity could not be decoded"
+		return s.repository.UpdateMetaDeletionRequest(ctx, req)
+	}
+	found, deleted, delErr := s.deleteMetaConnectionsForUser(ctx, userID)
+	req.ConnectionsFound = found
+	req.ConnectionsDeleted = deleted
+	if delErr != nil {
+		req.LastError = "one or more matching connections could not be deleted"
+		if req.Attempts >= metaDeletionMaxAttempts {
+			req.Status = metaDeletionStatusFailed
+			req.NextAttemptAt = nil
+			req.ProviderUserCiphertext = ""
+		} else {
+			req.Status = metaDeletionStatusFailed
+			next := now.Add(metaRetryDelay(req.Attempts))
+			req.NextAttemptAt = &next
+		}
+		if updErr := s.repository.UpdateMetaDeletionRequest(ctx, req); updErr != nil {
+			return updErr
+		}
+		return delErr
+	}
+	if found == 0 {
+		req.Status = metaDeletionStatusNone
+	} else {
+		req.Status = metaDeletionStatusCompleted
+	}
+	req.ProviderUserCiphertext = ""
+	req.LastError = ""
+	req.NextAttemptAt = nil
+	req.ProcessedAt = &now
+	return s.repository.UpdateMetaDeletionRequest(ctx, req)
+}
+
+func metaRetryDelay(attempts int) time.Duration {
+	if attempts < 1 {
+		attempts = 1
+	}
+	if attempts > 6 {
+		attempts = 6
+	}
+	return time.Duration(1<<attempts) * time.Minute
+}
+
+// StartMetaDeletionWorker processes due Meta deletion requests until the
+// context is cancelled.
+func (s *Service) StartMetaDeletionWorker(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		interval = 15 * time.Second
+	}
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if _, err := s.ProcessDueMetaDeletions(ctx, s.now().UTC(), 20); err != nil && s.logger != nil {
+					s.logger.Error("meta deletion worker pass failed", "error", err.Error())
+				}
+			}
+		}
+	}()
+}
+
 // deleteMetaConnectionsForUser hard-deletes every live Meta connection
 // whose stored meta_user_id credential matches userID. Matching decrypts
-// in memory only; the plaintext ID is never written anywhere.
+// in memory only; the plaintext ID is never logged.
 func (s *Service) deleteMetaConnectionsForUser(ctx context.Context, userID string) (found, deleted int, err error) {
 	credentials, err := s.repository.MetaUserCredentials(ctx)
 	if err != nil {
@@ -225,18 +407,12 @@ func (s *Service) MetaDeletionStatusByCode(ctx context.Context, code string) (*M
 	if req == nil {
 		return nil, apperrors.NotFound(fmt.Errorf("deletion request not found"))
 	}
-	status := req.Status
-	if status == metaDeletionStatusReceived && time.Since(req.CreatedAt) > 0 {
-		// A row still marked received means processing ended without the
-		// final update (for example a restart). Do not claim completion.
-		status = metaDeletionStatusNone
-		if req.ConnectionsDeleted > 0 {
-			status = metaDeletionStatusCompleted
-		}
-	}
-	out := &MetaDeletionStatus{ConfirmationCode: req.ConfirmationCode, Status: status}
+	out := &MetaDeletionStatus{ConfirmationCode: req.ConfirmationCode, Status: req.Status}
 	if !req.CreatedAt.IsZero() {
 		out.ReceivedAt = req.CreatedAt.UTC().Format(time.RFC3339)
+	}
+	if req.ProcessedAt != nil {
+		out.ProcessedAt = req.ProcessedAt.UTC().Format(time.RFC3339)
 	}
 	return out, nil
 }

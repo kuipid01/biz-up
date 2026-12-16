@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -13,6 +15,7 @@ import (
 	"github.com/kuipid01/bizup/internal/platform/access"
 	"github.com/kuipid01/bizup/internal/platform/cache"
 	apperrors "github.com/kuipid01/bizup/internal/platform/errors"
+	"github.com/kuipid01/bizup/internal/platform/media"
 )
 
 type Repository interface {
@@ -31,6 +34,23 @@ type Repository interface {
 	ExportBusinessData(context.Context, uuid.UUID) (map[string]any, error)
 	AddMember(context.Context, *models.BusinessMember) error
 	MemberUserIDs(context.Context, uuid.UUID) ([]uuid.UUID, error)
+	BeginDeletion(context.Context, uuid.UUID, uuid.UUID, time.Time, time.Time) (*models.Business, error)
+	RestoreDeletion(context.Context, uuid.UUID, time.Time) (*models.Business, error)
+	RecordLifecycleEvent(context.Context, *models.DataLifecycleEvent) error
+	CreateExport(context.Context, *models.WorkspaceExport) error
+	ExportByID(context.Context, uuid.UUID, uuid.UUID) (*models.WorkspaceExport, error)
+	PendingExports(context.Context, time.Time, int) ([]models.WorkspaceExport, error)
+	ClaimExport(context.Context, uuid.UUID, time.Time) (bool, error)
+	CompleteExport(context.Context, uuid.UUID, string, int64, time.Time, time.Time) error
+	FailExport(context.Context, uuid.UUID, string, time.Time) error
+	MarkExportExpired(context.Context, uuid.UUID, time.Time) error
+	RecordExportDownload(context.Context, uuid.UUID, time.Time) error
+	ExpireExports(context.Context, time.Time) ([]models.WorkspaceExport, error)
+	DueCleanupJobs(context.Context, time.Time, int) ([]models.MediaCleanupJob, error)
+	CompleteCleanupJob(context.Context, uuid.UUID, time.Time) error
+	RetryCleanupJob(context.Context, uuid.UUID, int, string, time.Time, time.Time) error
+	FailCleanupJob(context.Context, uuid.UUID, int, string, time.Time) error
+	ExportTables(context.Context, uuid.UUID) (map[string][]map[string]any, error)
 }
 
 type WorkspacePolicy interface {
@@ -41,10 +61,40 @@ type Service struct {
 	repository      Repository
 	workspacePolicy WorkspacePolicy
 	cache           *cache.Client
+	now             func() time.Time
+	exportDir       string
+	mediaDeleters   []media.Deleter
 }
 
 func New(repository Repository) *Service {
-	return &Service{repository: repository}
+	return &Service{
+		repository: repository,
+		now:        func() time.Time { return time.Now().UTC() },
+		exportDir:  filepath.Join(os.TempDir(), "biztika-exports"),
+	}
+}
+
+// SetClock replaces the service clock. Tests use it to cross the seven-day
+// recovery window without waiting.
+func (service *Service) SetClock(now func() time.Time) {
+	if now != nil {
+		service.now = now
+	}
+}
+
+// SetExportDirectory sets where generated export ZIP files are stored.
+func (service *Service) SetExportDirectory(directory string) {
+	if strings.TrimSpace(directory) != "" {
+		service.exportDir = directory
+	}
+}
+
+// AddMediaDeleter adds a media store that can remove external objects during
+// workspace purge or customer deletion cleanup.
+func (service *Service) AddMediaDeleter(deleter media.Deleter) {
+	if deleter != nil {
+		service.mediaDeleters = append(service.mediaDeleters, deleter)
+	}
 }
 
 // SetCache wires the shared cache for resolved memberships. A nil client keeps
@@ -265,10 +315,43 @@ func (service *Service) UpdateForUser(
 // voluntary workspace deletion before the final deletion runs.
 const DeletionRecoveryPeriod = 7 * 24 * time.Hour
 
+// ExportLinkTTL is how long a completed workspace export download link stays
+// valid before the file is removed.
+const ExportLinkTTL = 24 * time.Hour
+
+const maxMediaCleanupAttempts = 8
+
+func (service *Service) recordEvent(
+	ctx context.Context,
+	businessID *uuid.UUID,
+	actorUserID *uuid.UUID,
+	actorType, eventType, targetType, targetID string,
+	metadata map[string]any,
+) {
+	if metadata == nil {
+		metadata = map[string]any{}
+	}
+	encoded, err := json.Marshal(metadata)
+	if err != nil {
+		encoded = []byte(`{}`)
+	}
+	_ = service.repository.RecordLifecycleEvent(ctx, &models.DataLifecycleEvent{
+		BusinessID: businessID, ActorUserID: actorUserID, ActorType: actorType,
+		EventType: eventType, TargetType: targetType, TargetID: targetID,
+		Metadata: models.JSONB(encoded), CreatedAt: service.now(),
+	})
+}
+
 // RequestDeletionForUser starts the seven-day recovery window. Only the
-// workspace owner can request it. Normal access stops immediately because
-// membership and workspace queries require an active business.
-func (service *Service) RequestDeletionForUser(ctx context.Context, userID, businessID uuid.UUID) (*models.Business, error) {
+// workspace owner can request it, and the owner must type the exact workspace
+// name. Normal access stops immediately because membership and workspace
+// queries require an active business. Connected channels are disabled and
+// other members' sessions are revoked in the same database transaction.
+func (service *Service) RequestDeletionForUser(
+	ctx context.Context,
+	userID, businessID uuid.UUID,
+	confirmName string,
+) (*models.Business, error) {
 	business, member, err := service.repository.WorkspaceMembership(ctx, userID, businessID)
 	if err != nil {
 		return nil, fmt.Errorf("load workspace for deletion: %w", err)
@@ -279,20 +362,18 @@ func (service *Service) RequestDeletionForUser(ctx context.Context, userID, busi
 	if member.Role != models.BusinessRoleOwner || member.Status != models.MembershipStatusActive || member.JoinedAt == nil {
 		return nil, apperrors.Forbidden(fmt.Errorf("only the workspace owner can delete the workspace"))
 	}
+	if strings.TrimSpace(confirmName) != business.Name {
+		return nil, apperrors.Invalid(fmt.Errorf("type the exact workspace name to confirm deletion"))
+	}
 	if business.Status == models.BusinessStatusPendingDeletion {
 		return business, nil
 	}
 	if business.Status != models.BusinessStatusActive {
 		return nil, apperrors.Invalid(fmt.Errorf("workspace is not active"))
 	}
-	now := time.Now().UTC()
+	now := service.now().UTC()
 	scheduledFor := now.Add(DeletionRecoveryPeriod)
-	updated, err := service.repository.UpdateBusiness(ctx, businessID, map[string]any{
-		"status":                 models.BusinessStatusPendingDeletion,
-		"deletion_requested_at":  now,
-		"deletion_scheduled_for": scheduledFor,
-		"deletion_requested_by":  userID,
-	})
+	updated, err := service.repository.BeginDeletion(ctx, businessID, userID, now, scheduledFor)
 	if err != nil {
 		return nil, err
 	}
@@ -307,6 +388,8 @@ func (service *Service) PendingDeletionsForOwner(ctx context.Context, userID uui
 }
 
 // CancelDeletionForUser restores a workspace while the recovery window is open.
+// The database transition enforces the deadline, so a concurrent request or
+// late cancel cannot restore a workspace after its window ends.
 func (service *Service) CancelDeletionForUser(ctx context.Context, userID, businessID uuid.UUID) (*models.Business, error) {
 	business, member, err := service.repository.WorkspaceMembership(ctx, userID, businessID)
 	if err != nil {
@@ -321,15 +404,11 @@ func (service *Service) CancelDeletionForUser(ctx context.Context, userID, busin
 	if business.Status != models.BusinessStatusPendingDeletion {
 		return nil, apperrors.Invalid(fmt.Errorf("workspace is not pending deletion"))
 	}
-	if business.DeletionScheduledFor != nil && !time.Now().UTC().Before(*business.DeletionScheduledFor) {
+	now := service.now().UTC()
+	if business.DeletionScheduledFor != nil && !now.Before(*business.DeletionScheduledFor) {
 		return nil, apperrors.Conflict(fmt.Errorf("the recovery period has ended"))
 	}
-	updated, err := service.repository.UpdateBusiness(ctx, businessID, map[string]any{
-		"status":                 models.BusinessStatusActive,
-		"deletion_requested_at":  nil,
-		"deletion_scheduled_for": nil,
-		"deletion_requested_by":  nil,
-	})
+	updated, err := service.repository.RestoreDeletion(ctx, businessID, now)
 	if err != nil {
 		return nil, err
 	}
@@ -337,7 +416,8 @@ func (service *Service) CancelDeletionForUser(ctx context.Context, userID, busin
 	return updated, nil
 }
 
-// ExportForUser returns the workspace export for an owner or admin.
+// ExportForUser returns the synchronous JSON export for an owner or admin.
+// The user-facing flow uses the asynchronous ZIP export endpoints instead.
 func (service *Service) ExportForUser(ctx context.Context, userID, businessID uuid.UUID) (map[string]any, error) {
 	allowed, err := service.repository.CanManage(ctx, userID, businessID)
 	if err != nil {
@@ -351,7 +431,8 @@ func (service *Service) ExportForUser(ctx context.Context, userID, businessID uu
 
 // FinalizeDueDeletions runs the final deletion for workspaces whose recovery
 // window ended. It is idempotent: once a workspace is closed it is no longer
-// returned by DueForDeletion.
+// returned by DueForDeletion. A failure leaves the workspace pending so the
+// next pass retries it, and records a purge_failed audit event.
 func (service *Service) FinalizeDueDeletions(ctx context.Context, now time.Time, limit int) (int, error) {
 	due, err := service.repository.DueForDeletion(ctx, now, limit)
 	if err != nil {
@@ -361,19 +442,128 @@ func (service *Service) FinalizeDueDeletions(ctx context.Context, now time.Time,
 	var firstErr error
 	for i := range due {
 		business := due[i]
+		service.recordEvent(ctx, &business.ID, nil, "system", "purge_started", "business", business.ID.String(), map[string]any{
+			"scheduled_for": formatOptionalTime(business.DeletionScheduledFor),
+		})
 		if err := service.repository.FinalizeBusinessDeletion(ctx, business.ID, now); err != nil {
+			service.recordEvent(ctx, &business.ID, nil, "system", "purge_failed", "business", business.ID.String(), map[string]any{
+				"retry_scheduled": true,
+				"attempt_at":      now.UTC().Format(time.RFC3339),
+			})
 			if firstErr == nil {
 				firstErr = fmt.Errorf("finalize workspace %s: %w", business.ID, err)
 			}
 			continue
 		}
+		service.recordEvent(ctx, &business.ID, nil, "system", "purge_completed", "business", business.ID.String(), map[string]any{
+			"completed_at": now.UTC().Format(time.RFC3339),
+		})
 		service.invalidateMemberships(ctx, business.ID)
 		finalized++
+	}
+	if _, cleanupErr := service.ProcessMediaCleanupJobs(ctx, now, 20); cleanupErr != nil && firstErr == nil {
+		firstErr = cleanupErr
 	}
 	return finalized, firstErr
 }
 
-// StartDeletionFinalizer runs the due-deletion pass in the background.
+func formatOptionalTime(value *time.Time) string {
+	if value == nil {
+		return ""
+	}
+	return value.UTC().Format(time.RFC3339)
+}
+
+// ProcessMediaCleanupJobs removes external media objects queued by workspace
+// purge or customer deletion. Failed jobs are retried with backoff and become
+// terminal failed after maxMediaCleanupAttempts.
+func (service *Service) ProcessMediaCleanupJobs(ctx context.Context, now time.Time, limit int) (int, error) {
+	jobs, err := service.repository.DueCleanupJobs(ctx, now, limit)
+	if err != nil {
+		return 0, err
+	}
+	completed := 0
+	var firstErr error
+	for i := range jobs {
+		job := jobs[i]
+		var urls []string
+		if err := json.Unmarshal(job.URLs, &urls); err != nil {
+			urls = nil
+		}
+		var failure error
+		for _, url := range urls {
+			if err := service.deleteMediaURL(ctx, url); err != nil {
+				failure = err
+				break
+			}
+		}
+		eventTarget := ""
+		if job.BusinessID != nil {
+			eventTarget = job.BusinessID.String()
+		}
+		if failure == nil {
+			if err := service.repository.CompleteCleanupJob(ctx, job.ID, now); err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				continue
+			}
+			service.recordEvent(ctx, job.BusinessID, nil, "system", "media_cleanup_completed", "media_job", job.ID.String(), map[string]any{
+				"files": len(urls),
+			})
+			completed++
+			continue
+		}
+		attempts := job.Attempts + 1
+		message := truncateText(failure.Error(), 300)
+		if attempts >= maxMediaCleanupAttempts {
+			_ = service.repository.FailCleanupJob(ctx, job.ID, attempts, message, now)
+			service.recordEvent(ctx, job.BusinessID, nil, "system", "media_cleanup_failed", "media_job", job.ID.String(), map[string]any{
+				"attempts": attempts, "final": true, "target": eventTarget,
+			})
+		} else {
+			backoff := time.Duration(1<<min(attempts, 6)) * time.Minute
+			next := now.Add(backoff)
+			_ = service.repository.RetryCleanupJob(ctx, job.ID, attempts, message, next, now)
+			service.recordEvent(ctx, job.BusinessID, nil, "system", "purge_failed", "media_job", job.ID.String(), map[string]any{
+				"attempts": attempts, "retry_scheduled": true, "next_attempt_at": next.UTC().Format(time.RFC3339),
+			})
+		}
+		if firstErr == nil {
+			firstErr = fmt.Errorf("media cleanup job %s: %w", job.ID, failure)
+		}
+	}
+	return completed, firstErr
+}
+
+func (service *Service) deleteMediaURL(ctx context.Context, url string) error {
+	if len(service.mediaDeleters) == 0 {
+		return fmt.Errorf("no media deleter is configured")
+	}
+	var lastErr error
+	for _, deleter := range service.mediaDeleters {
+		if err := deleter.Delete(ctx, url); err == nil {
+			return nil
+		} else {
+			lastErr = err
+		}
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("media deletion failed")
+	}
+	return lastErr
+}
+
+func truncateText(value string, maxLength int) string {
+	trimmed := strings.TrimSpace(value)
+	if len(trimmed) <= maxLength {
+		return trimmed
+	}
+	return trimmed[:maxLength]
+}
+
+// StartDeletionFinalizer runs the due-deletion pass, export worker and media
+// cleanup retries in the background.
 func (service *Service) StartDeletionFinalizer(ctx context.Context, interval time.Duration) {
 	if interval <= 0 {
 		interval = 5 * time.Minute
@@ -386,7 +576,10 @@ func (service *Service) StartDeletionFinalizer(ctx context.Context, interval tim
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				_, _ = service.FinalizeDueDeletions(ctx, time.Now().UTC(), 50)
+				now := service.now().UTC()
+				_, _ = service.FinalizeDueDeletions(ctx, now, 50)
+				_, _ = service.ProcessPendingExports(ctx, now)
+				_, _ = service.ProcessMediaCleanupJobs(ctx, now, 20)
 			}
 		}
 	}()

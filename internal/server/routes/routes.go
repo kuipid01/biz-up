@@ -143,6 +143,7 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 	businesses.SetWorkspacePolicy(billingService)
 	businessHandler := businesshandler.New(businesses)
 	businessHandler.SetEntitlements(billingService)
+	businessHandler.SetDeletionVerifier(authService)
 	protectedBusinesses := api.Group(
 		"/businesses",
 		middleware.Authenticate(authService),
@@ -170,6 +171,11 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 	} else {
 		logger.Info("media uploads configured", "provider", mediaProvider)
 	}
+	if mediaStore != nil {
+		if deleter, ok := mediaStore.(media.Deleter); ok {
+			businesses.AddMediaDeleter(deleter)
+		}
+	}
 	deliveryMediaStore := mediaStore
 	if deliveryMediaStore == nil {
 		deliveryMediaDir := filepath.Join(os.TempDir(), "biztika-delivery-media")
@@ -190,6 +196,12 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 		})
 		deliveryMediaStore = localMedia
 		logger.Warn("delivery media is using local disk", "directory", deliveryMediaDir, "reason", "provider credentials are not configured")
+	}
+	if deleter, ok := deliveryMediaStore.(media.Deleter); ok {
+		businesses.AddMediaDeleter(deleter)
+	}
+	if cfg.ExportStorageDir != "" {
+		businesses.SetExportDirectory(cfg.ExportStorageDir)
 	}
 	var draftProvider ai.Provider = ai.Unavailable{}
 	aiProviderName := ""
@@ -307,6 +319,7 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 	whatsappHandler.SetDeveloperAccess(users)
 	whatsapp.RegisterProtectedRoutes(protectedCatalogue.Group("/integrations/whatsapp"), whatsappHandler)
 	whatsapp.RegisterPublicRoutes(api.Group("/integrations/whatsapp"), whatsappHandler)
+	whatsapp.RegisterMetaDeletionRoutes(api.Group("/integrations/meta"), whatsappHandler)
 
 	whatsappService.SetMetaConfig(
 		cfg.MetaAppSecret,
@@ -318,6 +331,12 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 	whatsappService.SetMetaApp(cfg.MetaAppID, cfg.MetaEmbeddedSignupConfigID)
 	whatsappService.SetPublicWebURL(cfg.PublicWebURL)
 	go refreshMetaTokens(whatsappService, logger)
+	metaDeletionCtx, stopMetaDeletionWorker := context.WithCancel(context.Background())
+	whatsappService.StartMetaDeletionWorker(metaDeletionCtx, 15*time.Second)
+	app.Hooks().OnPreShutdown(func() error {
+		stopMetaDeletionWorker()
+		return nil
+	})
 	if mediaStore != nil {
 		whatsappService.SetMediaStore(mediaStore)
 	}

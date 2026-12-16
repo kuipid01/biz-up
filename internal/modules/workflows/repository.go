@@ -22,6 +22,18 @@ type Repository struct {
 func NewRepository(db *gorm.DB) *Repository { return &Repository{db: db} }
 
 func (r *Repository) DB() *gorm.DB { return r.db }
+// BusinessActive reports whether the workspace still accepts new automation
+// work. Pending-deletion, suspended and closed workspaces return false.
+func (r *Repository) BusinessActive(ctx context.Context, businessID uuid.UUID) (bool, error) {
+	var count int64
+	if err := r.db.WithContext(ctx).Table("businesses").
+		Where("id = ? AND status = ? AND deleted_at IS NULL", businessID, "active").
+		Count(&count).Error; err != nil {
+		return false, fmt.Errorf("check business active: %w", err)
+	}
+	return count > 0, nil
+}
+
 
 // ─── Workflows ───────────────────────────────────────────────────────────────
 

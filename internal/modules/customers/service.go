@@ -111,11 +111,14 @@ func (s *Service) UpdateCustomer(ctx context.Context, businessID, customerID uui
 	return customer, nil
 }
 
-func (s *Service) DeleteCustomer(ctx context.Context, businessID, customerID uuid.UUID) error {
+// DeleteCustomer removes the customer's personal data and conversations,
+// redacts delivery recipient details and keeps financial order records with
+// customer links removed. External media objects are queued for cleanup.
+func (s *Service) DeleteCustomer(ctx context.Context, businessID, customerID, actorID uuid.UUID) error {
 	if businessID == uuid.Nil || customerID == uuid.Nil {
 		return apperrors.Invalid(fmt.Errorf("business_id and customer_id are required"))
 	}
-	err := s.repo.DeleteCustomer(ctx, businessID, customerID)
+	_, err := s.repo.DeleteCustomerData(ctx, businessID, customerID, actorID)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return apperrors.NotFound(fmt.Errorf("customer not found"))

@@ -128,3 +128,11 @@ type BusinessResponse struct {
 	CreatedAt            time.Time       `json:"created_at"`
 	UpdatedAt            time.Time       `json:"updated_at"`
 }
+
+// DeleteWorkspaceRequest confirms voluntary workspace deletion. ConfirmName
+// must exactly match the workspace name; Password is checked when the owner
+// account has a password.
+type DeleteWorkspaceRequest struct {
+	ConfirmName string `json:"confirm_name"`
+	Password    string `json:"password"`
+}

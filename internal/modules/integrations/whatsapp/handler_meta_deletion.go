@@ -26,7 +26,7 @@ func (h *Handler) MetaDataDeletion(c fiber.Ctx) error {
 	if signedRequest == "" {
 		return c.Status(http.StatusBadRequest).JSON(fiber.Map{"error": "signed_request is required"})
 	}
-	result, err := h.service.HandleMetaDeletion(c.Context(), signedRequest)
+	result, err := h.service.SubmitMetaDeletion(c.Context(), signedRequest)
 	if err != nil {
 		if apperrors.KindOf(err) == apperrors.KindInvalid {
 			return c.Status(http.StatusBadRequest).JSON(fiber.Map{"error": "invalid signed request"})

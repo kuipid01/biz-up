@@ -112,3 +112,13 @@ type CustomerImportRow struct {
 	CreatedAt time.Time `gorm:"not null;default:now()" json:"created_at"`
 	UpdatedAt time.Time `gorm:"not null;default:now()" json:"updated_at"`
 }
+
+// CustomerDeletionResult summarises what one customer deletion removed or
+// anonymised. It carries counts only, never personal data.
+type CustomerDeletionResult struct {
+	ConversationsDeleted   int `json:"conversations_deleted"`
+	OrdersAnonymised       int `json:"orders_anonymised"`
+	DeliveriesAnonymised   int `json:"deliveries_anonymised"`
+	ImportRowsRemoved      int `json:"import_rows_removed"`
+	MediaObjectsQueued     int `json:"media_objects_queued"`
+}

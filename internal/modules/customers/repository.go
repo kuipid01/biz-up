@@ -2,15 +2,19 @@ package customers
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
+
+	"github.com/kuipid01/bizup/internal/database/models"
 )
 
 type Repository struct {
@@ -93,17 +97,248 @@ func (r *Repository) UpdateCustomer(ctx context.Context, customer *Customer) err
 	return nil
 }
 
-func (r *Repository) DeleteCustomer(ctx context.Context, businessID, customerID uuid.UUID) error {
-	result := r.db.WithContext(ctx).
-		Where("id = ? AND business_id = ?", customerID, businessID).
-		Delete(&Customer{})
-	if result.Error != nil {
-		return fmt.Errorf("delete customer: %w", result.Error)
+// DeleteCustomerData deletes a customer and the personal data attached to it,
+// while retaining financial records that must stay. Orders stay with the
+// business, with customer and conversation links removed. Delivery recipient
+// details and notes are redacted. Conversations, messages, attachments and
+// media references are removed and external media objects are queued for
+// durable cleanup. Every statement is scoped to businessID.
+func (r *Repository) DeleteCustomerData(
+	ctx context.Context,
+	businessID, customerID, actorID uuid.UUID,
+) (CustomerDeletionResult, error) {
+	result := CustomerDeletionResult{}
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var customer Customer
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("id = ? AND business_id = ?", customerID, businessID).
+			First(&customer).Error; err != nil {
+			return err
+		}
+
+		var conversationIDs []uuid.UUID
+		if err := tx.Table("conversations").
+			Where("business_id = ? AND customer_id = ?", businessID, customerID).
+			Pluck("id", &conversationIDs).Error; err != nil {
+			return fmt.Errorf("find customer conversations: %w", err)
+		}
+
+		var orderIDs []uuid.UUID
+		orderQuery := tx.Table("orders").Where("business_id = ?", businessID)
+		if len(conversationIDs) > 0 {
+			orderQuery = orderQuery.Where("customer_id = ? OR conversation_id IN ?", customerID, conversationIDs)
+		} else {
+			orderQuery = orderQuery.Where("customer_id = ?", customerID)
+		}
+		if err := orderQuery.Pluck("id", &orderIDs).Error; err != nil {
+			return fmt.Errorf("find customer orders: %w", err)
+		}
+
+		mediaSet := map[string]bool{}
+		addMedia := func(url string) {
+			trimmed := strings.TrimSpace(url)
+			if trimmed != "" {
+				mediaSet[trimmed] = true
+			}
+		}
+		if len(conversationIDs) > 0 {
+			var attachmentURLs []string
+			if err := tx.Table("conversation_attachments").
+				Where("business_id = ? AND conversation_id IN ?", businessID, conversationIDs).
+				Pluck("url", &attachmentURLs).Error; err != nil {
+				return fmt.Errorf("find customer attachments: %w", err)
+			}
+			for _, url := range attachmentURLs {
+				addMedia(url)
+			}
+			var messageURLs []string
+			if err := tx.Table("conversation_messages").
+				Where("business_id = ? AND conversation_id IN ? AND media_url <> ''", businessID, conversationIDs).
+				Pluck("media_url", &messageURLs).Error; err != nil {
+				return fmt.Errorf("find customer message media: %w", err)
+			}
+			for _, url := range messageURLs {
+				addMedia(url)
+			}
+		}
+		if len(orderIDs) > 0 {
+			var proofURLs []string
+			if err := tx.Table("order_progress_media").
+				Where("business_id = ? AND order_id IN ?", businessID, orderIDs).
+				Pluck("url", &proofURLs).Error; err != nil {
+				return fmt.Errorf("find customer delivery media: %w", err)
+			}
+			for _, url := range proofURLs {
+				addMedia(url)
+			}
+		}
+
+		// Remove import rows that contain this customer's identifiers.
+		identifiers := make([]string, 0, 4)
+		if customer.Phone != nil {
+			identifiers = append(identifiers, strings.TrimSpace(*customer.Phone))
+		}
+		if customer.Email != nil {
+			identifiers = append(identifiers, strings.TrimSpace(*customer.Email))
+		}
+		var identityValues []string
+		if err := tx.Table("customer_identities").
+			Where("business_id = ? AND customer_id = ?", businessID, customerID).
+			Pluck("identifier", &identityValues).Error; err == nil {
+			identifiers = append(identifiers, identityValues...)
+		}
+		seenIdentifier := map[string]bool{}
+		for _, identifier := range identifiers {
+			identifier = strings.TrimSpace(identifier)
+			if len(identifier) < 3 || seenIdentifier[identifier] {
+				continue
+			}
+			seenIdentifier[identifier] = true
+			pattern := "%" + escapeLike(identifier) + "%"
+			rows := tx.Exec(
+				"DELETE FROM customer_import_rows WHERE import_id IN "+
+					"(SELECT id FROM customer_imports WHERE business_id = ?) AND raw_data ILIKE ? ESCAPE '\\'",
+				businessID, pattern,
+			)
+			if rows.Error != nil {
+				return fmt.Errorf("remove customer import rows: %w", rows.Error)
+			}
+			result.ImportRowsRemoved += int(rows.RowsAffected)
+		}
+
+		// Redact delivery details but keep the delivery and order records.
+		if len(orderIDs) > 0 {
+			deliveries := tx.Exec(
+				"UPDATE order_deliveries SET recipient = ?, phone = '', address_line_1 = ?, address_line_2 = '', "+
+					"city = '', state = '', country = '', postal_code = '', issue_note = '', updated_at = ? "+
+					"WHERE business_id = ? AND order_id IN ?",
+				"Deleted customer", "Removed", time.Now().UTC(), businessID, orderIDs,
+			)
+			if deliveries.Error != nil {
+				return fmt.Errorf("anonymize customer deliveries: %w", deliveries.Error)
+			}
+			result.DeliveriesAnonymised = int(deliveries.RowsAffected)
+			if err := tx.Exec(
+				"UPDATE delivery_events SET note = '' WHERE business_id = ? AND delivery_id IN "+
+					"(SELECT id FROM order_deliveries WHERE business_id = ? AND order_id IN ?)",
+				businessID, businessID, orderIDs,
+			).Error; err != nil {
+				return fmt.Errorf("redact delivery event notes: %w", err)
+			}
+			if err := tx.Exec(
+				"DELETE FROM order_progress_media WHERE business_id = ? AND order_id IN ?",
+				businessID, orderIDs,
+			).Error; err != nil {
+				return fmt.Errorf("delete customer delivery media rows: %w", err)
+			}
+		}
+
+		if len(orderIDs) > 0 {
+			ordersUpdate := tx.Exec(
+				"UPDATE orders SET customer_id = NULL, conversation_id = NULL, updated_at = ? WHERE business_id = ? AND id IN ?",
+				time.Now().UTC(), businessID, orderIDs,
+			)
+			if ordersUpdate.Error != nil {
+				return fmt.Errorf("anonymize customer orders: %w", ordersUpdate.Error)
+			}
+			result.OrdersAnonymised = int(ordersUpdate.RowsAffected)
+		}
+
+		// Remove conversations and every child row.
+		if len(conversationIDs) > 0 {
+			for _, table := range []string{
+				"conversation_audit_events", "conversation_access_grants",
+				"conversation_sessions", "conversation_attachments", "conversation_messages",
+			} {
+				if err := tx.Exec(
+					"DELETE FROM "+table+" WHERE business_id = ? AND conversation_id IN ?",
+					businessID, conversationIDs,
+				).Error; err != nil {
+					return fmt.Errorf("delete customer %s: %w", table, err)
+				}
+			}
+			deleted := tx.Exec(
+				"DELETE FROM conversations WHERE business_id = ? AND id IN ?",
+				businessID, conversationIDs,
+			)
+			if deleted.Error != nil {
+				return fmt.Errorf("delete customer conversations: %w", deleted.Error)
+			}
+			result.ConversationsDeleted = int(deleted.RowsAffected)
+		}
+
+		// Remove customer-linked personal rows in every referring table.
+		for _, table := range []string{
+			"customer_addresses", "customer_identities", "customer_sources",
+			"customer_attribute_preferences", "customer_budget_preferences",
+			"customer_category_preferences", "customer_pricing_policies",
+			"customer_segment_memberships", "negotiation_sessions",
+			"product_interactions", "recommendation_histories",
+		} {
+			if err := tx.Exec("DELETE FROM "+table+" WHERE customer_id = ?", customerID).Error; err != nil {
+				return fmt.Errorf("delete customer %s: %w", table, err)
+			}
+		}
+		deletedCustomer := tx.Exec("DELETE FROM customers WHERE id = ? AND business_id = ?", customerID, businessID)
+		if deletedCustomer.Error != nil {
+			return fmt.Errorf("delete customer: %w", deletedCustomer.Error)
+		}
+		if deletedCustomer.RowsAffected == 0 {
+			return gorm.ErrRecordNotFound
+		}
+
+		urls := make([]string, 0, len(mediaSet))
+		for url := range mediaSet {
+			urls = append(urls, url)
+		}
+		sort.Strings(urls)
+		if len(urls) > 0 {
+			encoded, err := json.Marshal(urls)
+			if err != nil {
+				return fmt.Errorf("encode customer media urls: %w", err)
+			}
+			job := models.MediaCleanupJob{
+				ID: uuid.New(), BusinessID: &businessID, CustomerID: &customerID,
+				URLs: models.JSONB(encoded), Status: "pending",
+				NextAttemptAt: time.Now().UTC(), CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
+			}
+			if err := tx.Create(&job).Error; err != nil {
+				return fmt.Errorf("queue customer media cleanup: %w", err)
+			}
+			result.MediaObjectsQueued = len(urls)
+		}
+
+		metadata, _ := json.Marshal(map[string]any{
+			"conversations_deleted": result.ConversationsDeleted,
+			"orders_anonymised":     result.OrdersAnonymised,
+			"deliveries_anonymised": result.DeliveriesAnonymised,
+			"import_rows_removed":   result.ImportRowsRemoved,
+			"media_objects_queued":  result.MediaObjectsQueued,
+		})
+		actorType := "system"
+		var actor *uuid.UUID
+		if actorID != uuid.Nil {
+			actorType = "staff"
+			actor = &actorID
+		}
+		if err := tx.Create(&models.DataLifecycleEvent{
+			BusinessID: &businessID, ActorUserID: actor, ActorType: actorType,
+			EventType: "customer_deleted", TargetType: "customer", TargetID: customerID.String(),
+			Metadata: models.JSONB(metadata), CreatedAt: time.Now().UTC(),
+		}).Error; err != nil {
+			return fmt.Errorf("record customer deletion event: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return CustomerDeletionResult{}, err
 	}
-	if result.RowsAffected == 0 {
-		return gorm.ErrRecordNotFound
-	}
-	return nil
+	return result, nil
+}
+
+func escapeLike(value string) string {
+	replacer := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return replacer.Replace(value)
 }
 
 // --- Identities & Sources ---

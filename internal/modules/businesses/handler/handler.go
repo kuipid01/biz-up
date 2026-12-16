@@ -21,9 +21,15 @@ type EntitlementResolver interface {
 	Entitlements(context.Context, uuid.UUID) (*access.BusinessEntitlements, error)
 }
 
+// DeletionVerifier re-checks the owner account before workspace deletion.
+type DeletionVerifier interface {
+	VerifyDeletionConfirmation(ctx context.Context, userID uuid.UUID, password string) error
+}
+
 type Handler struct {
-	service      *service.Service
-	entitlements EntitlementResolver
+	service          *service.Service
+	entitlements     EntitlementResolver
+	deletionVerifier DeletionVerifier
 }
 
 func New(service *service.Service) *Handler {
@@ -34,6 +40,11 @@ func New(service *service.Service) *Handler {
 // context can return the business's own subscription state.
 func (handler *Handler) SetEntitlements(resolver EntitlementResolver) {
 	handler.entitlements = resolver
+}
+
+// SetDeletionVerifier wires password re-verification for workspace deletion.
+func (handler *Handler) SetDeletionVerifier(verifier DeletionVerifier) {
+	handler.deletionVerifier = verifier
 }
 
 // Context returns the business, the signed-in member's role and permissions,
@@ -151,7 +162,8 @@ func (handler *Handler) Update(c fiber.Ctx) error {
 }
 
 // Delete requests voluntary workspace deletion. It does not delete at once:
-// it starts the seven-day recovery window (owner only).
+// it requires the owner's password (when the account has one), the exact
+// workspace name, then starts the seven-day recovery window.
 func (handler *Handler) Delete(c fiber.Ctx) error {
 	userID, ok := c.Locals("user_id").(uuid.UUID)
 	if !ok {
@@ -161,11 +173,88 @@ func (handler *Handler) Delete(c fiber.Ctx) error {
 	if err != nil {
 		return apperrors.NotFound(err)
 	}
-	business, err := handler.service.RequestDeletionForUser(c.Context(), userID, businessID)
+	var request dto.DeleteWorkspaceRequest
+	if len(c.Body()) > 0 {
+		if err := c.Bind().JSON(&request); err != nil {
+			return apperrors.Invalid(fmt.Errorf("invalid JSON request"))
+		}
+	}
+	if handler.deletionVerifier != nil {
+		if err := handler.deletionVerifier.VerifyDeletionConfirmation(c.Context(), userID, request.Password); err != nil {
+			return err
+		}
+	}
+	business, err := handler.service.RequestDeletionForUser(c.Context(), userID, businessID, request.ConfirmName)
 	if err != nil {
 		return err
 	}
 	return c.Status(fiber.StatusAccepted).JSON(businessResponse(business))
+}
+
+// CreateExport queues an asynchronous workspace export ZIP for an owner or
+// admin. The download link expires after 24 hours.
+func (handler *Handler) CreateExport(c fiber.Ctx) error {
+	userID, ok := c.Locals("user_id").(uuid.UUID)
+	if !ok {
+		return apperrors.Unauthenticated(nil)
+	}
+	businessID, err := uuid.Parse(c.Params("businessID"))
+	if err != nil {
+		return apperrors.NotFound(err)
+	}
+	export, err := handler.service.RequestExport(c.Context(), userID, businessID)
+	if err != nil {
+		return err
+	}
+	return c.Status(fiber.StatusAccepted).JSON(export)
+}
+
+// GetExport returns the status of one export for a workspace owner or admin.
+func (handler *Handler) GetExport(c fiber.Ctx) error {
+	userID, ok := c.Locals("user_id").(uuid.UUID)
+	if !ok {
+		return apperrors.Unauthenticated(nil)
+	}
+	businessID, err := uuid.Parse(c.Params("businessID"))
+	if err != nil {
+		return apperrors.NotFound(err)
+	}
+	exportID, err := uuid.Parse(c.Params("exportID"))
+	if err != nil {
+		return apperrors.NotFound(err)
+	}
+	export, err := handler.service.ExportStatus(c.Context(), userID, businessID, exportID)
+	if err != nil {
+		return err
+	}
+	return c.JSON(export)
+}
+
+// DownloadExport serves a completed, unexpired export ZIP to a workspace owner
+// or admin. The file path is derived from the export ID inside the server's
+// export directory.
+func (handler *Handler) DownloadExport(c fiber.Ctx) error {
+	userID, ok := c.Locals("user_id").(uuid.UUID)
+	if !ok {
+		return apperrors.Unauthenticated(nil)
+	}
+	businessID, err := uuid.Parse(c.Params("businessID"))
+	if err != nil {
+		return apperrors.NotFound(err)
+	}
+	exportID, err := uuid.Parse(c.Params("exportID"))
+	if err != nil {
+		return apperrors.NotFound(err)
+	}
+	export, path, err := handler.service.DownloadExport(c.Context(), userID, businessID, exportID)
+	if err != nil {
+		return err
+	}
+	filename := fmt.Sprintf("biztika-workspace-export-%s.zip", export.CreatedAt.UTC().Format("2006-01-02"))
+	c.Set(fiber.HeaderContentType, "application/zip")
+	c.Set(fiber.HeaderContentDisposition, `attachment; filename="`+filename+`"`)
+	c.Set(fiber.HeaderCacheControl, "private, no-store")
+	return c.SendFile(path)
 }
 
 // Export downloads the workspace data as JSON for an owner or admin.

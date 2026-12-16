@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"github.com/kuipid01/bizup/internal/database/models"
 	"github.com/kuipid01/bizup/internal/modules/integrations/whatsapp/meta"
@@ -58,9 +59,12 @@ type Repository interface {
 	FindWebhookEventByProviderID(ctx context.Context, connectionID uuid.UUID, providerMessageID string) (*models.ChannelWebhookEvent, error)
 	MetaUserCredentials(ctx context.Context) ([]models.ChannelCredential, error)
 	HardDeleteConnection(ctx context.Context, connectionID uuid.UUID) error
-	CreateMetaDeletionRequest(ctx context.Context, req *models.MetaDataDeletionRequest) error
+	CreateOrGetActiveMetaDeletion(ctx context.Context, req *models.MetaDataDeletionRequest) (*models.MetaDataDeletionRequest, error)
 	UpdateMetaDeletionRequest(ctx context.Context, req *models.MetaDataDeletionRequest) error
 	MetaDeletionRequestByCode(ctx context.Context, confirmationCode string) (*models.MetaDataDeletionRequest, error)
+	MetaDeletionRequestsByHash(ctx context.Context, hash string) ([]models.MetaDataDeletionRequest, error)
+	ListDueMetaDeletionRequests(ctx context.Context, now time.Time, limit, maxAttempts int) ([]models.MetaDataDeletionRequest, error)
+	ClaimDueMetaDeletionRequest(ctx context.Context, id uuid.UUID, now time.Time, maxAttempts int) (*models.MetaDataDeletionRequest, error)
 }
 
 type Service struct {
@@ -943,11 +947,31 @@ func (r *GormRepository) HardDeleteConnection(ctx context.Context, connectionID 
 	return nil
 }
 
-func (r *GormRepository) CreateMetaDeletionRequest(ctx context.Context, req *models.MetaDataDeletionRequest) error {
-	if err := r.db.WithContext(ctx).Create(req).Error; err != nil {
-		return fmt.Errorf("create meta deletion request: %w", err)
+func (r *GormRepository) CreateOrGetActiveMetaDeletion(ctx context.Context, req *models.MetaDataDeletionRequest) (*models.MetaDataDeletionRequest, error) {
+	var existing models.MetaDataDeletionRequest
+	foundExisting := false
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Exec("SELECT pg_advisory_xact_lock(hashtext(?))", "meta_deletion:"+req.ProviderUserHash).Error; err != nil {
+			return err
+		}
+		err := tx.Where("provider_user_hash = ? AND status IN ?", req.ProviderUserHash, []string{"received", "processing"}).
+			Order("created_at DESC").First(&existing).Error
+		if err == nil {
+			foundExisting = true
+			return nil
+		}
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+		return tx.Create(req).Error
+	})
+	if err != nil {
+		return nil, fmt.Errorf("create or reuse meta deletion request: %w", err)
 	}
-	return nil
+	if foundExisting {
+		return &existing, nil
+	}
+	return nil, nil
 }
 
 func (r *GormRepository) UpdateMetaDeletionRequest(ctx context.Context, req *models.MetaDataDeletionRequest) error {
@@ -967,4 +991,78 @@ func (r *GormRepository) MetaDeletionRequestByCode(ctx context.Context, confirma
 		return nil, fmt.Errorf("load meta deletion request: %w", err)
 	}
 	return &req, nil
+}
+
+func (r *GormRepository) MetaDeletionRequestsByHash(ctx context.Context, hash string) ([]models.MetaDataDeletionRequest, error) {
+	var requests []models.MetaDataDeletionRequest
+	if err := r.db.WithContext(ctx).
+		Where("provider_user_hash = ?", hash).
+		Order("created_at DESC").Limit(20).Find(&requests).Error; err != nil {
+		return nil, fmt.Errorf("load meta deletion requests by hash: %w", err)
+	}
+	return requests, nil
+}
+
+func (r *GormRepository) ListDueMetaDeletionRequests(ctx context.Context, now time.Time, limit, maxAttempts int) ([]models.MetaDataDeletionRequest, error) {
+	if limit <= 0 || limit > 50 {
+		limit = 10
+	}
+	staleBefore := now.Add(-15 * time.Minute)
+	var requests []models.MetaDataDeletionRequest
+	err := r.db.WithContext(ctx).
+		Where(
+			"status = ? OR (status = ? AND attempts < ? AND (next_attempt_at IS NULL OR next_attempt_at <= ?)) "+
+				"OR (status = ? AND updated_at < ?)",
+			metaDeletionStatusReceived, metaDeletionStatusFailed, maxAttempts, now,
+			metaDeletionStatusProcessing, staleBefore,
+		).
+		Order("created_at ASC").Limit(limit).Find(&requests).Error
+	if err != nil {
+		return nil, fmt.Errorf("list due meta deletion requests: %w", err)
+	}
+	return requests, nil
+}
+
+func (r *GormRepository) ClaimDueMetaDeletionRequest(ctx context.Context, id uuid.UUID, now time.Time, maxAttempts int) (*models.MetaDataDeletionRequest, error) {
+	var claimed models.MetaDataDeletionRequest
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var req models.MetaDataDeletionRequest
+		err := tx.Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).
+			First(&req, "id = ?", id).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		staleBefore := now.Add(-15 * time.Minute)
+		eligible := req.Status == metaDeletionStatusReceived ||
+			(req.Status == metaDeletionStatusFailed && req.Attempts < maxAttempts &&
+				(req.NextAttemptAt == nil || !now.Before(*req.NextAttemptAt))) ||
+			(req.Status == metaDeletionStatusProcessing && req.UpdatedAt.Before(staleBefore))
+		if !eligible {
+			return nil
+		}
+		attempts := req.Attempts + 1
+		if err := tx.Model(&models.MetaDataDeletionRequest{}).Where("id = ?", req.ID).
+			Updates(map[string]any{
+				"status": metaDeletionStatusProcessing, "attempts": attempts,
+				"updated_at": now, "last_error": "",
+			}).Error; err != nil {
+			return err
+		}
+		req.Status = metaDeletionStatusProcessing
+		req.Attempts = attempts
+		req.UpdatedAt = now
+		req.LastError = ""
+		claimed = req
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("claim meta deletion request: %w", err)
+	}
+	if claimed.ID == uuid.Nil {
+		return nil, nil
+	}
+	return &claimed, nil
 }

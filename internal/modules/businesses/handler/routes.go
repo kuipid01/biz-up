@@ -17,4 +17,7 @@ func RegisterRoutes(
 	router.Delete("/:businessID", requireBusinessAdmin, handler.Delete)
 	router.Post("/:businessID/deletion", requireBusinessAdmin, handler.Delete)
 	router.Get("/:businessID/export", requireBusinessMembership, handler.Export)
+	router.Post("/:businessID/exports", requireBusinessAdmin, handler.CreateExport)
+	router.Get("/:businessID/exports/:exportID", requireBusinessAdmin, handler.GetExport)
+	router.Get("/:businessID/exports/:exportID/download", requireBusinessAdmin, handler.DownloadExport)
 }
