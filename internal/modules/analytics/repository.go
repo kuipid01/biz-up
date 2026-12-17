@@ -1339,6 +1339,9 @@ func (r *Repository) OperationsWindowMetrics(ctx context.Context, businessID uui
 	if err != nil {
 		return out, nil, fmt.Errorf("delivery failure reasons: %w", err)
 	}
+	if reasons == nil {
+		reasons = []IssueBreakdown{}
+	}
 
 	return out, reasons, nil
 }
