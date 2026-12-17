@@ -34,6 +34,18 @@ func (r *Repository) CreateOrder(ctx context.Context, order *Order) error {
 	return nil
 }
 
+// SetStockDeducted records whether an order's tracked stock has been removed.
+func (r *Repository) SetStockDeducted(ctx context.Context, businessID, orderID uuid.UUID, deducted bool) error {
+	result := r.db.WithContext(ctx).
+		Model(&Order{}).
+		Where("id = ? AND business_id = ?", orderID, businessID).
+		Update("stock_deducted", deducted)
+	if result.Error != nil {
+		return fmt.Errorf("update order stock flag: %w", result.Error)
+	}
+	return nil
+}
+
 // ReplaceOrderItems swaps every line item on an order and persists the
 // recomputed amounts in one transaction.
 func (r *Repository) ReplaceOrderItems(ctx context.Context, order *Order) error {

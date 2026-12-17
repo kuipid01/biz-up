@@ -310,11 +310,11 @@ func (service *Service) CreateProduct(
 			StockQuantity:     variant.StockQuantity,
 			LowStockThreshold: variant.LowStockThreshold,
 			Status:            input.Status,
-			Options:          options,
-			Attributes:       variantAttributes,
-			ExtraData:        models.JSONB(`{}`),
-			Images:           images,
-			Videos:           videos,
+			Options:           options,
+			Attributes:        variantAttributes,
+			ExtraData:         models.JSONB(`{}`),
+			Images:            images,
+			Videos:            videos,
 		})
 	}
 	if err := service.repository.CreateProduct(ctx, product, actorUserID); err != nil {
@@ -581,11 +581,11 @@ func (service *Service) CreateProductVariant(
 		StockQuantity:     input.StockQuantity,
 		LowStockThreshold: input.LowStockThreshold,
 		Status:            product.Status,
-		Options:          options,
-		Attributes:       attributes,
-		ExtraData:        models.JSONB(`{}`),
-		Images:           images,
-		Videos:           videos,
+		Options:           options,
+		Attributes:        attributes,
+		ExtraData:         models.JSONB(`{}`),
+		Images:            images,
+		Videos:            videos,
 	}
 	if err := service.repository.CreateProductVariant(ctx, variant, actorUserID); err != nil {
 		return nil, err
@@ -655,6 +655,63 @@ func (service *Service) DeductForOrder(
 	businessID, orderID uuid.UUID,
 	lines []StockLine,
 ) error {
+	return service.applyStockLines(ctx, businessID, orderID, lines, -1)
+}
+
+// RestoreForOrder returns ordered quantities to tracked variant stock when an
+// order is cancelled or refunded.
+func (service *Service) RestoreForOrder(
+	ctx context.Context,
+	businessID, orderID uuid.UUID,
+	lines []StockLine,
+) error {
+	return service.applyStockLines(ctx, businessID, orderID, lines, 1)
+}
+
+// ReplaceOrderStock applies the net difference between an order's previous
+// and new items in one step, so editing an unpaid order never produces a
+// false low-stock alert from restoring and deducting the same variant.
+func (service *Service) ReplaceOrderStock(
+	ctx context.Context,
+	businessID, orderID uuid.UUID,
+	previous, next []StockLine,
+) error {
+	if businessID == uuid.Nil || orderID == uuid.Nil {
+		return nil
+	}
+	deltas := map[uuid.UUID]int{}
+	order := make([]uuid.UUID, 0, len(previous)+len(next))
+	add := func(lines []StockLine, sign int) {
+		for _, line := range lines {
+			if line.VariantID == uuid.Nil || line.Quantity <= 0 {
+				continue
+			}
+			if _, seen := deltas[line.VariantID]; !seen {
+				order = append(order, line.VariantID)
+			}
+			deltas[line.VariantID] += sign * line.Quantity
+		}
+	}
+	add(previous, 1)
+	add(next, -1)
+	for _, variantID := range order {
+		delta := deltas[variantID]
+		if delta == 0 {
+			continue
+		}
+		if err := service.applyStockDelta(ctx, businessID, orderID, variantID, delta); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (service *Service) applyStockLines(
+	ctx context.Context,
+	businessID, orderID uuid.UUID,
+	lines []StockLine,
+	sign int,
+) error {
 	if businessID == uuid.Nil || orderID == uuid.Nil || len(lines) == 0 {
 		return nil
 	}
@@ -670,16 +727,27 @@ func (service *Service) DeductForOrder(
 		quantities[line.VariantID] += line.Quantity
 	}
 	for _, variantID := range order {
-		change, err := service.repository.AdjustStock(ctx, businessID, variantID, -quantities[variantID])
-		if err != nil {
+		if err := service.applyStockDelta(ctx, businessID, orderID, variantID, sign*quantities[variantID]); err != nil {
 			return err
 		}
-		if change == nil || !change.Changed {
-			continue
-		}
-		if change.PreviousQuantity > change.Threshold && change.NewQuantity <= change.Threshold {
-			service.emitLowStock(ctx, businessID, change.VariantID.String(), change.ProductTitle, change.SKU, change.NewQuantity, change.Threshold, orderID.String())
-		}
+	}
+	return nil
+}
+
+func (service *Service) applyStockDelta(
+	ctx context.Context,
+	businessID, orderID, variantID uuid.UUID,
+	delta int,
+) error {
+	change, err := service.repository.AdjustStock(ctx, businessID, variantID, delta)
+	if err != nil {
+		return err
+	}
+	if change == nil || !change.Changed {
+		return nil
+	}
+	if change.PreviousQuantity > change.Threshold && change.NewQuantity <= change.Threshold {
+		service.emitLowStock(ctx, businessID, change.VariantID.String(), change.ProductTitle, change.SKU, change.NewQuantity, change.Threshold, orderID.String())
 	}
 	return nil
 }

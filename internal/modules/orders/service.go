@@ -45,11 +45,14 @@ type ProgressNotifier interface {
 	NotifyProgressMedia(ctx context.Context, businessID, orderID, mediaID uuid.UUID, kind, caption string) error
 }
 
-// StockDeductor removes ordered quantities from tracked catalogue stock. The
-// catalogue service implements it; keeping it as an interface avoids a hard
-// dependency in tests that construct an order service without a catalogue.
+// StockDeductor removes, returns and adjusts tracked catalogue stock for an
+// order. The catalogue service implements it; keeping it as an interface
+// avoids a hard dependency in tests that construct an order service without a
+// catalogue.
 type StockDeductor interface {
 	DeductForOrder(ctx context.Context, businessID, orderID uuid.UUID, lines []catalogueservice.StockLine) error
+	RestoreForOrder(ctx context.Context, businessID, orderID uuid.UUID, lines []catalogueservice.StockLine) error
+	ReplaceOrderStock(ctx context.Context, businessID, orderID uuid.UUID, previous, next []catalogueservice.StockLine) error
 }
 
 type Service struct {
@@ -205,31 +208,70 @@ func (s *Service) CreateOrder(ctx context.Context, businessID uuid.UUID, dto Cre
 	return order, nil
 }
 
-// deductStock removes ordered quantities from tracked variants. A failure is
-// logged but never undoes a saved order; the order remains the customer's
-// record and the next stock change still applies to the stored quantity.
-func (s *Service) deductStock(ctx context.Context, businessID uuid.UUID, order *Order) {
-	if s.stock == nil || order == nil {
-		return
-	}
-	lines := make([]catalogueservice.StockLine, 0, len(order.Items))
-	for _, item := range order.Items {
+// stockLines turns order items into stock lines, skipping items that have no
+// catalogue variant.
+func stockLines(items []OrderItem) []catalogueservice.StockLine {
+	lines := make([]catalogueservice.StockLine, 0, len(items))
+	for _, item := range items {
 		if item.VariantID == nil || *item.VariantID == uuid.Nil || item.Quantity <= 0 {
 			continue
 		}
 		lines = append(lines, catalogueservice.StockLine{VariantID: *item.VariantID, Quantity: item.Quantity})
 	}
+	return lines
+}
+
+func (s *Service) logStockError(message string, businessID, orderID uuid.UUID, err error) {
+	log := s.logger
+	if log == nil {
+		log = slog.Default()
+	}
+	log.Warn(message, "module", "orders", "business_id", businessID,
+		"order_id", orderID, "error", err)
+}
+
+// deductStock removes ordered quantities from tracked variants. A failure is
+// logged but never undoes a saved order; the order remains the customer's
+// record and the next stock change still applies to the stored quantity.
+func (s *Service) deductStock(ctx context.Context, businessID uuid.UUID, order *Order) {
+	if s.stock == nil || order == nil || order.StockDeducted {
+		return
+	}
+	lines := stockLines(order.Items)
 	if len(lines) == 0 {
 		return
 	}
 	if err := s.stock.DeductForOrder(ctx, businessID, order.ID, lines); err != nil {
-		log := s.logger
-		if log == nil {
-			log = slog.Default()
+		s.logStockError("ordered stock could not be deducted", businessID, order.ID, err)
+		return
+	}
+	order.StockDeducted = true
+	if s.repo != nil {
+		if err := s.repo.SetStockDeducted(ctx, businessID, order.ID, true); err != nil {
+			s.logStockError("order stock flag could not be saved", businessID, order.ID, err)
 		}
-		log.Warn("ordered stock could not be deducted",
-			"module", "orders", "business_id", businessID,
-			"order_id", order.ID, "error", err)
+	}
+}
+
+// restoreStock returns tracked stock when an order is cancelled or refunded.
+// The saved flag makes the restore happen once, even when both statuses are
+// set or an update repeats.
+func (s *Service) restoreStock(ctx context.Context, businessID uuid.UUID, order *Order) {
+	if s.stock == nil || order == nil || !order.StockDeducted {
+		return
+	}
+	lines := stockLines(order.Items)
+	if len(lines) > 0 {
+		if err := s.stock.RestoreForOrder(ctx, businessID, order.ID, lines); err != nil {
+			s.logStockError("ordered stock could not be restored", businessID, order.ID, err)
+			return
+		}
+	}
+	order.StockDeducted = false
+	if s.repo != nil {
+		if err := s.repo.SetStockDeducted(ctx, businessID, order.ID, false); err != nil {
+			s.logStockError("order stock flag could not be cleared", businessID, order.ID, err)
+		}
 	}
 }
 
@@ -257,6 +299,7 @@ func (s *Service) UpdatePendingOrderItems(ctx context.Context, businessID, order
 	if err != nil {
 		return nil, err
 	}
+	previousItems := append([]OrderItem(nil), order.Items...)
 	order.Items = built
 	order.Subtotal = subtotal
 	order.Discount = discount
@@ -274,7 +317,24 @@ func (s *Service) UpdatePendingOrderItems(ctx context.Context, businessID, order
 	if err := s.repo.ReplaceOrderItems(ctx, order); err != nil {
 		return nil, err
 	}
+	s.syncPendingOrderStock(ctx, businessID, order, previousItems)
 	return order, nil
+}
+
+// syncPendingOrderStock applies the net difference between the old and new
+// items of an unpaid order to tracked stock.
+func (s *Service) syncPendingOrderStock(ctx context.Context, businessID uuid.UUID, order *Order, previous []OrderItem) {
+	if s.stock == nil || order == nil || !order.StockDeducted {
+		return
+	}
+	previousLines := stockLines(previous)
+	nextLines := stockLines(order.Items)
+	if len(previousLines) == 0 && len(nextLines) == 0 {
+		return
+	}
+	if err := s.stock.ReplaceOrderStock(ctx, businessID, order.ID, previousLines, nextLines); err != nil {
+		s.logStockError("pending order stock could not be adjusted", businessID, order.ID, err)
+	}
 }
 
 func buildOrderItems(items []CreateOrderItemDTO) ([]OrderItem, int64, error) {
@@ -397,6 +457,9 @@ func (s *Service) UpdateOrder(ctx context.Context, businessID, orderID uuid.UUID
 }
 
 func (s *Service) emitStatusEvents(ctx context.Context, businessID uuid.UUID, order *Order) {
+	if order.OrderStatus == OrderStatusCancelled || order.PaymentStatus == PaymentStatusRefunded {
+		s.restoreStock(ctx, businessID, order)
+	}
 	if order.PaymentStatus == PaymentStatusPaid {
 		// One payment fact, one event. The workflow engine also accepts the
 		// legacy payment.successful alias, but emitting both produced two runs.

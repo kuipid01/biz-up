@@ -65,6 +65,10 @@ type Order struct {
 
 	Source string `gorm:"type:varchar(64);not null;default:'manual'" json:"source"`
 
+	// StockDeducted records whether this order's tracked variant stock was
+	// removed. Restoring on cancel or refund clears it so stock returns once.
+	StockDeducted bool `gorm:"column:stock_deducted;not null;default:false" json:"-"`
+
 	ConversationID *uuid.UUID `gorm:"type:uuid" json:"conversation_id,omitempty"`
 
 	Items []OrderItem `gorm:"foreignKey:OrderID;constraint:OnUpdate:CASCADE,OnDelete:CASCADE;" json:"items,omitempty"`
