@@ -1,6 +1,10 @@
 package main
 
-import "github.com/kuipid01/bizup/internal/modules/orders"
+import (
+	"fmt"
+
+	"github.com/kuipid01/bizup/internal/modules/orders"
+)
 
 // seedCustomerSpec defines a customer record to look up or create.
 type seedCustomerSpec struct {
@@ -95,7 +99,7 @@ func defaultSeedCustomers() []seedCustomerSpec {
 }
 
 func defaultSeedOrders() []seedOrderSpec {
-	return []seedOrderSpec{
+	orders := []seedOrderSpec{
 		{
 			OrderNumber:       "ORD-MFB-1001",
 			CustomerPhone:     "+2348012345678",
@@ -325,4 +329,62 @@ func defaultSeedOrders() []seedOrderSpec {
 			},
 		},
 	}
+	return append(orders, analyticsDemoOrders(orders)...)
+}
+
+const analyticsDemoOrderCount = 120
+
+func analyticsDemoOrders(templates []seedOrderSpec) []seedOrderSpec {
+	customers := defaultSeedCustomers()
+	sources := []string{"whatsapp", "storefront", "manual"}
+	payments := []orders.PaymentStatus{
+		orders.PaymentStatusPaid,
+		orders.PaymentStatusPaid,
+		orders.PaymentStatusPaid,
+		orders.PaymentStatusPending,
+		orders.PaymentStatusFailed,
+		orders.PaymentStatusRefunded,
+	}
+
+	demoOrders := make([]seedOrderSpec, 0, analyticsDemoOrderCount)
+	for i := 0; i < analyticsDemoOrderCount; i++ {
+		template := templates[(i*7)%len(templates)]
+		items := append([]seedOrderItemSpec(nil), template.Items...)
+		for itemIndex := range items {
+			items[itemIndex].Quantity += (i + itemIndex) % 3
+		}
+
+		paymentStatus := payments[i%len(payments)]
+		orderStatus := orders.OrderStatusCompleted
+		fulfillmentStatus := orders.FulfillmentStatusFulfilled
+		switch paymentStatus {
+		case orders.PaymentStatusPending:
+			orderStatus = orders.OrderStatusPending
+			fulfillmentStatus = orders.FulfillmentStatusUnfulfilled
+		case orders.PaymentStatusFailed, orders.PaymentStatusRefunded:
+			orderStatus = orders.OrderStatusCancelled
+			fulfillmentStatus = orders.FulfillmentStatusUnfulfilled
+		case orders.PaymentStatusPaid:
+			if i%5 == 0 {
+				orderStatus = orders.OrderStatusProcessing
+				fulfillmentStatus = orders.FulfillmentStatusPartial
+			}
+		}
+
+		demoOrders = append(demoOrders, seedOrderSpec{
+			OrderNumber:       fmt.Sprintf("ORD-DEMO-%04d", i+1),
+			CustomerPhone:     customers[i%len(customers)].Phone,
+			Source:            sources[i%len(sources)],
+			PaymentStatus:     paymentStatus,
+			FulfillmentStatus: fulfillmentStatus,
+			OrderStatus:       orderStatus,
+			DiscountMinor:     template.DiscountMinor,
+			DeliveryFeeMinor:  template.DeliveryFeeMinor,
+			TaxMinor:          template.TaxMinor,
+			DaysAgo:           (i * 13) % 180,
+			Items:             items,
+		})
+	}
+
+	return demoOrders
 }

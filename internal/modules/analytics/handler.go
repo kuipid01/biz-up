@@ -176,7 +176,7 @@ func (h *Handler) AIHistory(c fiber.Ctx) error {
 	if err != nil {
 		return err
 	}
-	return c.JSON(fiber.Map{"items": res})
+	return c.JSON(fiber.Map{"items": res, "total": len(res)})
 }
 
 func (h *Handler) Export(c fiber.Ctx) error {

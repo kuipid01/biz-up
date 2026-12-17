@@ -202,7 +202,11 @@ func (service *Service) Login(
 		return nil, Tokens{}, invalidCredentials()
 	}
 	if user.EmailVerifiedAt == nil {
-		return nil, Tokens{}, apperrors.Forbidden(fmt.Errorf("email verification is required"))
+		return nil, Tokens{}, apperrors.WithCode(
+			apperrors.Forbidden(fmt.Errorf("email verification is required")),
+			"email_verification_required",
+			"Please verify your email address before signing in.",
+		)
 	}
 	tokenSet, err := service.createSession(ctx, user)
 	if err != nil {
