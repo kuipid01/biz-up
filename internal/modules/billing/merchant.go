@@ -243,7 +243,11 @@ func (s *Service) Entitlements(ctx context.Context, businessID uuid.UUID) (*acce
 }
 
 func entitlementSnapshot(businessID uuid.UUID, sub *BusinessSubscription, now time.Time) *access.BusinessEntitlements {
-	snapshot := &access.BusinessEntitlements{BusinessID: businessID, Limits: map[string]int{}}
+	snapshot := &access.BusinessEntitlements{
+		BusinessID: businessID,
+		Limits:     map[string]int{},
+		Features:   map[string]bool{},
+	}
 	if sub == nil {
 		return snapshot
 	}
@@ -259,10 +263,16 @@ func entitlementSnapshot(businessID uuid.UUID, sub *BusinessSubscription, now ti
 		snapshot.PlanSlug = sub.Plan.Slug
 		for _, entitlement := range sub.Plan.Entitlements {
 			var value struct {
-				Limit int `json:"limit"`
+				Limit   int   `json:"limit"`
+				Enabled *bool `json:"enabled"`
 			}
-			if json.Unmarshal(entitlement.EntitlementValue, &value) == nil && value.Limit > 0 {
-				snapshot.Limits[entitlement.EntitlementKey] = value.Limit
+			if json.Unmarshal(entitlement.EntitlementValue, &value) == nil {
+				if value.Limit > 0 {
+					snapshot.Limits[entitlement.EntitlementKey] = value.Limit
+				}
+				if value.Enabled != nil {
+					snapshot.Features[entitlement.EntitlementKey] = *value.Enabled
+				}
 			}
 		}
 	}

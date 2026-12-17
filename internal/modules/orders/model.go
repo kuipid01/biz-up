@@ -71,6 +71,13 @@ type Order struct {
 
 	ConversationID *uuid.UUID `gorm:"type:uuid" json:"conversation_id,omitempty"`
 
+	PaidAt              *time.Time `gorm:"type:timestamptz" json:"paid_at,omitempty"`
+	CancelledAt         *time.Time `gorm:"type:timestamptz" json:"cancelled_at,omitempty"`
+	RefundedAt          *time.Time `gorm:"type:timestamptz" json:"refunded_at,omitempty"`
+	FulfilledAt         *time.Time `gorm:"type:timestamptz" json:"fulfilled_at,omitempty"`
+	CompletedAt         *time.Time `gorm:"type:timestamptz" json:"completed_at,omitempty"`
+	RefundedAmountMinor int64      `gorm:"column:refunded_amount_minor;not null;default:0" json:"refunded_amount_minor"`
+
 	Items []OrderItem `gorm:"foreignKey:OrderID;constraint:OnUpdate:CASCADE,OnDelete:CASCADE;" json:"items,omitempty"`
 
 	// Customer is the linked buyer record. It is loaded by repository read

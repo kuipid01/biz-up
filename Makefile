@@ -22,6 +22,8 @@ test: ## Run all Go tests
 
 db-up: ## Start the project PostgreSQL database
 	cd .. && docker compose up -d postgres
+db-down: ## Stop the project PostgreSQL database
+	cd .. && docker compose down -v
 
 db-reset: ## Interactively reset all data in the project database
 	../scripts/db-reset.sh

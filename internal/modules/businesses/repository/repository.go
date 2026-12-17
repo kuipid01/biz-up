@@ -332,6 +332,9 @@ func (repository *Repository) DueForDeletion(
 // (orders, wallets, billing) are intentionally not in this list; they are
 // kept with personal links removed.
 var deletionTables = []string{
+	"analytics_ai_queries",
+	"analytics_recaps",
+	"analytics_daily_snapshots",
 	"order_progress_media",
 	"automation_notification_deliveries",
 	"automation_node_executions",

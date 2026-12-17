@@ -31,6 +31,7 @@ import (
 	"github.com/kuipid01/bizup/internal/modules/conversations/assistant"
 	"github.com/kuipid01/bizup/internal/modules/customers"
 	"github.com/kuipid01/bizup/internal/modules/deliveries"
+	"github.com/kuipid01/bizup/internal/modules/analytics"
 	"github.com/kuipid01/bizup/internal/modules/deliveryhub"
 	"github.com/kuipid01/bizup/internal/modules/emailstudio"
 	"github.com/kuipid01/bizup/internal/modules/integrations/whatsapp"
@@ -291,6 +292,11 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 	// Collecting cash marks the order paid, so the order module keeps its own
 	// paid event and status rules.
 	deliveryService.SetOrderSettler(orderService)
+	analyticsRepo := analytics.NewRepository(db)
+	analyticsService := analytics.NewService(analyticsRepo, nil)
+	analyticsService.SetEntitlements(billingService)
+	analyticsHandler := analytics.NewHandler(analyticsService)
+	analytics.RegisterRoutes(protectedCatalogue, analyticsHandler)
 
 	whatsappRepo := whatsapp.NewRepository(db)
 	whatsappService := whatsapp.NewService(whatsappRepo)

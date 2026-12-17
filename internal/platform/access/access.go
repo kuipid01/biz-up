@@ -238,16 +238,26 @@ func CanAssignRole(actor, target models.BusinessRole) bool {
 // resolved from the business's own subscription row, never from the owner's or
 // a member's other businesses.
 type BusinessEntitlements struct {
-	BusinessID       uuid.UUID      `json:"business_id"`
-	Subscribed       bool           `json:"subscribed"`
-	Status           string         `json:"status"`
-	PlanID           string         `json:"plan_id,omitempty"`
-	PlanName         string         `json:"plan_name"`
-	PlanSlug         string         `json:"plan_slug,omitempty"`
-	Limits           map[string]int `json:"limits,omitempty"`
-	CurrentPeriodEnd *time.Time     `json:"current_period_end,omitempty"`
-	TrialEndsAt      *time.Time     `json:"trial_ends_at,omitempty"`
-	CancelledAt      *time.Time     `json:"cancelled_at,omitempty"`
+	BusinessID       uuid.UUID       `json:"business_id"`
+	Subscribed       bool            `json:"subscribed"`
+	Status           string          `json:"status"`
+	PlanID           string          `json:"plan_id,omitempty"`
+	PlanName         string          `json:"plan_name"`
+	PlanSlug         string          `json:"plan_slug,omitempty"`
+	Limits           map[string]int  `json:"limits,omitempty"`
+	Features         map[string]bool `json:"features,omitempty"`
+	CurrentPeriodEnd *time.Time      `json:"current_period_end,omitempty"`
+	TrialEndsAt      *time.Time      `json:"trial_ends_at,omitempty"`
+	CancelledAt      *time.Time      `json:"cancelled_at,omitempty"`
+}
+
+// HasFeature reports whether an active subscription grants the named feature
+// flag (for example "advanced_analytics").
+func (e *BusinessEntitlements) HasFeature(key string) bool {
+	if e == nil || !e.Subscribed || e.Features == nil {
+		return false
+	}
+	return e.Features[key]
 }
 
 type WorkspaceAccess struct {

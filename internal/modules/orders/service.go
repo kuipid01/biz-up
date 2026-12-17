@@ -460,14 +460,35 @@ func (s *Service) UpdateOrder(ctx context.Context, businessID, orderID uuid.UUID
 	if dto.CustomerID != nil {
 		order.CustomerID = dto.CustomerID
 	}
+	now := time.Now().UTC()
 	if dto.OrderStatus != nil {
 		order.OrderStatus = *dto.OrderStatus
+		if *dto.OrderStatus == OrderStatusCancelled && order.CancelledAt == nil {
+			order.CancelledAt = &now
+		}
+		if *dto.OrderStatus == OrderStatusCompleted && order.CompletedAt == nil {
+			order.CompletedAt = &now
+		}
 	}
 	if dto.PaymentStatus != nil {
 		order.PaymentStatus = *dto.PaymentStatus
+		if *dto.PaymentStatus == PaymentStatusPaid && order.PaidAt == nil {
+			order.PaidAt = &now
+		}
+		if *dto.PaymentStatus == PaymentStatusRefunded {
+			if order.RefundedAt == nil {
+				order.RefundedAt = &now
+			}
+			if order.RefundedAmountMinor == 0 {
+				order.RefundedAmountMinor = order.Total
+			}
+		}
 	}
 	if dto.FulfillmentStatus != nil {
 		order.FulfillmentStatus = *dto.FulfillmentStatus
+		if *dto.FulfillmentStatus == FulfillmentStatusFulfilled && order.FulfilledAt == nil {
+			order.FulfilledAt = &now
+		}
 	}
 	if dto.DeliveryFee != nil {
 		order.DeliveryFee = *dto.DeliveryFee
@@ -544,7 +565,11 @@ func (s *Service) CancelOrder(ctx context.Context, businessID, orderID uuid.UUID
 	if order.OrderStatus == OrderStatusCancelled {
 		return order, nil
 	}
+	now := time.Now().UTC()
 	order.OrderStatus = OrderStatusCancelled
+	if order.CancelledAt == nil {
+		order.CancelledAt = &now
+	}
 	if err := s.repo.UpdateOrder(ctx, order); err != nil {
 		return nil, err
 	}
@@ -593,7 +618,11 @@ func (s *Service) VerifyOrderPayment(ctx context.Context, businessID, orderID uu
 	if err != nil {
 		return nil, err
 	}
+	now := time.Now().UTC()
 	order.PaymentStatus = PaymentStatusPaid
+	if order.PaidAt == nil {
+		order.PaidAt = &now
+	}
 	if order.OrderStatus == OrderStatusPending {
 		order.OrderStatus = OrderStatusProcessing
 	}
@@ -626,7 +655,11 @@ func (s *Service) MarkPaidByReferenceAmount(ctx context.Context, businessID uuid
 	if amountMinor > 0 && amountMinor != order.Total {
 		return nil, apperrors.Invalid(fmt.Errorf("paid amount %d does not match order total %d", amountMinor, order.Total))
 	}
+	now := time.Now().UTC()
 	order.PaymentStatus = PaymentStatusPaid
+	if order.PaidAt == nil {
+		order.PaidAt = &now
+	}
 	if order.OrderStatus == OrderStatusPending {
 		order.OrderStatus = OrderStatusProcessing
 	}
