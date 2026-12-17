@@ -147,6 +147,10 @@ func (f *fakeDelivery) BusinessName(context.Context, uuid.UUID) (string, error) 
 	return f.business, nil
 }
 
+func (f *fakeDelivery) MerchantEmail(context.Context, uuid.UUID) (string, error) {
+	return "owner@example.com", nil
+}
+
 func (f *fakeDelivery) sendCount() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -428,6 +432,34 @@ func TestAutomationTemplateTypeMustMatchEvent(t *testing.T) {
 
 	if sender.count() != 0 || delivery.sendCount() != 0 {
 		t.Fatalf("a mismatched template type must not send")
+	}
+}
+
+func TestLowStockSendsToTheMerchant(t *testing.T) {
+	delivery := newFakeDelivery()
+	blocks := DefaultBlocks("campaign")
+	raw, _ := MarshalBlocks(blocks)
+	delivery.template.EmailType = "campaign"
+	delivery.template.Blocks = raw
+	delivery.version.Blocks = raw
+	delivery.automation.EventKey = "low_stock"
+	sender := &fakeSender{message: "brevo-stock"}
+	service := testService(delivery, sender, &fakeUsage{})
+
+	variantID := uuid.New()
+	service.processEvent(context.Background(), uuid.New(), "inventory.low", map[string]any{
+		"entity_id": variantID.String() + ":order-1",
+		"inventory": map[string]any{"stock_quantity": 1, "low_stock_threshold": 2},
+	})
+
+	if sender.count() != 1 {
+		t.Fatalf("expected one low-stock email, got %d", sender.count())
+	}
+	if delivery.sendCount() != 1 || delivery.sends[0].Recipient != "owner@example.com" {
+		t.Fatalf("expected a low-stock send to owner@example.com, got %+v", delivery.sends)
+	}
+	if delivery.sends[0].EntityID != variantID.String()+":order-1" {
+		t.Fatalf("low-stock send entity id = %q", delivery.sends[0].EntityID)
 	}
 }
 

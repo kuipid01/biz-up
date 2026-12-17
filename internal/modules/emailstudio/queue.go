@@ -22,6 +22,7 @@ type DeliveryStore interface {
 	MarkSendFailed(ctx context.Context, sendID uuid.UUID, status, reason string) error
 	GetSend(ctx context.Context, businessID, sendID uuid.UUID) (*Send, error)
 	BusinessName(ctx context.Context, businessID uuid.UUID) (string, error)
+	MerchantEmail(ctx context.Context, businessID uuid.UUID) (string, error)
 }
 
 type deliveryJob struct {

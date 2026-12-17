@@ -1,6 +1,8 @@
 package handler
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -320,10 +322,12 @@ type productRequest struct {
 	Images      models.JSONB `json:"images"`
 	Videos      models.JSONB `json:"videos"`
 	Variants    []struct {
-		SKU              string       `json:"sku"`
-		Barcode          string       `json:"barcode"`
-		NormalPriceMinor int64        `json:"normal_price_minor"`
-		Options          models.JSONB `json:"options"`
+		SKU               string       `json:"sku"`
+		Barcode           string       `json:"barcode"`
+		NormalPriceMinor  int64        `json:"normal_price_minor"`
+		StockQuantity     *int         `json:"stock_quantity"`
+		LowStockThreshold int          `json:"low_stock_threshold"`
+		Options           models.JSONB `json:"options"`
 		Attributes       models.JSONB `json:"attributes"`
 		Images           models.JSONB `json:"images"`
 		Videos           models.JSONB `json:"videos"`
@@ -352,13 +356,15 @@ func (handler *Handler) CreateProduct(c fiber.Ctx) error {
 	variants := make([]service.VariantInput, 0, len(request.Variants))
 	for _, variant := range request.Variants {
 		variants = append(variants, service.VariantInput{
-			SKU:              variant.SKU,
-			Barcode:          variant.Barcode,
-			NormalPriceMinor: variant.NormalPriceMinor,
-			Options:          variant.Options,
-			Attributes:       variant.Attributes,
-			Images:           variant.Images,
-			Videos:           variant.Videos,
+			SKU:               variant.SKU,
+			Barcode:           variant.Barcode,
+			NormalPriceMinor:  variant.NormalPriceMinor,
+			StockQuantity:     variant.StockQuantity,
+			LowStockThreshold: variant.LowStockThreshold,
+			Options:           variant.Options,
+			Attributes:        variant.Attributes,
+			Images:            variant.Images,
+			Videos:            variant.Videos,
 		})
 	}
 	product, err := handler.catalogue.CreateProduct(c.Context(), businessID, userID, service.CreateProductInput{
@@ -480,7 +486,11 @@ type productVariantPatch struct {
 	SKU              *string               `json:"sku"`
 	Barcode          *string               `json:"barcode"`
 	NormalPriceMinor *int64                `json:"normal_price_minor"`
-	Status           *models.ProductStatus `json:"status"`
+	// StockQuantity is raw so an omitted field keeps the current value while
+	// an explicit null stops tracking stock for this variant.
+	StockQuantity     json.RawMessage       `json:"stock_quantity"`
+	LowStockThreshold *int                  `json:"low_stock_threshold"`
+	Status            *models.ProductStatus `json:"status"`
 	Options          *models.JSONB         `json:"options"`
 	Attributes       *models.JSONB         `json:"attributes"`
 	Images           *models.JSONB         `json:"images"`
@@ -506,9 +516,22 @@ func (handler *Handler) UpdateProductVariant(c fiber.Ctx) error {
 	if err := c.Bind().JSON(&request); err != nil {
 		return apperrors.Invalid(fmt.Errorf("invalid JSON request"))
 	}
+	var stockQuantity *int
+	setStockQuantity := len(bytes.TrimSpace(request.StockQuantity)) > 0
+	if setStockQuantity {
+		raw := bytes.TrimSpace(request.StockQuantity)
+		if !bytes.Equal(raw, []byte("null")) {
+			var value int
+			if err := json.Unmarshal(raw, &value); err != nil {
+				return apperrors.Invalid(fmt.Errorf("stock_quantity must be an integer or null"))
+			}
+			stockQuantity = &value
+		}
+	}
 	product, err := handler.catalogue.UpdateProductVariant(
 		c.Context(), businessID, productID, variantID, userID,
 		request.SKU, request.Barcode, request.NormalPriceMinor,
+		stockQuantity, setStockQuantity, request.LowStockThreshold,
 		request.Status, request.Options, request.Attributes, request.Images, request.Videos,
 	)
 	if err != nil {
@@ -518,10 +541,12 @@ func (handler *Handler) UpdateProductVariant(c fiber.Ctx) error {
 }
 
 type productVariantRequest struct {
-	SKU              string       `json:"sku"`
-	Barcode          string       `json:"barcode"`
-	NormalPriceMinor int64        `json:"normal_price_minor"`
-	Options          models.JSONB `json:"options"`
+	SKU               string       `json:"sku"`
+	Barcode           string       `json:"barcode"`
+	NormalPriceMinor  int64        `json:"normal_price_minor"`
+	StockQuantity     *int         `json:"stock_quantity"`
+	LowStockThreshold int          `json:"low_stock_threshold"`
+	Options           models.JSONB `json:"options"`
 	Attributes       models.JSONB `json:"attributes"`
 	Images           models.JSONB `json:"images"`
 	Videos           models.JSONB `json:"videos"`
@@ -544,13 +569,15 @@ func (handler *Handler) CreateProductVariant(c fiber.Ctx) error {
 	product, err := handler.catalogue.CreateProductVariant(
 		c.Context(), businessID, productID, userID,
 		service.VariantInput{
-			SKU:              request.SKU,
-			Barcode:          request.Barcode,
-			NormalPriceMinor: request.NormalPriceMinor,
-			Options:          request.Options,
-			Attributes:       request.Attributes,
-			Images:           request.Images,
-			Videos:           request.Videos,
+			SKU:               request.SKU,
+			Barcode:           request.Barcode,
+			NormalPriceMinor:  request.NormalPriceMinor,
+			StockQuantity:     request.StockQuantity,
+			LowStockThreshold: request.LowStockThreshold,
+			Options:           request.Options,
+			Attributes:        request.Attributes,
+			Images:            request.Images,
+			Videos:            request.Videos,
 		},
 	)
 	if err != nil {

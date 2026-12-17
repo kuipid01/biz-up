@@ -81,7 +81,20 @@ func (s *Service) processEvent(ctx context.Context, businessID uuid.UUID, outbox
 		recipient string
 		data      map[string]any
 	)
-	if orderID, hasOrder := orderIDFromPayload(payload); hasOrder {
+	if definition.Key == "low_stock" {
+		// Stock warnings belong to the merchant, not to a customer.
+		merchant, loadErr := s.delivery.MerchantEmail(ctx, businessID)
+		if loadErr != nil || strings.TrimSpace(merchant) == "" {
+			return
+		}
+		recipient = strings.TrimSpace(merchant)
+		entityID = entityIDFromPayload(payload, CustomerEmailContext{})
+		if entityID == "" {
+			entityID = uuid.NewString()
+		}
+		data = s.buildData(ctx, businessID, template.EmailType, nil, settings)
+		applyCustomerData(data, CustomerEmailContext{Email: recipient})
+	} else if orderID, hasOrder := orderIDFromPayload(payload); hasOrder {
 		order, loadErr := s.delivery.LoadOrderContext(ctx, businessID, orderID)
 		if loadErr != nil {
 			s.logger.Warn("email event order could not be loaded",
@@ -385,6 +398,9 @@ func customerFromPayload(payload map[string]any) CustomerEmailContext {
 // entityIDFromPayload chooses the stable id used for idempotency. A cart event
 // belongs to its conversation; other customer events belong to the customer.
 func entityIDFromPayload(payload map[string]any, customer CustomerEmailContext) string {
+	if raw, ok := payload["entity_id"].(string); ok && strings.TrimSpace(raw) != "" {
+		return strings.TrimSpace(raw)
+	}
 	if raw, ok := payload["conversation_id"].(string); ok && strings.TrimSpace(raw) != "" {
 		return strings.TrimSpace(raw)
 	}

@@ -51,9 +51,8 @@ var EventCatalog = []EventDefinition{
 	},
 	{
 		Key: "low_stock", Label: "Low stock", OutboxType: "inventory.low",
-		EmailType: "campaign", Available: false,
-		Description:       "A stock warning for the merchant.",
-		UnavailableReason: "The catalogue does not track stock levels yet, so this email has no trigger.",
+		EmailType: "campaign", Available: true,
+		Description: "A stock warning for the merchant when a tracked variant reaches its low-stock threshold.",
 	},
 	{
 		Key: "refund_processed", Label: "Refund processed", OutboxType: "order.refunded",

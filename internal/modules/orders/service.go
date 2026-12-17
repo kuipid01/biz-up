@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 
+	catalogueservice "github.com/kuipid01/bizup/internal/modules/catalogue/service"
 	apperrors "github.com/kuipid01/bizup/internal/platform/errors"
 	"github.com/kuipid01/bizup/internal/platform/observability"
 )
@@ -44,9 +45,17 @@ type ProgressNotifier interface {
 	NotifyProgressMedia(ctx context.Context, businessID, orderID, mediaID uuid.UUID, kind, caption string) error
 }
 
+// StockDeductor removes ordered quantities from tracked catalogue stock. The
+// catalogue service implements it; keeping it as an interface avoids a hard
+// dependency in tests that construct an order service without a catalogue.
+type StockDeductor interface {
+	DeductForOrder(ctx context.Context, businessID, orderID uuid.UUID, lines []catalogueservice.StockLine) error
+}
+
 type Service struct {
 	repo               *Repository
 	sink               EventSink
+	stock              StockDeductor
 	deliveryCanceller  DeliveryCanceller
 	deliveryFeeUpdater DeliveryFeeUpdater
 	progressNotifier   ProgressNotifier
@@ -66,6 +75,10 @@ func (s *Service) SetLogger(logger *slog.Logger) {
 // application wiring, before orders are created.
 func (s *Service) SetEventSink(sink EventSink) {
 	s.sink = sink
+}
+
+func (s *Service) SetStockDeductor(stock StockDeductor) {
+	s.stock = stock
 }
 
 func (s *Service) SetDeliveryCanceller(canceller DeliveryCanceller) {
@@ -186,9 +199,38 @@ func (s *Service) CreateOrder(ctx context.Context, businessID uuid.UUID, dto Cre
 	if err := s.repo.CreateOrder(ctx, order); err != nil {
 		return nil, err
 	}
+	s.deductStock(ctx, businessID, order)
 	// Emitted only after the order transaction has committed.
 	s.emit(ctx, businessID, "order.created", order)
 	return order, nil
+}
+
+// deductStock removes ordered quantities from tracked variants. A failure is
+// logged but never undoes a saved order; the order remains the customer's
+// record and the next stock change still applies to the stored quantity.
+func (s *Service) deductStock(ctx context.Context, businessID uuid.UUID, order *Order) {
+	if s.stock == nil || order == nil {
+		return
+	}
+	lines := make([]catalogueservice.StockLine, 0, len(order.Items))
+	for _, item := range order.Items {
+		if item.VariantID == nil || *item.VariantID == uuid.Nil || item.Quantity <= 0 {
+			continue
+		}
+		lines = append(lines, catalogueservice.StockLine{VariantID: *item.VariantID, Quantity: item.Quantity})
+	}
+	if len(lines) == 0 {
+		return
+	}
+	if err := s.stock.DeductForOrder(ctx, businessID, order.ID, lines); err != nil {
+		log := s.logger
+		if log == nil {
+			log = slog.Default()
+		}
+		log.Warn("ordered stock could not be deducted",
+			"module", "orders", "business_id", businessID,
+			"order_id", order.ID, "error", err)
+	}
 }
 
 // UpdatePendingOrderItems replaces the items of an unpaid order and recomputes

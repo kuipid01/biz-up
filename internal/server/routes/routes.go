@@ -233,8 +233,9 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 		logger.Info("AI product draft provider disabled", "reason", "no GEMINI_API_KEY or OPENAI_API_KEY is set")
 	}
 	catalogueDrafter := catalogueservice.NewDrafter(draftProvider)
+	catalogueService := catalogueservice.New(cataloguerepository.New(db))
 	catalogue := cataloguehandler.New(
-		catalogueservice.New(cataloguerepository.New(db)),
+		catalogueService,
 		mediaStore,
 		catalogueDrafter,
 	)
@@ -537,6 +538,8 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 	workflowService.AddEventObserver(assistantSink.HandleEvent)
 	orderService.SetLogger(logger.With("module", "orders"))
 	orderService.SetEventSink(workflowService)
+	orderService.SetStockDeductor(catalogueService)
+	catalogueService.SetEventSink(workflowService)
 	customerService.SetEventSink(workflowService)
 	conversationService.SetEventSink(workflowService)
 	dispatcherCtx, stopDispatcher := context.WithCancel(context.Background())

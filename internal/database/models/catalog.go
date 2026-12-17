@@ -109,6 +109,10 @@ type ProductVariant struct {
 	ProductID        uuid.UUID      `gorm:"type:uuid;not null;index" json:"product_id"`
 	SKU              string         `gorm:"type:varchar(100);not null;uniqueIndex:product_variants_business_sku,priority:2" json:"sku"`
 	NormalPriceMinor int64          `gorm:"not null;default:0" json:"normal_price_minor"`
+	// StockQuantity is nil when the merchant does not track stock for this
+	// variant. A tracked variant can never go below zero.
+	StockQuantity     *int           `gorm:"column:stock_quantity" json:"stock_quantity"`
+	LowStockThreshold int            `gorm:"column:low_stock_threshold;not null;default:0" json:"low_stock_threshold"`
 	Barcode          string         `gorm:"type:varchar(100);not null;default:''" json:"barcode"`
 	Status           ProductStatus  `gorm:"type:varchar(20);not null;default:draft;index" json:"status"`
 	Options          JSONB          `gorm:"type:jsonb;not null;default:'{}'" json:"options"`

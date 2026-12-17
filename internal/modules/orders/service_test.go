@@ -5,10 +5,23 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+
+	catalogueservice "github.com/kuipid01/bizup/internal/modules/catalogue/service"
 )
 
 type recordingEventSink struct {
 	events []string
+}
+
+type recordingStockDeductor struct {
+	businessID uuid.UUID
+	orderID    uuid.UUID
+	lines      []catalogueservice.StockLine
+}
+
+func (d *recordingStockDeductor) DeductForOrder(_ context.Context, businessID, orderID uuid.UUID, lines []catalogueservice.StockLine) error {
+	d.businessID, d.orderID, d.lines = businessID, orderID, lines
+	return nil
 }
 
 type recordingDeliveryCanceller struct {
@@ -62,6 +75,31 @@ func TestRefundedOrderEmitsRefundEvent(t *testing.T) {
 
 	if len(sink.events) != 1 || sink.events[0] != "order.refunded" {
 		t.Fatalf("refunded order emitted %v, want exactly [order.refunded]", sink.events)
+	}
+}
+
+func TestDeductStockPassesVariantLines(t *testing.T) {
+	deductor := &recordingStockDeductor{}
+	svc := &Service{stock: deductor}
+	businessID, orderID, variantID := uuid.New(), uuid.New(), uuid.New()
+	otherVariant := uuid.New()
+	svc.deductStock(context.Background(), businessID, &Order{
+		ID: orderID,
+		Items: []OrderItem{
+			{VariantID: &variantID, Quantity: 2},
+			{VariantID: &otherVariant, Quantity: 1},
+			{VariantID: nil, Quantity: 5},
+		},
+	})
+
+	if deductor.businessID != businessID || deductor.orderID != orderID {
+		t.Fatalf("deductor got business=%s order=%s", deductor.businessID, deductor.orderID)
+	}
+	if len(deductor.lines) != 2 {
+		t.Fatalf("deducted %d lines, want 2", len(deductor.lines))
+	}
+	if deductor.lines[0].VariantID != variantID || deductor.lines[0].Quantity != 2 {
+		t.Fatalf("first stock line = %+v", deductor.lines[0])
 	}
 }
 

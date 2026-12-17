@@ -235,12 +235,6 @@ func TestAutomationSaveRequiresTemplateSubjectAndMatchingType(t *testing.T) {
 		if automation.EmailType == "" {
 			t.Fatalf("%s automation has no email type", automation.EventKey)
 		}
-		if automation.EventKey == "low_stock" {
-			if automation.Available {
-				t.Fatal("low_stock must stay unavailable until stock is tracked")
-			}
-			continue
-		}
 		if !automation.Available {
 			t.Fatalf("%s automation should be available", automation.EventKey)
 		}

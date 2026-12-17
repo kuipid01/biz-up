@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"github.com/kuipid01/bizup/internal/database/models"
 	apperrors "github.com/kuipid01/bizup/internal/platform/errors"
@@ -420,6 +421,82 @@ func (repository *Repository) createBusinessSchemaVersion(
 	return version, err
 }
 
+// StockChange describes the result of one stock adjustment. PreviousQuantity
+// and NewQuantity are meaningful only when Changed is true; a variant that is
+// not stock-tracked returns Changed false and is skipped by the caller.
+type StockChange struct {
+	VariantID        uuid.UUID
+	ProductID        uuid.UUID
+	ProductTitle     string
+	SKU              string
+	PreviousQuantity int
+	NewQuantity      int
+	Threshold        int
+	Changed          bool
+}
+
+// AdjustStock changes one variant's tracked stock by delta and returns the
+// before/after quantities. Untracked variants (stock_quantity IS NULL) are
+// left untouched. The row is locked so two orders cannot oversell the same
+// unit silently.
+func (repository *Repository) AdjustStock(
+	ctx context.Context,
+	businessID, variantID uuid.UUID,
+	delta int,
+) (*StockChange, error) {
+	var change *StockChange
+	err := repository.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var row struct {
+			ID               uuid.UUID
+			ProductID        uuid.UUID
+			ProductTitle     string
+			SKU              string
+			StockQuantity    *int
+			LowStockThreshold int
+		}
+		err := tx.Table("product_variants AS pv").
+			Select("pv.id, pv.product_id, p.title AS product_title, pv.sku, pv.stock_quantity, pv.low_stock_threshold").
+			Joins("JOIN products AS p ON p.id = pv.product_id AND p.deleted_at IS NULL").
+			Where("pv.business_id = ? AND pv.id = ? AND pv.deleted_at IS NULL", businessID, variantID).
+			Clauses(clause.Locking{Strength: "UPDATE OF pv"}).
+			Take(&row).Error
+		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil
+			}
+			return fmt.Errorf("load variant stock: %w", err)
+		}
+		if row.StockQuantity == nil {
+			return nil
+		}
+		previous := *row.StockQuantity
+		next := previous + delta
+		if next < 0 {
+			next = 0
+		}
+		if err := tx.Model(&models.ProductVariant{}).
+			Where("business_id = ? AND id = ?", businessID, variantID).
+			Update("stock_quantity", next).Error; err != nil {
+			return fmt.Errorf("update variant stock: %w", err)
+		}
+		change = &StockChange{
+			VariantID:        row.ID,
+			ProductID:        row.ProductID,
+			ProductTitle:     row.ProductTitle,
+			SKU:              row.SKU,
+			PreviousQuantity: previous,
+			NewQuantity:      next,
+			Threshold:        row.LowStockThreshold,
+			Changed:          true,
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return change, nil
+}
+
 // CreateProduct saves a product and its initial purchasable variants in one
 // transaction so a product cannot be left without submitted variants.
 func (repository *Repository) CreateProduct(
@@ -462,6 +539,14 @@ func (repository *Repository) CreateProduct(
 				models.ProductDataProvenance{
 					ProductVariantID: &variant.ID, FieldKey: "normal_price_minor", Source: "merchant_input",
 					NewValue: jsonValue(variant.NormalPriceMinor), ReviewStatus: "not_required", ActorUserID: &actorUserID,
+				},
+				models.ProductDataProvenance{
+					ProductVariantID: &variant.ID, FieldKey: "stock_quantity", Source: "merchant_input",
+					NewValue: jsonValue(variant.StockQuantity), ReviewStatus: "not_required", ActorUserID: &actorUserID,
+				},
+				models.ProductDataProvenance{
+					ProductVariantID: &variant.ID, FieldKey: "low_stock_threshold", Source: "merchant_input",
+					NewValue: jsonValue(variant.LowStockThreshold), ReviewStatus: "not_required", ActorUserID: &actorUserID,
 				},
 				models.ProductDataProvenance{
 					ProductVariantID: &variant.ID, FieldKey: "options", Source: "merchant_input",
@@ -633,6 +718,8 @@ func (repository *Repository) CreateProductVariant(
 		provenance := []models.ProductDataProvenance{
 			{ProductVariantID: &variant.ID, FieldKey: "sku", Source: "merchant_input", NewValue: jsonValue(variant.SKU), ReviewStatus: "not_required", ActorUserID: &actorUserID},
 			{ProductVariantID: &variant.ID, FieldKey: "normal_price_minor", Source: "merchant_input", NewValue: jsonValue(variant.NormalPriceMinor), ReviewStatus: "not_required", ActorUserID: &actorUserID},
+			{ProductVariantID: &variant.ID, FieldKey: "stock_quantity", Source: "merchant_input", NewValue: jsonValue(variant.StockQuantity), ReviewStatus: "not_required", ActorUserID: &actorUserID},
+			{ProductVariantID: &variant.ID, FieldKey: "low_stock_threshold", Source: "merchant_input", NewValue: jsonValue(variant.LowStockThreshold), ReviewStatus: "not_required", ActorUserID: &actorUserID},
 			{ProductVariantID: &variant.ID, FieldKey: "options", Source: "merchant_input", NewValue: variant.Options, ReviewStatus: "not_required", ActorUserID: &actorUserID},
 			{ProductVariantID: &variant.ID, FieldKey: "attributes", Source: "merchant_input", NewValue: variant.Attributes, ReviewStatus: "not_required", ActorUserID: &actorUserID},
 			{ProductVariantID: &variant.ID, FieldKey: "images", Source: "merchant_input", NewValue: variant.Images, ReviewStatus: "not_required", ActorUserID: &actorUserID},
@@ -715,6 +802,10 @@ func (repository *Repository) UpdateProductVariant(
 				previous = variant.Barcode
 			case "normal_price_minor":
 				previous = variant.NormalPriceMinor
+			case "stock_quantity":
+				previous = variant.StockQuantity
+			case "low_stock_threshold":
+				previous = variant.LowStockThreshold
 			case "status":
 				previous = variant.Status
 			case "options":
