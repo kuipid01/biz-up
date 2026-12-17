@@ -69,6 +69,19 @@ func (repository *Repository) BusinessCurrency(ctx context.Context, businessID u
 	return business.Currency, nil
 }
 
+// DefaultLowStockThreshold returns the business default threshold for new
+// imported variants whose threshold column is empty.
+func (repository *Repository) DefaultLowStockThreshold(ctx context.Context, businessID uuid.UUID) (int, error) {
+	var threshold int
+	err := repository.db.WithContext(ctx).Table("businesses").
+		Select("COALESCE(default_low_stock_threshold, 0)").Where("id = ?", businessID).
+		Scan(&threshold).Error
+	if err != nil {
+		return 0, fmt.Errorf("load default low-stock threshold: %w", err)
+	}
+	return threshold, nil
+}
+
 // ImportByID returns a business-owned import with rows ordered as in the
 // uploaded file, hiding imports belonging to other businesses.
 func (repository *Repository) ImportByID(
@@ -205,6 +218,16 @@ func (repository *Repository) CommitRows(
 			variant.ProductID = product.ID
 			if err := tx.Create(variant).Error; err != nil {
 				return fmt.Errorf("create imported variant for row %d: %w", rows[index].RowNumber, err)
+			}
+			if variant.StockQuantity != nil {
+				movement := models.StockMovement{
+					BusinessID: businessID, ProductID: product.ID, VariantID: variant.ID,
+					Delta: *variant.StockQuantity, QuantityAfter: *variant.StockQuantity,
+					Reason: "csv_import",
+				}
+				if err := tx.Create(&movement).Error; err != nil {
+					return fmt.Errorf("record imported stock movement for row %d: %w", rows[index].RowNumber, err)
+				}
 			}
 			productID := product.ID
 			variantID := variant.ID

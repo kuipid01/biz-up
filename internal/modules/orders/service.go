@@ -50,10 +50,16 @@ type ProgressNotifier interface {
 // avoids a hard dependency in tests that construct an order service without a
 // catalogue.
 type StockDeductor interface {
+	ValidateOrderStock(ctx context.Context, businessID uuid.UUID, lines []catalogueservice.StockLine) error
+	ValidateReplaceOrderStock(ctx context.Context, businessID uuid.UUID, previous, next []catalogueservice.StockLine) error
 	DeductForOrder(ctx context.Context, businessID, orderID uuid.UUID, lines []catalogueservice.StockLine) error
-	RestoreForOrder(ctx context.Context, businessID, orderID uuid.UUID, lines []catalogueservice.StockLine) error
+	RestoreForOrder(ctx context.Context, businessID, orderID uuid.UUID, lines []catalogueservice.StockLine, reason string) error
 	ReplaceOrderStock(ctx context.Context, businessID, orderID uuid.UUID, previous, next []catalogueservice.StockLine) error
 }
+
+// StockReservationTTL is how long an unpaid order keeps its stock reserved
+// before the background sweeper cancels it and releases the units.
+const StockReservationTTL = 24 * time.Hour
 
 type Service struct {
 	repo               *Repository
@@ -181,6 +187,7 @@ func (s *Service) CreateOrder(ctx context.Context, businessID uuid.UUID, dto Cre
 	}
 
 	order := &Order{
+		ID:                uuid.New(),
 		BusinessID:        businessID,
 		CustomerID:        dto.CustomerID,
 		OrderNumber:       orderNumber,
@@ -199,10 +206,26 @@ func (s *Service) CreateOrder(ctx context.Context, businessID uuid.UUID, dto Cre
 		Items:             items,
 	}
 
+	if s.stock != nil {
+		lines := stockLines(order.Items)
+		if len(lines) > 0 {
+			if err := s.stock.ValidateOrderStock(ctx, businessID, lines); err != nil {
+				return nil, err
+			}
+			if err := s.stock.DeductForOrder(ctx, businessID, order.ID, lines); err != nil {
+				return nil, err
+			}
+			order.StockDeducted = true
+		}
+	}
 	if err := s.repo.CreateOrder(ctx, order); err != nil {
+		if order.StockDeducted && s.stock != nil {
+			if restoreErr := s.stock.RestoreForOrder(ctx, businessID, order.ID, stockLines(order.Items), "order_create_failed"); restoreErr != nil {
+				s.logStockError("ordered stock could not be restored after create failure", businessID, order.ID, restoreErr)
+			}
+		}
 		return nil, err
 	}
-	s.deductStock(ctx, businessID, order)
 	// Emitted only after the order transaction has committed.
 	s.emit(ctx, businessID, "order.created", order)
 	return order, nil
@@ -261,8 +284,12 @@ func (s *Service) restoreStock(ctx context.Context, businessID uuid.UUID, order 
 		return
 	}
 	lines := stockLines(order.Items)
+	reason := "order_cancelled"
+	if order.PaymentStatus == PaymentStatusRefunded {
+		reason = "order_refunded"
+	}
 	if len(lines) > 0 {
-		if err := s.stock.RestoreForOrder(ctx, businessID, order.ID, lines); err != nil {
+		if err := s.stock.RestoreForOrder(ctx, businessID, order.ID, lines, reason); err != nil {
 			s.logStockError("ordered stock could not be restored", businessID, order.ID, err)
 			return
 		}
@@ -273,6 +300,25 @@ func (s *Service) restoreStock(ctx context.Context, businessID uuid.UUID, order 
 			s.logStockError("order stock flag could not be cleared", businessID, order.ID, err)
 		}
 	}
+}
+
+// ReleaseExpiredStockReservations cancels unpaid orders older than olderThan
+// so their deducted stock is returned to the catalogue.
+func (s *Service) ReleaseExpiredStockReservations(ctx context.Context, olderThan time.Time) (int, error) {
+	orders, err := s.repo.ListExpiredUnpaidOrders(ctx, olderThan, 50)
+	if err != nil {
+		return 0, err
+	}
+	released := 0
+	for index := range orders {
+		order := &orders[index]
+		if _, err := s.CancelOrder(ctx, order.BusinessID, order.ID); err != nil {
+			s.logStockError("expired unpaid order could not be cancelled", order.BusinessID, order.ID, err)
+			continue
+		}
+		released++
+	}
+	return released, nil
 }
 
 // UpdatePendingOrderItems replaces the items of an unpaid order and recomputes
@@ -300,6 +346,11 @@ func (s *Service) UpdatePendingOrderItems(ctx context.Context, businessID, order
 		return nil, err
 	}
 	previousItems := append([]OrderItem(nil), order.Items...)
+	if s.stock != nil && order.StockDeducted {
+		if err := s.stock.ValidateReplaceOrderStock(ctx, businessID, stockLines(previousItems), stockLines(built)); err != nil {
+			return nil, err
+		}
+	}
 	order.Items = built
 	order.Subtotal = subtotal
 	order.Discount = discount

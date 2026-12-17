@@ -125,6 +125,21 @@ type ProductVariant struct {
 	DeletedAt        gorm.DeletedAt `gorm:"index" json:"-"`
 }
 
+type StockMovement struct {
+	ID            uuid.UUID  `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
+	BusinessID    uuid.UUID  `gorm:"type:uuid;not null;index:stock_movements_business_created,priority:1" json:"business_id"`
+	ProductID     uuid.UUID  `gorm:"type:uuid;not null" json:"product_id"`
+	VariantID     uuid.UUID  `gorm:"type:uuid;not null;index:stock_movements_variant_created,priority:2" json:"variant_id"`
+	OrderID       *uuid.UUID `gorm:"type:uuid" json:"order_id,omitempty"`
+	Delta         int        `gorm:"not null" json:"delta"`
+	QuantityAfter int        `gorm:"column:quantity_after;not null" json:"quantity_after"`
+	Reason        string     `gorm:"type:varchar(40);not null;default:'manual_edit'" json:"reason"`
+	ActorUserID   *uuid.UUID `gorm:"type:uuid" json:"actor_user_id,omitempty"`
+	CreatedAt     time.Time  `gorm:"not null;default:now();index:stock_movements_business_created,priority:2;index:stock_movements_variant_created,priority:3" json:"created_at"`
+}
+
+func (StockMovement) TableName() string { return "stock_movements" }
+
 type ProductDataProvenance struct {
 	ID               uuid.UUID  `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
 	ProductID        *uuid.UUID `gorm:"type:uuid;index" json:"product_id,omitempty"`

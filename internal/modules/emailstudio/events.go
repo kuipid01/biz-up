@@ -51,7 +51,7 @@ var EventCatalog = []EventDefinition{
 	},
 	{
 		Key: "low_stock", Label: "Low stock", OutboxType: "inventory.low",
-		EmailType: "campaign", Available: true,
+		EmailType: "low_stock", Available: true,
 		Description: "A stock warning for the merchant when a tracked variant reaches its low-stock threshold.",
 	},
 	{

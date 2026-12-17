@@ -38,6 +38,13 @@ type Repository interface {
 	DeleteProductVariant(context.Context, uuid.UUID, uuid.UUID, uuid.UUID) error
 	DeleteProduct(context.Context, uuid.UUID, uuid.UUID) error
 	AdjustStock(context.Context, uuid.UUID, uuid.UUID, int) (*repository.StockChange, error)
+	AdjustStockBatch(context.Context, uuid.UUID, []repository.StockRequest) ([]repository.StockChange, error)
+	VariantStockLevels(context.Context, uuid.UUID, []uuid.UUID) (map[uuid.UUID]repository.StockLevel, error)
+	DefaultLowStockThreshold(context.Context, uuid.UUID) (int, error)
+	SetDefaultLowStockThreshold(context.Context, uuid.UUID, int) error
+	LowStockVariants(context.Context, uuid.UUID, int, int) ([]repository.LowStockVariant, int64, error)
+	AllLowStockVariants(context.Context, int) ([]repository.LowStockVariant, error)
+	ListStockMovements(context.Context, uuid.UUID, uuid.UUID, int, int) ([]models.StockMovement, int64, error)
 }
 
 // EventSink writes catalogue events to the shared outbox. The workflow service
@@ -250,6 +257,7 @@ func (service *Service) CreateProduct(
 		return nil, apperrors.Invalid(err)
 	}
 
+	defaultThreshold, _ := service.repository.DefaultLowStockThreshold(ctx, businessID)
 	product := &models.Product{
 		BusinessID:      businessID,
 		CategoryID:      input.CategoryID,
@@ -282,6 +290,9 @@ func (service *Service) CreateProduct(
 		}
 		if variant.LowStockThreshold < 0 {
 			return nil, apperrors.Invalid(fmt.Errorf("variant %q low stock threshold must not be negative", variant.SKU))
+		}
+		if variant.LowStockThreshold == 0 && defaultThreshold > 0 {
+			variant.LowStockThreshold = defaultThreshold
 		}
 		if _, exists := seenSKU[variant.SKU]; exists {
 			return nil, apperrors.Invalid(fmt.Errorf("duplicate variant SKU %q", variant.SKU))
@@ -319,6 +330,14 @@ func (service *Service) CreateProduct(
 	}
 	if err := service.repository.CreateProduct(ctx, product, actorUserID); err != nil {
 		return nil, err
+	}
+	for index := range product.Variants {
+		variant := &product.Variants[index]
+		if variant.StockQuantity == nil || *variant.StockQuantity > variant.LowStockThreshold {
+			continue
+		}
+		service.emitLowStock(ctx, businessID, variant.ID.String(), product.Title, variant.SKU,
+			*variant.StockQuantity, variant.LowStockThreshold, "created:"+variant.ID.String())
 	}
 	return product, nil
 }
@@ -552,6 +571,11 @@ func (service *Service) CreateProductVariant(
 	if input.LowStockThreshold < 0 {
 		return nil, apperrors.Invalid(fmt.Errorf("low_stock_threshold must not be negative"))
 	}
+	if input.LowStockThreshold == 0 {
+		if defaultThreshold, thresholdErr := service.repository.DefaultLowStockThreshold(ctx, businessID); thresholdErr == nil && defaultThreshold > 0 {
+			input.LowStockThreshold = defaultThreshold
+		}
+	}
 	schema, err := service.repository.SchemaAttributesByVersion(ctx, businessID, product.SchemaVersionID)
 	if err != nil {
 		return nil, err
@@ -589,6 +613,10 @@ func (service *Service) CreateProductVariant(
 	}
 	if err := service.repository.CreateProductVariant(ctx, variant, actorUserID); err != nil {
 		return nil, err
+	}
+	if variant.StockQuantity != nil && *variant.StockQuantity <= variant.LowStockThreshold {
+		service.emitLowStock(ctx, businessID, variant.ID.String(), product.Title, variant.SKU,
+			*variant.StockQuantity, variant.LowStockThreshold, "created:"+variant.ID.String())
 	}
 	return service.repository.ProductByID(ctx, businessID, productID)
 }
@@ -646,16 +674,101 @@ func normalizeMediaURLs(data models.JSONB, mediaType string, maximum int) (model
 	return encoded, nil
 }
 
-// DeductForOrder subtracts ordered quantities from tracked variant stock. A
-// low-stock event is emitted for each variant that crosses its threshold. The
-// order is already saved when this runs, so a stock error is logged and does
-// not undo the order; the next order still deducts from the real quantity.
+// ValidateOrderStock refuses an order when a tracked variant does not have
+// enough stock. Untracked variants (stock_quantity IS NULL) are always allowed.
+func (service *Service) ValidateOrderStock(
+	ctx context.Context,
+	businessID uuid.UUID,
+	lines []StockLine,
+) error {
+	if businessID == uuid.Nil || len(lines) == 0 {
+		return nil
+	}
+	quantities := map[uuid.UUID]int{}
+	ids := make([]uuid.UUID, 0, len(lines))
+	for _, line := range lines {
+		if line.VariantID == uuid.Nil || line.Quantity <= 0 {
+			continue
+		}
+		if _, seen := quantities[line.VariantID]; !seen {
+			ids = append(ids, line.VariantID)
+		}
+		quantities[line.VariantID] += line.Quantity
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	levels, err := service.repository.VariantStockLevels(ctx, businessID, ids)
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		level, ok := levels[id]
+		if !ok || level.StockQuantity == nil {
+			continue
+		}
+		if *level.StockQuantity < quantities[id] {
+			return apperrors.Invalid(fmt.Errorf("not enough stock for %q (%s): %d left", level.ProductTitle, level.SKU, *level.StockQuantity))
+		}
+	}
+	return nil
+}
+
+// ValidateReplaceOrderStock checks new pending-order lines against stock plus
+// the units already reserved by the same order.
+func (service *Service) ValidateReplaceOrderStock(
+	ctx context.Context,
+	businessID uuid.UUID,
+	previous, next []StockLine,
+) error {
+	if businessID == uuid.Nil || len(next) == 0 {
+		return nil
+	}
+	reserved := map[uuid.UUID]int{}
+	for _, line := range previous {
+		if line.VariantID != uuid.Nil && line.Quantity > 0 {
+			reserved[line.VariantID] += line.Quantity
+		}
+	}
+	quantities := map[uuid.UUID]int{}
+	ids := make([]uuid.UUID, 0, len(next))
+	for _, line := range next {
+		if line.VariantID == uuid.Nil || line.Quantity <= 0 {
+			continue
+		}
+		if _, seen := quantities[line.VariantID]; !seen {
+			ids = append(ids, line.VariantID)
+		}
+		quantities[line.VariantID] += line.Quantity
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	levels, err := service.repository.VariantStockLevels(ctx, businessID, ids)
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		level, ok := levels[id]
+		if !ok || level.StockQuantity == nil {
+			continue
+		}
+		available := *level.StockQuantity + reserved[id]
+		if available < quantities[id] {
+			return apperrors.Invalid(fmt.Errorf("not enough stock for %q (%s): %d left", level.ProductTitle, level.SKU, available))
+		}
+	}
+	return nil
+}
+
+// DeductForOrder subtracts ordered quantities from tracked variant stock. All
+// lines change together or the batch rolls back.
 func (service *Service) DeductForOrder(
 	ctx context.Context,
 	businessID, orderID uuid.UUID,
 	lines []StockLine,
 ) error {
-	return service.applyStockLines(ctx, businessID, orderID, lines, -1)
+	return service.applyStockBatch(ctx, businessID, orderID, lines, -1, "order_created", orderID.String())
 }
 
 // RestoreForOrder returns ordered quantities to tracked variant stock when an
@@ -664,8 +777,12 @@ func (service *Service) RestoreForOrder(
 	ctx context.Context,
 	businessID, orderID uuid.UUID,
 	lines []StockLine,
+	reason string,
 ) error {
-	return service.applyStockLines(ctx, businessID, orderID, lines, 1)
+	if strings.TrimSpace(reason) == "" {
+		reason = "order_cancelled"
+	}
+	return service.applyStockBatch(ctx, businessID, orderID, lines, 1, reason, orderID.String()+":restore")
 }
 
 // ReplaceOrderStock applies the net difference between an order's previous
@@ -694,23 +811,25 @@ func (service *Service) ReplaceOrderStock(
 	}
 	add(previous, 1)
 	add(next, -1)
+	requests := make([]repository.StockRequest, 0, len(order))
+	orderCopy := orderID
 	for _, variantID := range order {
-		delta := deltas[variantID]
-		if delta == 0 {
+		if deltas[variantID] == 0 {
 			continue
 		}
-		if err := service.applyStockDelta(ctx, businessID, orderID, variantID, delta); err != nil {
-			return err
-		}
+		requests = append(requests, repository.StockRequest{
+			VariantID: variantID, Delta: deltas[variantID], Reason: "order_updated", OrderID: &orderCopy,
+		})
 	}
-	return nil
+	return service.applyStockRequests(ctx, businessID, requests, orderID.String()+":update:"+fmt.Sprintf("%d", time.Now().UTC().UnixNano()))
 }
 
-func (service *Service) applyStockLines(
+func (service *Service) applyStockBatch(
 	ctx context.Context,
 	businessID, orderID uuid.UUID,
 	lines []StockLine,
 	sign int,
+	reason, occurrence string,
 ) error {
 	if businessID == uuid.Nil || orderID == uuid.Nil || len(lines) == 0 {
 		return nil
@@ -726,28 +845,93 @@ func (service *Service) applyStockLines(
 		}
 		quantities[line.VariantID] += line.Quantity
 	}
+	requests := make([]repository.StockRequest, 0, len(order))
+	orderCopy := orderID
 	for _, variantID := range order {
-		if err := service.applyStockDelta(ctx, businessID, orderID, variantID, sign*quantities[variantID]); err != nil {
-			return err
+		requests = append(requests, repository.StockRequest{
+			VariantID: variantID, Delta: sign * quantities[variantID], Reason: reason, OrderID: &orderCopy,
+		})
+	}
+	return service.applyStockRequests(ctx, businessID, requests, occurrence)
+}
+
+func (service *Service) applyStockRequests(
+	ctx context.Context,
+	businessID uuid.UUID,
+	requests []repository.StockRequest,
+	occurrence string,
+) error {
+	if businessID == uuid.Nil || len(requests) == 0 {
+		return nil
+	}
+	changes, err := service.repository.AdjustStockBatch(ctx, businessID, requests)
+	if err != nil {
+		return err
+	}
+	for _, change := range changes {
+		if !change.Changed {
+			continue
+		}
+		if change.PreviousQuantity > change.Threshold && change.NewQuantity <= change.Threshold {
+			service.emitLowStock(ctx, businessID, change.VariantID.String(), change.ProductTitle, change.SKU, change.NewQuantity, change.Threshold, occurrence)
 		}
 	}
 	return nil
 }
 
-func (service *Service) applyStockDelta(
-	ctx context.Context,
-	businessID, orderID, variantID uuid.UUID,
-	delta int,
-) error {
-	change, err := service.repository.AdjustStock(ctx, businessID, variantID, delta)
+// LowStockProducts lists tracked variants at or below their threshold.
+func (service *Service) LowStockProducts(ctx context.Context, businessID uuid.UUID, limit, offset int) ([]repository.LowStockVariant, int64, error) {
+	if businessID == uuid.Nil {
+		return nil, 0, apperrors.Invalid(fmt.Errorf("business_id is required"))
+	}
+	return service.repository.LowStockVariants(ctx, businessID, limit, offset)
+}
+
+// StockHistory returns the stock movement ledger for one variant.
+func (service *Service) StockHistory(ctx context.Context, businessID, productID, variantID uuid.UUID, limit, offset int) ([]models.StockMovement, int64, error) {
+	product, err := service.repository.ProductByID(ctx, businessID, productID)
+	if err != nil {
+		return nil, 0, err
+	}
+	found := false
+	for _, variant := range product.Variants {
+		if variant.ID == variantID {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return nil, 0, apperrors.NotFound(fmt.Errorf("product variant not found"))
+	}
+	return service.repository.ListStockMovements(ctx, businessID, variantID, limit, offset)
+}
+
+// LowStockThreshold returns the business default low-stock threshold.
+func (service *Service) LowStockThreshold(ctx context.Context, businessID uuid.UUID) (int, error) {
+	return service.repository.DefaultLowStockThreshold(ctx, businessID)
+}
+
+// UpdateLowStockThreshold stores the business default low-stock threshold.
+func (service *Service) UpdateLowStockThreshold(ctx context.Context, businessID uuid.UUID, threshold int) (int, error) {
+	if threshold < 0 {
+		return 0, apperrors.Invalid(fmt.Errorf("default low-stock threshold must not be negative"))
+	}
+	if err := service.repository.SetDefaultLowStockThreshold(ctx, businessID, threshold); err != nil {
+		return 0, err
+	}
+	return threshold, nil
+}
+
+// SendLowStockReminders emits one reminder per low-stock variant per UTC day.
+func (service *Service) SendLowStockReminders(ctx context.Context) error {
+	items, err := service.repository.AllLowStockVariants(ctx, 500)
 	if err != nil {
 		return err
 	}
-	if change == nil || !change.Changed {
-		return nil
-	}
-	if change.PreviousQuantity > change.Threshold && change.NewQuantity <= change.Threshold {
-		service.emitLowStock(ctx, businessID, change.VariantID.String(), change.ProductTitle, change.SKU, change.NewQuantity, change.Threshold, orderID.String())
+	day := time.Now().UTC().Format("2006-01-02")
+	for _, item := range items {
+		service.emitLowStock(ctx, item.BusinessID, item.VariantID.String(), item.ProductTitle, item.SKU,
+			item.StockQuantity, item.LowStockThreshold, "reminder:"+day)
 	}
 	return nil
 }

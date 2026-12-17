@@ -75,6 +75,7 @@ type Settings struct {
 	AccentColor    string       `gorm:"column:accent_color;type:varchar(9);not null;default:'#0B7A3B'" json:"accent_color"`
 	FontFamily     string       `gorm:"type:varchar(40);not null;default:'sans'" json:"font_family"`
 	FooterAddress  string       `gorm:"column:footer_address;type:text;not null;default:''" json:"footer_address"`
+	LowStockAlertEmail string   `gorm:"column:low_stock_alert_email;type:varchar(255);not null;default:''" json:"low_stock_alert_email"`
 	SocialLinks    models.JSONB `gorm:"column:social_links;type:jsonb;not null;default:'{}'" json:"-"`
 	SenderVerified bool         `gorm:"not null;default:false" json:"sender_verified"`
 	CreatedAt      time.Time    `gorm:"not null;default:now()" json:"created_at"`

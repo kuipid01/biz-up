@@ -34,7 +34,8 @@ func (r *Repository) BusinessName(ctx context.Context, businessID uuid.UUID) (st
 }
 
 // MerchantEmail returns the address a merchant-facing warning should reach.
-// The workspace owner wins; any other active member is the fallback.
+// A configured low-stock recipient is used first. Otherwise the workspace
+// owner wins; any other active member is the fallback.
 func (r *Repository) MerchantEmail(ctx context.Context, businessID uuid.UUID) (string, error) {
 	var email string
 	err := r.db.WithContext(ctx).Table("business_members").

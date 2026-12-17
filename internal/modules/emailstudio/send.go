@@ -52,7 +52,13 @@ func (s *Service) processEvent(ctx context.Context, businessID uuid.UUID, outbox
 			"module", "emailstudio", "event_key", definition.Key, "template_id", automation.TemplateID)
 		return
 	}
-	if template.EmailType != definition.EmailType {
+	typeMatches := template.EmailType == definition.EmailType
+	// Older low-stock automations were saved with a campaign template before
+	// stock alerts had their own email type. Keep them working.
+	if !typeMatches && definition.Key == "low_stock" && template.EmailType == "campaign" {
+		typeMatches = true
+	}
+	if !typeMatches {
 		s.logger.Warn("email automation template type does not match the event",
 			"module", "emailstudio", "event_key", definition.Key,
 			"business_id", businessID, "template_id", template.ID,
@@ -83,17 +89,21 @@ func (s *Service) processEvent(ctx context.Context, businessID uuid.UUID, outbox
 	)
 	if definition.Key == "low_stock" {
 		// Stock warnings belong to the merchant, not to a customer.
-		merchant, loadErr := s.delivery.MerchantEmail(ctx, businessID)
-		if loadErr != nil || strings.TrimSpace(merchant) == "" {
-			return
+		recipient = strings.TrimSpace(settings.LowStockAlertEmail)
+		if recipient == "" {
+			merchant, loadErr := s.delivery.MerchantEmail(ctx, businessID)
+			if loadErr != nil || strings.TrimSpace(merchant) == "" {
+				return
+			}
+			recipient = strings.TrimSpace(merchant)
 		}
-		recipient = strings.TrimSpace(merchant)
 		entityID = entityIDFromPayload(payload, CustomerEmailContext{})
 		if entityID == "" {
 			entityID = uuid.NewString()
 		}
 		data = s.buildData(ctx, businessID, template.EmailType, nil, settings)
 		applyCustomerData(data, CustomerEmailContext{Email: recipient})
+		applyInventoryData(data, payload)
 	} else if orderID, hasOrder := orderIDFromPayload(payload); hasOrder {
 		order, loadErr := s.delivery.LoadOrderContext(ctx, businessID, orderID)
 		if loadErr != nil {
@@ -372,6 +382,43 @@ func applyCustomerData(data map[string]any, customer CustomerEmailContext) {
 	values["last_name"] = customer.LastName
 	values["email"] = customer.Email
 	values["phone"] = customer.Phone
+}
+
+// applyInventoryData copies the low-stock event payload into the template data
+// so merchant alerts show the real variant values instead of sample data.
+func applyInventoryData(data map[string]any, payload map[string]any) {
+	raw, _ := payload["inventory"].(map[string]any)
+	if raw == nil {
+		raw = payload
+	}
+	values, _ := data["inventory"].(map[string]any)
+	if values == nil {
+		values = map[string]any{}
+		data["inventory"] = values
+	}
+	formatNumber := func(value any) string {
+		switch typed := value.(type) {
+		case float64:
+			if typed == float64(int64(typed)) {
+				return fmt.Sprintf("%d", int64(typed))
+			}
+			return fmt.Sprintf("%g", typed)
+		case float32:
+			return fmt.Sprintf("%g", typed)
+		default:
+			return fmt.Sprint(value)
+		}
+	}
+	for _, key := range []string{"product_title", "sku"} {
+		if value, ok := raw[key].(string); ok {
+			values[key] = strings.TrimSpace(value)
+		}
+	}
+	for _, key := range []string{"stock_quantity", "low_stock_threshold"} {
+		if value, ok := raw[key]; ok && value != nil {
+			values[key] = formatNumber(value)
+		}
+	}
 }
 
 // customerFromPayload reads the customer block emitted for welcome and cart

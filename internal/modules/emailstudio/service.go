@@ -128,6 +128,7 @@ type SettingsDTO struct {
 	AccentColor     string            `json:"accent_color"`
 	FontFamily      string            `json:"font_family"`
 	FooterAddress   string            `json:"footer_address"`
+	LowStockAlertEmail string         `json:"low_stock_alert_email"`
 	SocialLinks     map[string]string `json:"social_links"`
 	Provider        string            `json:"provider"`
 	Live            bool              `json:"live"`
@@ -145,6 +146,7 @@ type UpdateSettingsInput struct {
 	AccentColor   *string            `json:"accent_color"`
 	FontFamily    *string            `json:"font_family"`
 	FooterAddress *string            `json:"footer_address"`
+	LowStockAlertEmail *string       `json:"low_stock_alert_email"`
 	SocialLinks   *map[string]string `json:"social_links"`
 }
 
@@ -677,7 +679,7 @@ func (s *Service) Settings(ctx context.Context, businessID uuid.UUID) (*Settings
 	dto := &SettingsDTO{
 		FromName: settings.FromName, FromEmail: settings.FromEmail, ReplyTo: settings.ReplyTo,
 		LogoURL: settings.LogoURL, PrimaryColor: settings.PrimaryColor, AccentColor: settings.AccentColor,
-		FontFamily: settings.FontFamily, FooterAddress: settings.FooterAddress, SocialLinks: links,
+		FontFamily: settings.FontFamily, FooterAddress: settings.FooterAddress, LowStockAlertEmail: settings.LowStockAlertEmail, SocialLinks: links,
 		Provider: s.cfg.Provider, Live: s.cfg.Live && s.cfg.Provider == "brevo",
 		DefaultFrom: s.cfg.DefaultFrom, DefaultFromName: s.cfg.DefaultFromName,
 	}
@@ -715,6 +717,13 @@ func (s *Service) UpdateSettings(ctx context.Context, businessID uuid.UUID, in U
 	}
 	if in.FooterAddress != nil {
 		settings.FooterAddress = strings.TrimSpace(*in.FooterAddress)
+	}
+	if in.LowStockAlertEmail != nil {
+		alertEmail := strings.TrimSpace(*in.LowStockAlertEmail)
+		if alertEmail != "" && !strings.Contains(alertEmail, "@") {
+			return nil, apperrors.Invalid(fmt.Errorf("enter a valid low-stock alert address"))
+		}
+		settings.LowStockAlertEmail = alertEmail
 	}
 	if in.SocialLinks != nil {
 		raw, err := jsonMarshal(*in.SocialLinks)
@@ -972,6 +981,8 @@ func emailTypeLabel(emailType string) string {
 		return "Welcome"
 	case "campaign":
 		return "Campaign"
+	case "low_stock":
+		return "Low stock alert"
 	}
 	return "matching"
 }
@@ -990,6 +1001,8 @@ func subjectFor(emailType string) string {
 		return "Your order was cancelled"
 	case "welcome":
 		return "Welcome"
+	case "low_stock":
+		return "Low stock alert"
 	}
 	return "A message from the store"
 }

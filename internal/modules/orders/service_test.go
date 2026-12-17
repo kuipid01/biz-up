@@ -23,12 +23,20 @@ type recordingStockDeductor struct {
 	replaceCalled bool
 }
 
+func (d *recordingStockDeductor) ValidateOrderStock(_ context.Context, _ uuid.UUID, _ []catalogueservice.StockLine) error {
+	return nil
+}
+
+func (d *recordingStockDeductor) ValidateReplaceOrderStock(_ context.Context, _ uuid.UUID, _, _ []catalogueservice.StockLine) error {
+	return nil
+}
+
 func (d *recordingStockDeductor) DeductForOrder(_ context.Context, businessID, orderID uuid.UUID, lines []catalogueservice.StockLine) error {
 	d.businessID, d.orderID, d.lines = businessID, orderID, lines
 	return nil
 }
 
-func (d *recordingStockDeductor) RestoreForOrder(_ context.Context, businessID, orderID uuid.UUID, lines []catalogueservice.StockLine) error {
+func (d *recordingStockDeductor) RestoreForOrder(_ context.Context, businessID, orderID uuid.UUID, lines []catalogueservice.StockLine, _ string) error {
 	d.businessID, d.orderID, d.restored = businessID, orderID, lines
 	return nil
 }

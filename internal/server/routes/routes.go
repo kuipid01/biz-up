@@ -552,6 +552,28 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 	// fallback itself (131047 -> template) needs no schedule; it runs inside
 	// every customer send.
 	conversationService.StartTemplateSchedules(dispatcherCtx)
+	// Release stock held by unpaid orders after the reservation window and send
+	// one low-stock reminder per variant per day.
+	go func() {
+		ticker := time.NewTicker(time.Hour)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-dispatcherCtx.Done():
+				return
+			case <-ticker.C:
+				cutoff := time.Now().UTC().Add(-orders.StockReservationTTL)
+				if released, err := orderService.ReleaseExpiredStockReservations(dispatcherCtx, cutoff); err != nil {
+					logger.Warn("expired stock reservations sweep failed", "module", "orders", "error", err)
+				} else if released > 0 {
+					logger.Info("released expired stock reservations", "module", "orders", "orders", released)
+				}
+				if err := catalogueService.SendLowStockReminders(dispatcherCtx); err != nil {
+					logger.Warn("low-stock reminder sweep failed", "module", "catalogue", "error", err)
+				}
+			}
+		}
+	}()
 	app.Hooks().OnPreShutdown(func() error {
 		stopDispatcher()
 		return nil

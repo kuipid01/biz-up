@@ -53,6 +53,8 @@ func importTypeLabel(emailType string) string {
 		return "order cancelled"
 	case "welcome":
 		return "welcome"
+	case "low_stock":
+		return "low stock alert"
 	default:
 		return "campaign"
 	}

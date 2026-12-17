@@ -87,6 +87,7 @@ type Business struct {
 	Country      string         `gorm:"type:varchar(2);not null" json:"country"`
 	Currency     string         `gorm:"type:varchar(3);not null" json:"currency"`
 	Metadata     JSONB          `gorm:"type:jsonb;not null;default:'{}'" json:"metadata"`
+	DefaultLowStockThreshold int `gorm:"column:default_low_stock_threshold;not null;default:0" json:"default_low_stock_threshold"`
 	Status       BusinessStatus `gorm:"type:varchar(20);not null;default:active;index" json:"status"`
 	// Voluntary deletion recovery window. A workspace with status
 	// pending_deletion is scheduled for final deletion at DeletionScheduledFor.

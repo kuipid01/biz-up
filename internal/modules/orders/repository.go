@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"gorm.io/gorm"
@@ -44,6 +45,23 @@ func (r *Repository) SetStockDeducted(ctx context.Context, businessID, orderID u
 		return fmt.Errorf("update order stock flag: %w", result.Error)
 	}
 	return nil
+}
+
+// ListExpiredUnpaidOrders returns unpaid orders still holding deducted stock
+// that are older than the reservation cutoff.
+func (r *Repository) ListExpiredUnpaidOrders(ctx context.Context, cutoff time.Time, limit int) ([]Order, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	var orders []Order
+	err := r.db.WithContext(ctx).
+		Preload("Items").
+		Where("payment_status = ? AND stock_deducted = ? AND order_status <> ? AND created_at < ?", PaymentStatusPending, true, OrderStatusCancelled, cutoff).
+		Order("created_at ASC").Limit(limit).Find(&orders).Error
+	if err != nil {
+		return nil, fmt.Errorf("list expired unpaid orders: %w", err)
+	}
+	return orders, nil
 }
 
 // ReplaceOrderItems swaps every line item on an order and persists the

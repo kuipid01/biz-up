@@ -437,9 +437,9 @@ func TestAutomationTemplateTypeMustMatchEvent(t *testing.T) {
 
 func TestLowStockSendsToTheMerchant(t *testing.T) {
 	delivery := newFakeDelivery()
-	blocks := DefaultBlocks("campaign")
+	blocks := DefaultBlocks("low_stock")
 	raw, _ := MarshalBlocks(blocks)
-	delivery.template.EmailType = "campaign"
+	delivery.template.EmailType = "low_stock"
 	delivery.template.Blocks = raw
 	delivery.version.Blocks = raw
 	delivery.automation.EventKey = "low_stock"

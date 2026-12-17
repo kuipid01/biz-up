@@ -41,6 +41,7 @@ type Repository interface {
 	MarkRowsFailed(context.Context, uuid.UUID, uuid.UUID, []uuid.UUID, models.JSONB) error
 	CompleteImport(context.Context, uuid.UUID, uuid.UUID) error
 	BusinessCurrency(context.Context, uuid.UUID) (string, error)
+	DefaultLowStockThreshold(context.Context, uuid.UUID) (int, error)
 }
 
 // SchemaProvider resolves schemas for import validation and revalidates the
@@ -94,6 +95,8 @@ type Mapping struct {
 	SKUColumn         string            `json:"sku_column"`
 	PriceColumn       string            `json:"price_column"`
 	BarcodeColumn     string            `json:"barcode_column"`
+	StockColumn       string            `json:"stock_column"`
+	LowStockThresholdColumn string      `json:"low_stock_threshold_column"`
 	GroupColumn       string            `json:"group_column"`
 	CategoryColumn    string            `json:"category_column"`
 	AttributeColumns  map[string]string `json:"attribute_columns"`
@@ -438,6 +441,7 @@ func (service *Service) CommitApprovedRows(
 	if job.Status != "approved" {
 		return nil, apperrors.Conflict(fmt.Errorf("import must have approved rows before commit"))
 	}
+	defaultThreshold, _ := service.repository.DefaultLowStockThreshold(ctx, businessID)
 	// Each row retains the exact mapping version used during preview.
 	mapping, err := service.repository.MappingForImport(ctx, businessID, importID)
 	if err != nil {
@@ -481,6 +485,13 @@ func (service *Service) CommitApprovedRows(
 			schemaCache[schemaVersionID] = schema
 		}
 		product, rowIDs, buildErr := buildProductFromRows(businessID, categoryID, schemaVersionID, groupRows, schema)
+		if buildErr == nil && defaultThreshold > 0 {
+			for variantIndex := range product.Variants {
+				if product.Variants[variantIndex].LowStockThreshold == 0 {
+					product.Variants[variantIndex].LowStockThreshold = defaultThreshold
+				}
+			}
+		}
 		if buildErr != nil {
 			if err := service.repository.MarkRowsFailed(ctx, businessID, importID, rowIDsFor(groupRows), jsonMessage(buildErr.Error())); err != nil {
 				return nil, err
@@ -527,6 +538,8 @@ func resolveMappingHeaders(mapping Mapping, headers []string) Mapping {
 	mapping.SKUColumn = resolve(mapping.SKUColumn)
 	mapping.PriceColumn = resolve(mapping.PriceColumn)
 	mapping.BarcodeColumn = resolve(mapping.BarcodeColumn)
+	mapping.StockColumn = resolve(mapping.StockColumn)
+	mapping.LowStockThresholdColumn = resolve(mapping.LowStockThresholdColumn)
 	mapping.GroupColumn = resolve(mapping.GroupColumn)
 	mapping.CategoryColumn = resolve(mapping.CategoryColumn)
 	if mapping.AttributeColumns != nil {
@@ -578,7 +591,7 @@ func validateMappingHeaders(mapping Mapping, headers map[string]struct{}, schema
 			return fmt.Errorf("mapped CSV column %q does not exist", header)
 		}
 	}
-	for _, header := range []string{mapping.DescriptionColumn, mapping.BarcodeColumn, mapping.GroupColumn, mapping.CategoryColumn} {
+	for _, header := range []string{mapping.DescriptionColumn, mapping.BarcodeColumn, mapping.StockColumn, mapping.LowStockThresholdColumn, mapping.GroupColumn, mapping.CategoryColumn} {
 		if header != "" {
 			if _, exists := headers[header]; !exists {
 				return fmt.Errorf("mapped CSV column %q does not exist", header)
@@ -736,6 +749,26 @@ func mapCandidate(
 		"category_id":        category.ID.String(),
 		"schema_version_id":  category.SchemaVersionID.String(),
 	}
+	if mapping.StockColumn != "" {
+		value := strings.TrimSpace(raw[mapping.StockColumn])
+		if value != "" {
+			stock, parseErr := strconv.Atoi(value)
+			if parseErr != nil || stock < 0 {
+				return nil, "", sku, fmt.Errorf("row %d stock quantity %q must be a whole number of zero or greater", rowNumber, value)
+			}
+			candidate["stock_quantity"] = stock
+		}
+	}
+	if mapping.LowStockThresholdColumn != "" {
+		value := strings.TrimSpace(raw[mapping.LowStockThresholdColumn])
+		if value != "" {
+			threshold, parseErr := strconv.Atoi(value)
+			if parseErr != nil || threshold < 0 {
+				return nil, "", sku, fmt.Errorf("row %d low stock threshold %q must be a whole number of zero or greater", rowNumber, value)
+			}
+			candidate["low_stock_threshold"] = threshold
+		}
+	}
 	return candidate, group, sku, nil
 }
 
@@ -743,7 +776,8 @@ func mappedColumnSet(mapping Mapping) map[string]struct{} {
 	used := make(map[string]struct{})
 	for _, header := range []string{
 		mapping.TitleColumn, mapping.DescriptionColumn, mapping.SKUColumn,
-		mapping.PriceColumn, mapping.BarcodeColumn, mapping.GroupColumn,
+		mapping.PriceColumn, mapping.BarcodeColumn, mapping.StockColumn,
+		mapping.LowStockThresholdColumn, mapping.GroupColumn,
 		mapping.CategoryColumn,
 	} {
 		if strings.TrimSpace(header) != "" {
@@ -879,13 +913,32 @@ func buildProductFromRows(
 			return nil, rowIDs, fmt.Errorf("row %d has invalid staged price", row.RowNumber)
 		}
 		sku, _ := candidate["sku"].(string)
+		var stockQuantity *int
+		if rawStock, ok := candidate["stock_quantity"].(json.Number); ok {
+			parsed, stockErr := rawStock.Int64()
+			if stockErr != nil || parsed < 0 {
+				return nil, rowIDs, fmt.Errorf("row %d has invalid staged stock quantity", row.RowNumber)
+			}
+			value := int(parsed)
+			stockQuantity = &value
+		}
+		lowStockThreshold := 0
+		if rawThreshold, ok := candidate["low_stock_threshold"].(json.Number); ok {
+			parsed, thresholdErr := rawThreshold.Int64()
+			if thresholdErr != nil || parsed < 0 {
+				return nil, rowIDs, fmt.Errorf("row %d has invalid staged low stock threshold", row.RowNumber)
+			}
+			lowStockThreshold = int(parsed)
+		}
 		options, _ := json.Marshal(candidate["options"])
 		extra, _ := json.Marshal(currentExtra)
 		variants = append(variants, models.ProductVariant{
-			SKU:              sku,
-			Barcode:          stringValue(candidate["barcode"]),
-			NormalPriceMinor: price,
-			Status:           models.ProductStatusDraft,
+			SKU:               sku,
+			Barcode:           stringValue(candidate["barcode"]),
+			NormalPriceMinor:  price,
+			StockQuantity:     stockQuantity,
+			LowStockThreshold: lowStockThreshold,
+			Status:            models.ProductStatusDraft,
 			Options:          options,
 			Attributes:       models.JSONB(`{}`),
 			ExtraData:        extra,

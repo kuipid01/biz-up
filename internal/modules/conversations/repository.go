@@ -648,17 +648,33 @@ func publicProductFromModel(product models.Product, currency string) PublicProdu
 	available := product.Status == models.ProductStatusActive
 	price := int64(0)
 	activeVariants := 0
+	sellableVariants := 0
 	for _, variant := range product.Variants {
 		if variant.Status != models.ProductStatusActive {
 			continue
 		}
 		activeVariants++
+		inStock := variant.StockQuantity == nil || *variant.StockQuantity > 0
+		if inStock {
+			sellableVariants++
+		}
+		if !inStock {
+			continue
+		}
 		if price == 0 || variant.NormalPriceMinor < price {
 			price = variant.NormalPriceMinor
 		}
 	}
 	if len(product.Variants) > 0 && activeVariants == 0 {
 		available = false
+	}
+	if activeVariants > 0 && sellableVariants == 0 {
+		available = false
+		for _, variant := range product.Variants {
+			if variant.Status == models.ProductStatusActive && (price == 0 || variant.NormalPriceMinor < price) {
+				price = variant.NormalPriceMinor
+			}
+		}
 	}
 	return PublicProduct{
 		ID: product.ID, Title: product.Title, Description: product.Description,
