@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -194,6 +195,44 @@ func (repository *Repository) CommitRows(
 	rows []models.ProductImportRow,
 	product *models.Product,
 ) error {
+	// Collect the SKUs in this approved product group so an explicit upsert
+	// import can update matching catalogue records instead of creating
+	// duplicates.
+	skus := make([]string, 0, len(product.Variants))
+	for index := range product.Variants {
+		if sku := strings.TrimSpace(product.Variants[index].SKU); sku != "" {
+			skus = append(skus, sku)
+		}
+	}
+	var existingVariants []models.ProductVariant
+	if len(skus) > 0 {
+		if err := repository.db.WithContext(ctx).Unscoped().
+			Where("business_id = ? AND sku IN ?", businessID, skus).
+			Find(&existingVariants).Error; err != nil {
+			return fmt.Errorf("check existing import variants: %w", err)
+		}
+	}
+	existingBySKU := make(map[string]models.ProductVariant, len(existingVariants))
+	var existingProductID uuid.UUID
+	for _, variant := range existingVariants {
+		existingBySKU[variant.SKU] = variant
+		if existingProductID == uuid.Nil {
+			existingProductID = variant.ProductID
+		}
+	}
+	if len(existingVariants) == 0 {
+		return repository.commitNewImportedProduct(ctx, businessID, importID, rows, product)
+	}
+	return repository.commitUpdatedImportedProduct(ctx, businessID, importID, rows, product, existingProductID, existingBySKU)
+}
+
+func (repository *Repository) commitNewImportedProduct(
+	ctx context.Context,
+	businessID, importID uuid.UUID,
+	rows []models.ProductImportRow,
+	product *models.Product,
+) error {
+
 	return repository.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var job models.ProductImport
 		if err := tx.Where("business_id = ? AND id = ?", businessID, importID).First(&job).Error; err != nil {
@@ -290,6 +329,109 @@ func (repository *Repository) CommitRows(
 				Updates(map[string]any{
 					"status":            "committed",
 					"result_product_id": product.ID,
+					"result_variant_id": variant.ID,
+				})
+			if result.Error != nil {
+				return fmt.Errorf("link committed import row %d: %w", rows[index].RowNumber, result.Error)
+			}
+			if result.RowsAffected != 1 {
+				return apperrors.Conflict(fmt.Errorf("import row %d is no longer approved", rows[index].RowNumber))
+			}
+		}
+		return nil
+	})
+
+}
+
+
+func (repository *Repository) commitUpdatedImportedProduct(
+	ctx context.Context,
+	businessID, importID uuid.UUID,
+	rows []models.ProductImportRow,
+	product *models.Product,
+	existingProductID uuid.UUID,
+	existingBySKU map[string]models.ProductVariant,
+) error {
+	return repository.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var job models.ProductImport
+		if err := tx.Where("business_id = ? AND id = ?", businessID, importID).First(&job).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return apperrors.NotFound(fmt.Errorf("product import not found"))
+			}
+			return fmt.Errorf("load product import before commit: %w", err)
+		}
+		if job.Status != "approved" && job.Status != "committing" {
+			return apperrors.Conflict(fmt.Errorf("import must be approved before commit"))
+		}
+		product.BusinessID = businessID
+		product.ID = existingProductID
+		updates := map[string]any{
+			"title":             product.Title,
+			"description":       product.Description,
+			"attributes":        product.Attributes,
+			"extra_data":        product.ExtraData,
+			"schema_version_id": product.SchemaVersionID,
+			"category_id":       product.CategoryID,
+		}
+		if err := tx.Model(&models.Product{}).Where("business_id = ? AND id = ?", businessID, existingProductID).Updates(updates).Error; err != nil {
+			return fmt.Errorf("update imported product: %w", err)
+		}
+		if len(product.Variants) != len(rows) {
+			return fmt.Errorf("import product variant count does not match approved rows")
+		}
+		for index := range rows {
+			variant := &product.Variants[index]
+			variant.BusinessID = businessID
+			variant.ProductID = existingProductID
+			if existing, ok := existingBySKU[variant.SKU]; ok {
+				variant.ID = existing.ID
+				variantUpdates := map[string]any{
+					"barcode":            variant.Barcode,
+					"normal_price_minor": variant.NormalPriceMinor,
+					"stock_quantity":     variant.StockQuantity,
+					"low_stock_threshold": variant.LowStockThreshold,
+					"options":            variant.Options,
+					"extra_data":         variant.ExtraData,
+					"attributes":         variant.Attributes,
+					"status":             variant.Status,
+				}
+				if err := tx.Model(&models.ProductVariant{}).Where("business_id = ? AND id = ?", businessID, existing.ID).Updates(variantUpdates).Error; err != nil {
+					return fmt.Errorf("update imported variant for row %d: %w", rows[index].RowNumber, err)
+				}
+				if variant.StockQuantity != nil && (existing.StockQuantity == nil || *existing.StockQuantity != *variant.StockQuantity) {
+					previous := 0
+					if existing.StockQuantity != nil {
+						previous = *existing.StockQuantity
+					}
+					movement := models.StockMovement{
+						BusinessID: businessID, ProductID: existingProductID, VariantID: existing.ID,
+						Delta: *variant.StockQuantity - previous, QuantityAfter: *variant.StockQuantity,
+						Reason: "csv_import_update",
+					}
+					if err := tx.Create(&movement).Error; err != nil {
+						return fmt.Errorf("record imported stock movement for row %d: %w", rows[index].RowNumber, err)
+					}
+				}
+			} else {
+				if err := tx.Create(variant).Error; err != nil {
+					return fmt.Errorf("create imported variant for row %d: %w", rows[index].RowNumber, err)
+				}
+				if variant.StockQuantity != nil {
+					movement := models.StockMovement{
+						BusinessID: businessID, ProductID: existingProductID, VariantID: variant.ID,
+						Delta: *variant.StockQuantity, QuantityAfter: *variant.StockQuantity,
+						Reason: "csv_import",
+					}
+					if err := tx.Create(&movement).Error; err != nil {
+						return fmt.Errorf("record imported stock movement for row %d: %w", rows[index].RowNumber, err)
+					}
+				}
+			}
+			result := tx.Model(&models.ProductImportRow{}).
+				Where("id = ? AND import_id = ? AND business_id = ? AND status = ?", rows[index].ID, importID, businessID, "approved").
+				Updates(map[string]any{
+					"status":            "committed",
+					"result_product_id": existingProductID,
 					"result_variant_id": variant.ID,
 				})
 			if result.Error != nil {

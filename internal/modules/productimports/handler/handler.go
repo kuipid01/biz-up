@@ -51,6 +51,9 @@ type mappingRequest struct {
 	CategoryColumn    string            `json:"category_column"`
 	AttributeColumns  map[string]string `json:"attribute_columns"`
 	OptionColumns     map[string]string `json:"option_columns"`
+	Upsert            bool              `json:"upsert"`
+	UpdateExisting    bool              `json:"update_existing"`
+	Mode              string            `json:"mode"`
 }
 
 // StageCSV accepts a CSV and merchant-provided column mapping, then returns a
@@ -94,6 +97,13 @@ func (handler *Handler) StageCSV(c fiber.Ctx) error {
 	if parsed, _, parseErr := mimeParse(contentType); parseErr == nil {
 		contentType = parsed
 	}
+	upsert := request.Upsert || request.UpdateExisting
+	if !upsert {
+		switch strings.ToLower(strings.TrimSpace(request.Mode)) {
+		case "upsert", "update", "update_existing":
+			upsert = true
+		}
+	}
 	job, err := handler.imports.StageCSV(c.Context(), service.StageInput{
 		BusinessID:      businessID,
 		CreatedByUserID: userID,
@@ -114,6 +124,8 @@ func (handler *Handler) StageCSV(c fiber.Ctx) error {
 			CategoryColumn:    request.CategoryColumn,
 			AttributeColumns:  request.AttributeColumns,
 			OptionColumns:     request.OptionColumns,
+			Upsert:           upsert,
+			Mode:             request.Mode,
 		},
 	})
 	if err != nil {

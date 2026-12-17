@@ -299,12 +299,12 @@ func (repository *Repository) AttributeSchema(
 }
 
 // SchemaAttributesByVersion loads a product's exact pinned schema version
-// instead of silently switching it to a newer category schema.
+// instead of silently switching it to a newer category schema. Draft versions
+// are intentionally excluded from product validation.
 func (repository *Repository) SchemaAttributesByVersion(
 	ctx context.Context,
 	businessID, schemaVersionID uuid.UUID,
 ) ([]SchemaAttribute, error) {
-	var err error
 	var version models.BusinessSchemaVersion
 	if err := repository.db.WithContext(ctx).
 		Where("id = ? AND business_id = ? AND status IN ?", schemaVersionID, businessID, []string{"published", "retired"}).
@@ -314,54 +314,7 @@ func (repository *Repository) SchemaAttributesByVersion(
 		}
 		return nil, fmt.Errorf("find product schema version: %w", err)
 	}
-	var categoryAttributes []struct {
-		Key             string
-		ValueType       string
-		ValidationRules models.JSONB
-		Required        bool
-	}
-	err = repository.db.WithContext(ctx).Table("category_schema_attributes").
-		Select("category_attribute_definitions.key, category_attribute_definitions.value_type, category_attribute_definitions.validation_rules, category_schema_attributes.required").
-		Joins("JOIN category_attribute_definitions ON category_attribute_definitions.id = category_schema_attributes.definition_id").
-		Where("category_schema_attributes.schema_version_id = ?", version.CategorySchemaVersionID).
-		Scan(&categoryAttributes).Error
-	if err != nil {
-		return nil, fmt.Errorf("load category attribute definitions: %w", err)
-	}
-
-	attributes := make([]SchemaAttribute, 0, len(categoryAttributes))
-	for _, attribute := range categoryAttributes {
-		attributes = append(attributes, SchemaAttribute{
-			Key:             attribute.Key,
-			ValueType:       attribute.ValueType,
-			Required:        attribute.Required,
-			ValidationRules: attribute.ValidationRules,
-		})
-	}
-
-	var businessAttributes []struct {
-		Key             string
-		ValueType       string
-		ValidationRules models.JSONB
-		Required        bool
-	}
-	err = repository.db.WithContext(ctx).Table("business_schema_attributes").
-		Select("business_attribute_definitions.key, business_attribute_definitions.value_type, business_attribute_definitions.validation_rules, business_schema_attributes.required").
-		Joins("JOIN business_attribute_definitions ON business_attribute_definitions.id = business_schema_attributes.definition_id").
-		Where("business_schema_attributes.schema_version_id = ?", version.ID).
-		Scan(&businessAttributes).Error
-	if err != nil {
-		return nil, fmt.Errorf("load business attribute definitions: %w", err)
-	}
-	for _, attribute := range businessAttributes {
-		attributes = append(attributes, SchemaAttribute{
-			Key:             attribute.Key,
-			ValueType:       attribute.ValueType,
-			Required:        attribute.Required,
-			ValidationRules: attribute.ValidationRules,
-		})
-	}
-	return attributes, nil
+	return loadVersionAttributes(repository.db.WithContext(ctx), version)
 }
 
 func (repository *Repository) createBusinessSchemaVersion(
@@ -495,11 +448,11 @@ func (repository *Repository) AdjustStockBatch(
 	changes := make([]StockChange, 0, len(ids))
 	err := repository.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var rows []struct {
-			ID               uuid.UUID
-			ProductID        uuid.UUID
-			ProductTitle     string
-			SKU              string
-			StockQuantity    *int
+			ID                uuid.UUID
+			ProductID         uuid.UUID
+			ProductTitle      string
+			SKU               string
+			StockQuantity     *int
 			LowStockThreshold int
 		}
 		if err := tx.Table("product_variants AS pv").
@@ -721,11 +674,11 @@ func (repository *Repository) AdjustStock(
 	var change *StockChange
 	err := repository.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var row struct {
-			ID               uuid.UUID
-			ProductID        uuid.UUID
-			ProductTitle     string
-			SKU              string
-			StockQuantity    *int
+			ID                uuid.UUID
+			ProductID         uuid.UUID
+			ProductTitle      string
+			SKU               string
+			StockQuantity     *int
 			LowStockThreshold int
 		}
 		err := tx.Table("product_variants AS pv").
@@ -1167,9 +1120,14 @@ func (repository *Repository) UpdateProductVariant(
 }
 
 // SchemaAttribute describes one dynamic field accepted by a published schema.
+// The effective fields already include any version-specific overrides.
 type SchemaAttribute struct {
-	Key             string
-	ValueType       string
-	Required        bool
-	ValidationRules models.JSONB
+	DefinitionID    uuid.UUID    `json:"definition_id"`
+	Key             string       `json:"key"`
+	Label           string       `json:"label"`
+	ValueType       string       `json:"value_type"`
+	Unit            string       `json:"unit"`
+	Required        bool         `json:"required"`
+	ValidationRules models.JSONB `json:"validation_rules"`
+	Overrides       models.JSONB `json:"overrides,omitempty"`
 }

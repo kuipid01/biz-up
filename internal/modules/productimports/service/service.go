@@ -101,6 +101,8 @@ type Mapping struct {
 	CategoryColumn    string            `json:"category_column"`
 	AttributeColumns  map[string]string `json:"attribute_columns"`
 	OptionColumns     map[string]string `json:"option_columns"`
+	Upsert            bool              `json:"upsert"`
+	Mode              string            `json:"mode,omitempty"`
 }
 
 // StageInput contains the original CSV and the merchant's chosen source and
@@ -309,6 +311,11 @@ func (service *Service) StageCSV(ctx context.Context, input StageInput) (*models
 	}
 	for sku, rowIndexes := range skuRows {
 		if _, exists := existingSKUs[sku]; !exists {
+			continue
+		}
+		if input.Mapping.Upsert || strings.EqualFold(strings.TrimSpace(input.Mapping.Mode), "upsert") || strings.EqualFold(strings.TrimSpace(input.Mapping.Mode), "update") {
+			// Explicit upsert/update mode keeps existing-SKU rows valid so the
+			// commit step can update the matching catalogue records.
 			continue
 		}
 		for _, rowIndex := range rowIndexes {

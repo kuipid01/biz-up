@@ -45,6 +45,17 @@ type Repository interface {
 	LowStockVariants(context.Context, uuid.UUID, int, int) ([]repository.LowStockVariant, int64, error)
 	AllLowStockVariants(context.Context, int) ([]repository.LowStockVariant, error)
 	ListStockMovements(context.Context, uuid.UUID, uuid.UUID, int, int) ([]models.StockMovement, int64, error)
+	ListSchemaVersions(context.Context, uuid.UUID, uuid.UUID) ([]repository.SchemaVersion, error)
+	SchemaVersionDetail(context.Context, uuid.UUID, uuid.UUID, uuid.UUID) (*repository.SchemaVersion, error)
+	EnsureBusinessSchemaVersion(context.Context, uuid.UUID, uuid.UUID) (uuid.UUID, error)
+	CreateDraftSchemaVersion(context.Context, uuid.UUID, uuid.UUID, *uuid.UUID) (uuid.UUID, error)
+	AddDraftSchemaAttribute(context.Context, uuid.UUID, uuid.UUID, uuid.UUID, repository.SchemaAttributeInput) (repository.SchemaAttribute, error)
+	UpdateDraftSchemaAttribute(context.Context, uuid.UUID, uuid.UUID, uuid.UUID, uuid.UUID, repository.SchemaAttributeInput) (repository.SchemaAttribute, error)
+	DeleteDraftSchemaAttribute(context.Context, uuid.UUID, uuid.UUID, uuid.UUID, uuid.UUID) error
+	PublishSchemaVersion(context.Context, uuid.UUID, uuid.UUID, uuid.UUID, func([]repository.SchemaAttribute) error) error
+	RetireSchemaVersion(context.Context, uuid.UUID, uuid.UUID, uuid.UUID) error
+	ProductsForSchemaMigration(context.Context, uuid.UUID, uuid.UUID, *uuid.UUID, uuid.UUID) ([]models.Product, error)
+	CommitSchemaMigration(context.Context, uuid.UUID, uuid.UUID, uuid.UUID, uuid.UUID, []repository.SchemaMigrationChange) (int, error)
 }
 
 // EventSink writes catalogue events to the shared outbox. The workflow service
@@ -303,7 +314,7 @@ func (service *Service) CreateProduct(
 		if err := validateJSONObject(options); err != nil {
 			return nil, apperrors.Invalid(fmt.Errorf("variant options: %w", err))
 		}
-		if err := ValidateAttributes(variantAttributes, attributes); err != nil {
+		if err := ValidateVariantAttributes(variantAttributes, attributes); err != nil {
 			return nil, apperrors.Invalid(fmt.Errorf("variant %q attributes: %w", variant.SKU, err))
 		}
 		images, err := normalizeImages(variant.Images)
@@ -585,7 +596,7 @@ func (service *Service) CreateProductVariant(
 		return nil, apperrors.Invalid(fmt.Errorf("variant options: %w", err))
 	}
 	attributes := defaultObject(input.Attributes)
-	if err := ValidateAttributes(attributes, schema); err != nil {
+	if err := ValidateVariantAttributes(attributes, schema); err != nil {
 		return nil, apperrors.Invalid(fmt.Errorf("variant attributes: %w", err))
 	}
 	images, err := normalizeImages(input.Images)
@@ -994,6 +1005,34 @@ func (service *Service) DeleteProduct(
 	businessID, productID uuid.UUID,
 ) error {
 	return service.repository.DeleteProduct(ctx, businessID, productID)
+}
+
+// ValidateVariantAttributes checks that supplied variant attributes are
+// declared by the pinned schema and follow type and validation rules. Required
+// attributes apply to the product record; a variant may omit them because
+// product-level requirements are already satisfied on the parent product.
+func ValidateVariantAttributes(data models.JSONB, schema []repository.SchemaAttribute) error {
+	var values map[string]any
+	if err := decodeJSONObject(data, &values); err != nil {
+		return err
+	}
+	definitions := make(map[string]repository.SchemaAttribute, len(schema))
+	for _, definition := range schema {
+		definitions[definition.Key] = definition
+	}
+	for key, value := range values {
+		definition, exists := definitions[key]
+		if !exists {
+			return fmt.Errorf("attribute %q is not defined by the product schema", key)
+		}
+		if value == nil {
+			continue
+		}
+		if err := validateAttributeValue(value, definition); err != nil {
+			return fmt.Errorf("attribute %q: %w", key, err)
+		}
+	}
+	return nil
 }
 
 // ValidateAttributes checks required keys, rejects undeclared keys, and
