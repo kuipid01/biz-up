@@ -90,6 +90,7 @@ type Config struct {
 	OpenAIModel           string        `json:"-"`
 	OpenAIBaseURL         string        `json:"-"`
 	AIProvider            string        `json:"-"`
+	AIAnalystMaxDatasets  int           `json:"-"`
 	// Meta WhatsApp Cloud API. Phase 1 uses a Meta test number; the same
 	// settings carry over to a production number after app review.
 	MetaAppID                  string `json:"-"`
@@ -201,6 +202,10 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("WORKFLOW_WORKERS: %w", err)
 	}
+	aiAnalystMaxDatasets, err := parseIntRange(os.Getenv("AI_ANALYST_MAX_DATASETS"), 5, 1, 10)
+	if err != nil {
+		return nil, fmt.Errorf("AI_ANALYST_MAX_DATASETS: %w", err)
+	}
 	cfg := &Config{
 		AppName:                     GetEnv(os.Getenv("APP_NAME"), "MyApp"),
 		Environment:                 environment,
@@ -248,6 +253,7 @@ func Load() (*Config, error) {
 		OpenAIModel:                 GetEnv(strings.TrimSpace(os.Getenv("OPENAI_MODEL")), "gpt-4o-mini"),
 		OpenAIBaseURL:               GetEnv(strings.TrimSpace(os.Getenv("OPENAI_BASE_URL")), "https://api.openai.com/v1"),
 		AIProvider:                  strings.ToLower(strings.TrimSpace(os.Getenv("AI_PROVIDER"))),
+		AIAnalystMaxDatasets:        aiAnalystMaxDatasets,
 		MetaAppID:                   strings.TrimSpace(os.Getenv("META_APP_ID")),
 		MetaAppSecret:               strings.TrimSpace(os.Getenv("META_APP_SECRET")),
 		MetaGraphVersion:            GetEnv(strings.TrimSpace(os.Getenv("META_GRAPH_VERSION")), "v21.0"),

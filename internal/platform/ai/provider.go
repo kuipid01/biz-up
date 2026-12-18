@@ -22,6 +22,7 @@ type Image struct {
 type Request struct {
 	SystemInstruction string
 	Prompt            string
+	PromptCacheKey    string
 	// Images are attached to the user message. Adapters that cannot read
 	// images may ignore them, but must still answer the prompt.
 	Images      []Image

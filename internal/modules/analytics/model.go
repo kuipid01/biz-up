@@ -1,6 +1,7 @@
 package analytics
 
 import (
+	"encoding/json"
 	"time"
 
 	"github.com/google/uuid"
@@ -11,37 +12,37 @@ import (
 // DailySnapshot stores idempotent, business-timezone-aligned daily aggregates
 // per business and currency.
 type DailySnapshot struct {
-	ID                         uuid.UUID `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
-	BusinessID                 uuid.UUID `gorm:"type:uuid;not null" json:"business_id"`
-	MetricDate                 time.Time `gorm:"type:date;not null" json:"metric_date"`
-	Currency                   string    `gorm:"type:varchar(3);not null" json:"currency"`
-	Timezone                   string    `gorm:"type:varchar(64);not null;default:'UTC'" json:"timezone"`
-	OrdersCount                int       `gorm:"not null;default:0" json:"orders_count"`
-	PaidOrdersCount            int       `gorm:"not null;default:0" json:"paid_orders_count"`
-	PendingOrdersCount         int       `gorm:"not null;default:0" json:"pending_orders_count"`
-	CancelledOrdersCount       int       `gorm:"not null;default:0" json:"cancelled_orders_count"`
-	RefundedOrdersCount        int       `gorm:"not null;default:0" json:"refunded_orders_count"`
-	FulfilledOrdersCount       int       `gorm:"not null;default:0" json:"fulfilled_orders_count"`
-	CompletedOrdersCount       int       `gorm:"not null;default:0" json:"completed_orders_count"`
-	GrossOrderValueMinor       int64     `gorm:"not null;default:0" json:"gross_order_value_minor"`
-	PaidRevenueMinor           int64     `gorm:"not null;default:0" json:"paid_revenue_minor"`
-	RefundedAmountMinor        int64     `gorm:"not null;default:0" json:"refunded_amount_minor"`
-	DiscountMinor              int64     `gorm:"not null;default:0" json:"discount_minor"`
-	DeliveryFeeMinor           int64     `gorm:"not null;default:0" json:"delivery_fee_minor"`
-	TaxMinor                   int64     `gorm:"not null;default:0" json:"tax_minor"`
-	OutstandingMinor           int64     `gorm:"not null;default:0" json:"outstanding_minor"`
-	ItemsSoldCount             int       `gorm:"not null;default:0" json:"items_sold_count"`
-	NewCustomersCount          int       `gorm:"not null;default:0" json:"new_customers_count"`
-	ReturningCustomersCount    int       `gorm:"not null;default:0" json:"returning_customers_count"`
-	ConversationsCount         int       `gorm:"not null;default:0" json:"conversations_count"`
-	UnansweredConversations    int       `gorm:"column:unanswered_conversations_count;not null;default:0" json:"unanswered_conversations_count"`
-	ConversationOrdersCount    int       `gorm:"not null;default:0" json:"conversation_orders_count"`
-	DeliveriesCount            int       `gorm:"not null;default:0" json:"deliveries_count"`
-	DeliveredCount             int       `gorm:"not null;default:0" json:"delivered_count"`
-	FailedDeliveriesCount      int       `gorm:"not null;default:0" json:"failed_deliveries_count"`
-	AvgFulfillmentSeconds      *int      `json:"avg_fulfillment_seconds,omitempty"`
-	AvgFirstResponseSeconds    *int      `json:"avg_first_response_seconds,omitempty"`
-	ComputedAt                 time.Time `gorm:"not null;default:now()" json:"computed_at"`
+	ID                      uuid.UUID `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
+	BusinessID              uuid.UUID `gorm:"type:uuid;not null" json:"business_id"`
+	MetricDate              time.Time `gorm:"type:date;not null" json:"metric_date"`
+	Currency                string    `gorm:"type:varchar(3);not null" json:"currency"`
+	Timezone                string    `gorm:"type:varchar(64);not null;default:'UTC'" json:"timezone"`
+	OrdersCount             int       `gorm:"not null;default:0" json:"orders_count"`
+	PaidOrdersCount         int       `gorm:"not null;default:0" json:"paid_orders_count"`
+	PendingOrdersCount      int       `gorm:"not null;default:0" json:"pending_orders_count"`
+	CancelledOrdersCount    int       `gorm:"not null;default:0" json:"cancelled_orders_count"`
+	RefundedOrdersCount     int       `gorm:"not null;default:0" json:"refunded_orders_count"`
+	FulfilledOrdersCount    int       `gorm:"not null;default:0" json:"fulfilled_orders_count"`
+	CompletedOrdersCount    int       `gorm:"not null;default:0" json:"completed_orders_count"`
+	GrossOrderValueMinor    int64     `gorm:"not null;default:0" json:"gross_order_value_minor"`
+	PaidRevenueMinor        int64     `gorm:"not null;default:0" json:"paid_revenue_minor"`
+	RefundedAmountMinor     int64     `gorm:"not null;default:0" json:"refunded_amount_minor"`
+	DiscountMinor           int64     `gorm:"not null;default:0" json:"discount_minor"`
+	DeliveryFeeMinor        int64     `gorm:"not null;default:0" json:"delivery_fee_minor"`
+	TaxMinor                int64     `gorm:"not null;default:0" json:"tax_minor"`
+	OutstandingMinor        int64     `gorm:"not null;default:0" json:"outstanding_minor"`
+	ItemsSoldCount          int       `gorm:"not null;default:0" json:"items_sold_count"`
+	NewCustomersCount       int       `gorm:"not null;default:0" json:"new_customers_count"`
+	ReturningCustomersCount int       `gorm:"not null;default:0" json:"returning_customers_count"`
+	ConversationsCount      int       `gorm:"not null;default:0" json:"conversations_count"`
+	UnansweredConversations int       `gorm:"column:unanswered_conversations_count;not null;default:0" json:"unanswered_conversations_count"`
+	ConversationOrdersCount int       `gorm:"not null;default:0" json:"conversation_orders_count"`
+	DeliveriesCount         int       `gorm:"not null;default:0" json:"deliveries_count"`
+	DeliveredCount          int       `gorm:"not null;default:0" json:"delivered_count"`
+	FailedDeliveriesCount   int       `gorm:"not null;default:0" json:"failed_deliveries_count"`
+	AvgFulfillmentSeconds   *int      `json:"avg_fulfillment_seconds,omitempty"`
+	AvgFirstResponseSeconds *int      `json:"avg_first_response_seconds,omitempty"`
+	ComputedAt              time.Time `gorm:"not null;default:now()" json:"computed_at"`
 }
 
 func (DailySnapshot) TableName() string { return "analytics_daily_snapshots" }
@@ -77,19 +78,44 @@ func (Recap) TableName() string { return "analytics_recaps" }
 
 // AIQuery logs one grounded AI BI analysis question and its structured answer.
 type AIQuery struct {
-	ID           uuid.UUID    `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
-	BusinessID   uuid.UUID    `gorm:"type:uuid;not null" json:"business_id"`
-	UserID       *uuid.UUID   `gorm:"type:uuid" json:"user_id,omitempty"`
-	Question     string       `gorm:"type:text;not null" json:"question"`
-	PeriodKey    string       `gorm:"type:varchar(64);not null;default:''" json:"period_key"`
-	Currency     string       `gorm:"type:varchar(3);not null;default:'NGN'" json:"currency"`
-	ResponseJSON models.JSONB `gorm:"type:jsonb;not null;default:'{}'" json:"response"`
-	Provider     string       `gorm:"type:varchar(40);not null;default:''" json:"provider"`
-	Model        string       `gorm:"type:varchar(120);not null;default:''" json:"model"`
-	CreatedAt    time.Time    `gorm:"not null;default:now()" json:"created_at"`
+	ID            uuid.UUID    `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
+	BusinessID    uuid.UUID    `gorm:"type:uuid;not null" json:"business_id"`
+	UserID        *uuid.UUID   `gorm:"type:uuid" json:"user_id,omitempty"`
+	RequestID     *uuid.UUID   `gorm:"type:uuid" json:"request_id,omitempty"`
+	RequestHash   string       `gorm:"type:char(64);not null;default:''" json:"-"`
+	Question      string       `gorm:"type:text;not null" json:"question"`
+	PeriodKey     string       `gorm:"type:varchar(64);not null;default:''" json:"period_key"`
+	Currency      string       `gorm:"type:varchar(3);not null;default:'NGN'" json:"currency"`
+	ResponseJSON  models.JSONB `gorm:"type:jsonb;not null;default:'{}'" json:"response"`
+	Provider      string       `gorm:"type:varchar(40);not null;default:''" json:"provider"`
+	Model         string       `gorm:"type:varchar(120);not null;default:''" json:"model"`
+	Status        string       `gorm:"type:varchar(16);not null;default:'completed'" json:"status"`
+	ErrorMessage  string       `gorm:"type:text;not null;default:''" json:"error,omitempty"`
+	EventSequence int64        `gorm:"not null;default:0" json:"-"`
+	CreatedAt     time.Time    `gorm:"not null;default:now()" json:"created_at"`
+	UpdatedAt     time.Time    `gorm:"not null;default:now()" json:"updated_at"`
 }
 
 func (AIQuery) TableName() string { return "analytics_ai_queries" }
+
+type AIQueryEvent struct {
+	QueryID   uuid.UUID    `gorm:"type:uuid;primaryKey" json:"query_id"`
+	Sequence  int64        `gorm:"primaryKey" json:"sequence"`
+	EventType string       `gorm:"type:varchar(40);not null" json:"event_type"`
+	Payload   models.JSONB `gorm:"type:jsonb;not null;default:'{}'" json:"payload"`
+	Completed bool         `gorm:"not null;default:false" json:"completed"`
+	CreatedAt time.Time    `gorm:"not null;default:now()" json:"created_at"`
+}
+
+func (AIQueryEvent) TableName() string { return "analytics_ai_query_events" }
+
+type AIAnalysisStreamEvent struct {
+	RequestID string          `json:"request_id"`
+	Sequence  int64           `json:"sequence"`
+	EventType string          `json:"event_type"`
+	Payload   json.RawMessage `json:"payload"`
+	Completed bool            `json:"completed"`
+}
 
 // ── Shared Query & Meta Envelope ─────────────────────────────────────────────
 
@@ -108,19 +134,19 @@ type QueryParams struct {
 }
 
 type PeriodMeta struct {
-	Range            string   `json:"range"`
-	Granularity      string   `json:"granularity"`
-	Timezone         string   `json:"timezone"`
-	Currency         string   `json:"currency"`
+	Range               string   `json:"range"`
+	Granularity         string   `json:"granularity"`
+	Timezone            string   `json:"timezone"`
+	Currency            string   `json:"currency"`
 	AvailableCurrencies []string `json:"available_currencies"`
-	MixedCurrencies  bool     `json:"mixed_currencies"`
-	From             string   `json:"from"`
-	To               string   `json:"to"`
-	PreviousFrom     string   `json:"previous_from,omitempty"`
-	PreviousTo       string   `json:"previous_to,omitempty"`
-	Days             int      `json:"days"`
-	FreshnessAt      string   `json:"freshness_at"`
-	PremiumEnabled   bool     `json:"premium_enabled"`
+	MixedCurrencies     bool     `json:"mixed_currencies"`
+	From                string   `json:"from"`
+	To                  string   `json:"to"`
+	PreviousFrom        string   `json:"previous_from,omitempty"`
+	PreviousTo          string   `json:"previous_to,omitempty"`
+	Days                int      `json:"days"`
+	FreshnessAt         string   `json:"freshness_at"`
+	PremiumEnabled      bool     `json:"premium_enabled"`
 }
 
 type DeltaMetric struct {
@@ -140,38 +166,38 @@ type FloatDeltaMetric struct {
 }
 
 type TimeSeriesPoint struct {
-	Bucket            string `json:"bucket"` // ISO date or bucket start
-	Label             string `json:"label"`
-	GrossOrderValue   int64  `json:"gross_order_value_minor"`
-	PaidRevenue       int64  `json:"paid_revenue_minor"`
-	RefundedAmount    int64  `json:"refunded_amount_minor"`
-	NetRevenue        int64  `json:"net_revenue_minor"`
-	Orders            int64  `json:"orders_count"`
-	PaidOrders        int64  `json:"paid_orders_count"`
-	Conversations     int64  `json:"conversations_count"`
-	ConversationOrders int64 `json:"conversation_orders_count"`
-	NewCustomers      int64  `json:"new_customers_count"`
-	ReturningCustomers int64 `json:"returning_customers_count"`
+	Bucket             string `json:"bucket"` // ISO date or bucket start
+	Label              string `json:"label"`
+	GrossOrderValue    int64  `json:"gross_order_value_minor"`
+	PaidRevenue        int64  `json:"paid_revenue_minor"`
+	RefundedAmount     int64  `json:"refunded_amount_minor"`
+	NetRevenue         int64  `json:"net_revenue_minor"`
+	Orders             int64  `json:"orders_count"`
+	PaidOrders         int64  `json:"paid_orders_count"`
+	Conversations      int64  `json:"conversations_count"`
+	ConversationOrders int64  `json:"conversation_orders_count"`
+	NewCustomers       int64  `json:"new_customers_count"`
+	ReturningCustomers int64  `json:"returning_customers_count"`
 }
 
 // ── Section A: Business Overview ─────────────────────────────────────────────
 
 type OverviewResponse struct {
-	Meta                   PeriodMeta         `json:"meta"`
-	PaidRevenue            DeltaMetric        `json:"paid_revenue"`
-	NetRevenue             DeltaMetric        `json:"net_revenue"`
-	PaidOrders             DeltaMetric        `json:"paid_orders"`
-	AverageOrderValue      DeltaMetric        `json:"average_order_value"`
-	TotalCustomers         DeltaMetric        `json:"total_customers"`
-	NewCustomers           DeltaMetric        `json:"new_customers"`
-	ReturningCustomers     DeltaMetric        `json:"returning_customers"`
-	RefundedAmount         DeltaMetric        `json:"refunded_amount"`
-	OutstandingPayments    DeltaMetric        `json:"outstanding_payments"`
-	Conversations          DeltaMetric        `json:"conversations"`
-	ConversationConversion FloatDeltaMetric   `json:"conversation_conversion"`
-	PaymentSuccessRate     FloatDeltaMetric   `json:"payment_success_rate"`
-	SummaryText            string             `json:"summary_text"`
-	Trend                  []TimeSeriesPoint  `json:"trend"`
+	Meta                   PeriodMeta        `json:"meta"`
+	PaidRevenue            DeltaMetric       `json:"paid_revenue"`
+	NetRevenue             DeltaMetric       `json:"net_revenue"`
+	PaidOrders             DeltaMetric       `json:"paid_orders"`
+	AverageOrderValue      DeltaMetric       `json:"average_order_value"`
+	TotalCustomers         DeltaMetric       `json:"total_customers"`
+	NewCustomers           DeltaMetric       `json:"new_customers"`
+	ReturningCustomers     DeltaMetric       `json:"returning_customers"`
+	RefundedAmount         DeltaMetric       `json:"refunded_amount"`
+	OutstandingPayments    DeltaMetric       `json:"outstanding_payments"`
+	Conversations          DeltaMetric       `json:"conversations"`
+	ConversationConversion FloatDeltaMetric  `json:"conversation_conversion"`
+	PaymentSuccessRate     FloatDeltaMetric  `json:"payment_success_rate"`
+	SummaryText            string            `json:"summary_text"`
+	Trend                  []TimeSeriesPoint `json:"trend"`
 }
 
 // ── Section B: Revenue Intelligence ──────────────────────────────────────────
@@ -246,18 +272,18 @@ type OrdersResponse struct {
 // ── Section D: Product Intelligence ──────────────────────────────────────────
 
 type ProductPerformanceRow struct {
-	ProductID      *uuid.UUID `json:"product_id,omitempty"`
-	ProductName    string     `json:"product_name"`
-	CategoryName   string     `json:"category_name,omitempty"`
-	UnitsSold      int64      `json:"units_sold"`
-	PaidOrders     int64      `json:"paid_orders"`
-	RevenueMinor   int64      `json:"revenue_minor"`
-	AvgSellMinor   int64      `json:"avg_selling_price_minor"`
-	RefundedOrders int64      `json:"refunded_orders"`
-	RefundRatePct  float64    `json:"refund_rate_percent"`
-	RevenueSharePct float64   `json:"revenue_share_percent"`
-	StockRemaining *int       `json:"stock_remaining,omitempty"`
-	GrowthPct      *float64   `json:"growth_percent,omitempty"`
+	ProductID       *uuid.UUID `json:"product_id,omitempty"`
+	ProductName     string     `json:"product_name"`
+	CategoryName    string     `json:"category_name,omitempty"`
+	UnitsSold       int64      `json:"units_sold"`
+	PaidOrders      int64      `json:"paid_orders"`
+	RevenueMinor    int64      `json:"revenue_minor"`
+	AvgSellMinor    int64      `json:"avg_selling_price_minor"`
+	RefundedOrders  int64      `json:"refunded_orders"`
+	RefundRatePct   float64    `json:"refund_rate_percent"`
+	RevenueSharePct float64    `json:"revenue_share_percent"`
+	StockRemaining  *int       `json:"stock_remaining,omitempty"`
+	GrowthPct       *float64   `json:"growth_percent,omitempty"`
 }
 
 type VariantPerformanceRow struct {
@@ -271,12 +297,12 @@ type VariantPerformanceRow struct {
 }
 
 type ProductPairRow struct {
-	ProductAID   uuid.UUID `json:"product_a_id"`
-	ProductAName string    `json:"product_a_name"`
-	ProductBID   uuid.UUID `json:"product_b_id"`
-	ProductBName string    `json:"product_b_name"`
-	CoOrders     int64     `json:"co_orders"`
-	CombinedMinor int64    `json:"combined_revenue_minor"`
+	ProductAID    uuid.UUID `json:"product_a_id"`
+	ProductAName  string    `json:"product_a_name"`
+	ProductBID    uuid.UUID `json:"product_b_id"`
+	ProductBName  string    `json:"product_b_name"`
+	CoOrders      int64     `json:"co_orders"`
+	CombinedMinor int64     `json:"combined_revenue_minor"`
 }
 
 type ProductRecommendation struct {
@@ -289,21 +315,21 @@ type ProductRecommendation struct {
 }
 
 type ProductsResponse struct {
-	Meta                   PeriodMeta              `json:"meta"`
-	TotalUnitsSold         int64                   `json:"total_units_sold"`
-	TotalProductRevenue    int64                   `json:"total_product_revenue_minor"`
-	ActiveProductsCount    int64                   `json:"active_products_count"`
-	Top3ConcentrationPct   float64                 `json:"top3_concentration_percent"`
-	ViewsAvailable         bool                    `json:"views_available"`
-	ViewsUnavailableNote   string                  `json:"views_unavailable_note"`
-	BestSelling            []ProductPerformanceRow `json:"best_selling"`
-	WorstPerforming        []ProductPerformanceRow `json:"worst_performing"`
-	AllProducts            []ProductPerformanceRow `json:"products"`
-	ProductsTotal          int64                   `json:"products_total"`
-	Categories             []BreakdownRow          `json:"categories"`
-	Variants               []VariantPerformanceRow `json:"variants"`
-	FrequentlyBoughtTogether []ProductPairRow      `json:"frequently_bought_together"`
-	Recommendations        []ProductRecommendation `json:"recommendations"`
+	Meta                     PeriodMeta              `json:"meta"`
+	TotalUnitsSold           int64                   `json:"total_units_sold"`
+	TotalProductRevenue      int64                   `json:"total_product_revenue_minor"`
+	ActiveProductsCount      int64                   `json:"active_products_count"`
+	Top3ConcentrationPct     float64                 `json:"top3_concentration_percent"`
+	ViewsAvailable           bool                    `json:"views_available"`
+	ViewsUnavailableNote     string                  `json:"views_unavailable_note"`
+	BestSelling              []ProductPerformanceRow `json:"best_selling"`
+	WorstPerforming          []ProductPerformanceRow `json:"worst_performing"`
+	AllProducts              []ProductPerformanceRow `json:"products"`
+	ProductsTotal            int64                   `json:"products_total"`
+	Categories               []BreakdownRow          `json:"categories"`
+	Variants                 []VariantPerformanceRow `json:"variants"`
+	FrequentlyBoughtTogether []ProductPairRow        `json:"frequently_bought_together"`
+	Recommendations          []ProductRecommendation `json:"recommendations"`
 }
 
 // ── Section E: Customer Intelligence ─────────────────────────────────────────
@@ -318,18 +344,18 @@ type CustomerSegmentSummary struct {
 }
 
 type CustomerRow struct {
-	CustomerID       uuid.UUID  `json:"customer_id"`
-	Name             string     `json:"name"`
-	Phone            string     `json:"phone,omitempty"`
-	Email            string     `json:"email,omitempty"`
-	OrdersCount      int64      `json:"orders_count"`
-	PaidOrdersCount  int64      `json:"paid_orders_count"`
-	TotalSpentMinor  int64      `json:"total_spent_minor"`
-	AvgOrderMinor    int64      `json:"avg_order_minor"`
-	FirstOrderAt     *time.Time `json:"first_order_at,omitempty"`
-	LastOrderAt      *time.Time `json:"last_order_at,omitempty"`
-	DaysSinceLastOrder int      `json:"days_since_last_order"`
-	Segment          string     `json:"segment"`
+	CustomerID         uuid.UUID  `json:"customer_id"`
+	Name               string     `json:"name"`
+	Phone              string     `json:"phone,omitempty"`
+	Email              string     `json:"email,omitempty"`
+	OrdersCount        int64      `json:"orders_count"`
+	PaidOrdersCount    int64      `json:"paid_orders_count"`
+	TotalSpentMinor    int64      `json:"total_spent_minor"`
+	AvgOrderMinor      int64      `json:"avg_order_minor"`
+	FirstOrderAt       *time.Time `json:"first_order_at,omitempty"`
+	LastOrderAt        *time.Time `json:"last_order_at,omitempty"`
+	DaysSinceLastOrder int        `json:"days_since_last_order"`
+	Segment            string     `json:"segment"`
 }
 
 type CohortRow struct {
@@ -339,24 +365,24 @@ type CohortRow struct {
 }
 
 type CustomersResponse struct {
-	Meta                PeriodMeta               `json:"meta"`
-	TotalCustomers      DeltaMetric              `json:"total_customers"`
-	OrderingCustomers   DeltaMetric              `json:"ordering_customers"`
-	NewCustomers        DeltaMetric              `json:"new_customers"`
-	ReturningCustomers  DeltaMetric              `json:"returning_customers"`
-	RepeatPurchaseRate  FloatDeltaMetric         `json:"repeat_purchase_rate"`
-	AvgCustomerSpend    DeltaMetric              `json:"average_customer_spend"`
-	PurchaseFrequency   FloatDeltaMetric         `json:"purchase_frequency"`
-	CustomerLTV         DeltaMetric              `json:"customer_ltv"`
-	DormantCustomers    int64                    `json:"dormant_customers"`
-	HighValueCustomers  int64                    `json:"high_value_customers"`
-	Segments            []CustomerSegmentSummary `json:"segments"`
-	Customers           []CustomerRow            `json:"customers"`
-	CustomersTotal      int64                    `json:"customers_total"`
-	Cohorts             []CohortRow              `json:"cohorts"`
-	CohortsAvailable    bool                     `json:"cohorts_available"`
-	CohortsNote         string                   `json:"cohorts_note,omitempty"`
-	AcquisitionSeries   []TimeSeriesPoint        `json:"acquisition_series"`
+	Meta               PeriodMeta               `json:"meta"`
+	TotalCustomers     DeltaMetric              `json:"total_customers"`
+	OrderingCustomers  DeltaMetric              `json:"ordering_customers"`
+	NewCustomers       DeltaMetric              `json:"new_customers"`
+	ReturningCustomers DeltaMetric              `json:"returning_customers"`
+	RepeatPurchaseRate FloatDeltaMetric         `json:"repeat_purchase_rate"`
+	AvgCustomerSpend   DeltaMetric              `json:"average_customer_spend"`
+	PurchaseFrequency  FloatDeltaMetric         `json:"purchase_frequency"`
+	CustomerLTV        DeltaMetric              `json:"customer_ltv"`
+	DormantCustomers   int64                    `json:"dormant_customers"`
+	HighValueCustomers int64                    `json:"high_value_customers"`
+	Segments           []CustomerSegmentSummary `json:"segments"`
+	Customers          []CustomerRow            `json:"customers"`
+	CustomersTotal     int64                    `json:"customers_total"`
+	Cohorts            []CohortRow              `json:"cohorts"`
+	CohortsAvailable   bool                     `json:"cohorts_available"`
+	CohortsNote        string                   `json:"cohorts_note,omitempty"`
+	AcquisitionSeries  []TimeSeriesPoint        `json:"acquisition_series"`
 }
 
 // ── Section F: Conversations & Channel Intelligence ──────────────────────────
@@ -407,7 +433,7 @@ type OperationsResponse struct {
 	AvgFulfillmentSeconds   FloatDeltaMetric `json:"avg_fulfillment_seconds"`
 	AvgAssignToPickupSec    *int             `json:"avg_assign_to_pickup_seconds,omitempty"`
 	AvgPickupToDeliverSec   *int             `json:"avg_pickup_to_deliver_seconds,omitempty"`
-	DelayedDeliveriesCount  int64            `json:"delayed_deliveries_count"` // > 24h from creation without terminal delivery
+	DelayedDeliveriesCount  int64            `json:"delayed_deliveries_count"`  // > 24h from creation without terminal delivery
 	PaymentBottleneckOrders int64            `json:"payment_bottleneck_orders"` // pending payment > 24h, not cancelled
 	PaymentBottleneckMinor  int64            `json:"payment_bottleneck_minor"`
 	FailureReasons          []IssueBreakdown `json:"failure_reasons"`
@@ -418,25 +444,110 @@ type OperationsResponse struct {
 // ── Section H: AI Business Intelligence ──────────────────────────────────────
 
 type AIInsightItem struct {
-	Category string `json:"category"` // growth | risk | product | customer | operations
-	Title    string `json:"title"`
-	Detail   string `json:"detail"`
-	Metric   string `json:"metric,omitempty"`
+	Category    string   `json:"category"` // growth | risk | product | customer | operations
+	Title       string   `json:"title"`
+	Detail      string   `json:"detail"`
+	Metric      string   `json:"metric,omitempty"`
+	DatasetRefs []string `json:"dataset_refs,omitempty"`
+}
+
+type AIVisualSeries struct {
+	Key   string `json:"key"`
+	Label string `json:"label"`
+}
+
+type AIVisual struct {
+	Kind       string           `json:"kind"`
+	Title      string           `json:"title"`
+	DatasetRef string           `json:"dataset_ref"`
+	MetricKey  string           `json:"metric_key,omitempty"`
+	DataKey    string           `json:"data_key,omitempty"`
+	ChartType  string           `json:"chart_type,omitempty"`
+	XKey       string           `json:"x_key,omitempty"`
+	Series     []AIVisualSeries `json:"series,omitempty"`
+	Columns    []string         `json:"columns,omitempty"`
+	Format     string           `json:"format,omitempty"`
+	Currency   string           `json:"currency,omitempty"`
+}
+
+type UIPresentation struct {
+	Version string    `json:"version"`
+	Blocks  []UIBlock `json:"blocks"`
+}
+
+type UIBlockMetric struct {
+	Label      string `json:"label"`
+	DatasetRef string `json:"dataset_ref"`
+	MetricKey  string `json:"metric_key"`
+	Format     string `json:"format,omitempty"`
+}
+
+type UIBlock struct {
+	ID          string           `json:"id"`
+	Type        string           `json:"type"`
+	Title       string           `json:"title,omitempty"`
+	Content     string           `json:"content,omitempty"`
+	DatasetRef  string           `json:"dataset_ref,omitempty"`
+	DatasetRefs []string         `json:"dataset_refs,omitempty"`
+	MetricKey   string           `json:"metric_key,omitempty"`
+	DataKey     string           `json:"data_key,omitempty"`
+	Format      string           `json:"format,omitempty"`
+	ChartType   string           `json:"chart_type,omitempty"`
+	XKey        string           `json:"x_key,omitempty"`
+	Series      []AIVisualSeries `json:"series,omitempty"`
+	Columns     []string         `json:"columns,omitempty"`
+	Metrics     []UIBlockMetric  `json:"metrics,omitempty"`
+	Category    string           `json:"category,omitempty"`
+	Tone        string           `json:"tone,omitempty"`
+	Destination string           `json:"destination,omitempty"`
+	Label       string           `json:"label,omitempty"`
+	Question    string           `json:"question,omitempty"`
+	MaxItems    int              `json:"max_items,omitempty"`
+}
+
+type AIAnalysisTokenUsage struct {
+	SelectionInputTokens     int64 `json:"selection_input_tokens"`
+	SelectionOutputTokens    int64 `json:"selection_output_tokens"`
+	PresentationInputTokens  int64 `json:"presentation_input_tokens"`
+	PresentationOutputTokens int64 `json:"presentation_output_tokens"`
+	CachedInputTokens        int64 `json:"cached_input_tokens"`
+	SelectionPromptBytes     int   `json:"selection_prompt_bytes"`
+	PresentationPromptBytes  int   `json:"presentation_prompt_bytes"`
+	PresentationSummaryBytes int   `json:"presentation_summary_bytes"`
+	EstimatedCatalogueTokens int   `json:"estimated_catalogue_tokens"`
+	EstimatedSummaryTokens   int   `json:"estimated_summary_tokens"`
+}
+
+type AIDataset struct {
+	Ref         string          `json:"ref"`
+	Key         string          `json:"key"`
+	Domain      string          `json:"domain"`
+	Description string          `json:"description"`
+	Reason      string          `json:"reason"`
+	Currency    string          `json:"currency"`
+	Metrics     []string        `json:"metrics"`
+	Data        json.RawMessage `json:"data"`
 }
 
 type AIAnalysisResult struct {
-	Headline         string          `json:"headline"`
-	Summary          string          `json:"summary"`
-	ObservedFacts    []AIInsightItem `json:"observed_facts"`
-	Hypotheses       []AIInsightItem `json:"hypotheses"`
-	Recommendations  []AIInsightItem `json:"recommendations"`
-	NextPriorities   []string        `json:"next_priorities"`
-	DataLimitations  []string        `json:"data_limitations"`
-	CitedMetrics     map[string]any  `json:"cited_metrics"`
-	Grounded         bool            `json:"grounded"`
-	Provider         string          `json:"provider"`
-	Model            string          `json:"model"`
-	GeneratedAt      string          `json:"generated_at"`
+	Headline           string               `json:"headline"`
+	Summary            string               `json:"summary"`
+	ObservedFacts      []AIInsightItem      `json:"observed_facts"`
+	Hypotheses         []AIInsightItem      `json:"hypotheses"`
+	Recommendations    []AIInsightItem      `json:"recommendations"`
+	NextPriorities     []string             `json:"next_priorities"`
+	DataLimitations    []string             `json:"data_limitations"`
+	CitedMetrics       map[string]any       `json:"cited_metrics"`
+	Grounded           bool                 `json:"grounded"`
+	Provider           string               `json:"provider"`
+	Model              string               `json:"model"`
+	GeneratedAt        string               `json:"generated_at"`
+	Datasets           []AIDataset          `json:"datasets"`
+	Visuals            []AIVisual           `json:"visuals"`
+	SuggestedQuestions []string             `json:"suggested_questions"`
+	Scope              string               `json:"scope"`
+	Presentation       UIPresentation       `json:"presentation"`
+	TokenUsage         AIAnalysisTokenUsage `json:"token_usage,omitempty"`
 }
 
 // ── Business Recap (Monthly / Quarterly / Annual) ────────────────────────────
@@ -448,33 +559,33 @@ type RecapMilestone struct {
 }
 
 type RecapNarrative struct {
-	OpeningHeadline string           `json:"opening_headline"`
-	ExecutiveSummary string          `json:"executive_summary"`
-	RevenueStory    string           `json:"revenue_story"`
-	ProductStory    string           `json:"product_story"`
-	CustomerStory   string           `json:"customer_story"`
-	ChannelStory    string           `json:"channel_story"`
-	OperationsStory string           `json:"operations_story"`
-	Milestones      []RecapMilestone `json:"milestones"`
-	Challenges      []string         `json:"challenges"`
-	Opportunities   []string         `json:"opportunities"`
-	NextMonthFocus  []string         `json:"next_month_focus"`
-	ClosingLine     string           `json:"closing_line"`
+	OpeningHeadline  string           `json:"opening_headline"`
+	ExecutiveSummary string           `json:"executive_summary"`
+	RevenueStory     string           `json:"revenue_story"`
+	ProductStory     string           `json:"product_story"`
+	CustomerStory    string           `json:"customer_story"`
+	ChannelStory     string           `json:"channel_story"`
+	OperationsStory  string           `json:"operations_story"`
+	Milestones       []RecapMilestone `json:"milestones"`
+	Challenges       []string         `json:"challenges"`
+	Opportunities    []string         `json:"opportunities"`
+	NextMonthFocus   []string         `json:"next_month_focus"`
+	ClosingLine      string           `json:"closing_line"`
 }
 
 type RecapScene struct {
-	Index           int            `json:"index"`
-	Key             string         `json:"key"`
-	Title           string         `json:"title"`
-	Subtitle        string         `json:"subtitle"`
-	Kicker          string         `json:"kicker"`
-	DurationSeconds int            `json:"duration_seconds"`
-	AccentColor     string         `json:"accent_color"`
-	HeroValue       string         `json:"hero_value,omitempty"`
-	HeroDelta       string         `json:"hero_delta,omitempty"`
-	Narration       string         `json:"narration"`
-	Bullets         []string       `json:"bullets,omitempty"`
-	ChartType       string         `json:"chart_type,omitempty"` // sparkline | bars | split | list | none
+	Index           int              `json:"index"`
+	Key             string           `json:"key"`
+	Title           string           `json:"title"`
+	Subtitle        string           `json:"subtitle"`
+	Kicker          string           `json:"kicker"`
+	DurationSeconds int              `json:"duration_seconds"`
+	AccentColor     string           `json:"accent_color"`
+	HeroValue       string           `json:"hero_value,omitempty"`
+	HeroDelta       string           `json:"hero_delta,omitempty"`
+	Narration       string           `json:"narration"`
+	Bullets         []string         `json:"bullets,omitempty"`
+	ChartType       string           `json:"chart_type,omitempty"` // sparkline | bars | split | list | none
 	ChartData       []map[string]any `json:"chart_data,omitempty"`
 }
 

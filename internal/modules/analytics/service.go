@@ -32,18 +32,19 @@ type AIUsageMeter interface {
 }
 
 type Service struct {
-	repo         *Repository
-	entitlements EntitlementChecker
-	aiProvider   ai.Provider
-	aiMeter      AIUsageMeter
-	cache        *cache.Client
-	mediaStore   media.Store
-	mailer       *email.Mailer
-	publicWebURL string
-	recapDir     string
-	recapOrigin  string
-	logger       *slog.Logger
-	now          func() time.Time
+	repo          *Repository
+	entitlements  EntitlementChecker
+	aiProvider    ai.Provider
+	aiMeter       AIUsageMeter
+	cache         *cache.Client
+	maxAIDatasets int
+	mediaStore    media.Store
+	mailer        *email.Mailer
+	publicWebURL  string
+	recapDir      string
+	recapOrigin   string
+	logger        *slog.Logger
+	now           func() time.Time
 }
 
 func NewService(repo *Repository, logger *slog.Logger) *Service {
@@ -51,10 +52,11 @@ func NewService(repo *Repository, logger *slog.Logger) *Service {
 		logger = slog.Default()
 	}
 	return &Service{
-		repo:       repo,
-		aiProvider: ai.Unavailable{},
-		logger:     logger,
-		now:        func() time.Time { return time.Now().UTC() },
+		repo:          repo,
+		aiProvider:    ai.Unavailable{},
+		maxAIDatasets: defaultMaxDatasets,
+		logger:        logger,
+		now:           func() time.Time { return time.Now().UTC() },
 	}
 }
 
@@ -65,10 +67,12 @@ func (s *Service) SetAI(provider ai.Provider, meter AIUsageMeter) {
 	}
 	s.aiMeter = meter
 }
-func (s *Service) SetCache(client *cache.Client)     { s.cache = client }
-func (s *Service) SetMediaStore(store media.Store)  { s.mediaStore = store }
-func (s *Service) SetMailer(mailer *email.Mailer)   { s.mailer = mailer }
-func (s *Service) SetPublicWebURL(url string)       { s.publicWebURL = strings.TrimRight(strings.TrimSpace(url), "/") }
+func (s *Service) SetCache(client *cache.Client)   { s.cache = client }
+func (s *Service) SetMediaStore(store media.Store) { s.mediaStore = store }
+func (s *Service) SetMailer(mailer *email.Mailer)  { s.mailer = mailer }
+func (s *Service) SetPublicWebURL(url string) {
+	s.publicWebURL = strings.TrimRight(strings.TrimSpace(url), "/")
+}
 func (s *Service) SetRecapStorage(dir, origin string) {
 	s.recapDir = dir
 	s.recapOrigin = strings.TrimRight(strings.TrimSpace(origin), "/")
@@ -294,23 +298,23 @@ func (s *Service) Revenue(ctx context.Context, businessID uuid.UUID, params Quer
 	curAOV := safeDiv(curOrd.PaidRevenue, curOrd.PaidOrders)
 
 	resp := &RevenueResponse{
-		Meta:                   s.buildMeta(ctx, businessID, w, currency, currencies, premium, params.Compare),
-		GrossOrderValue:        DeltaMetric{Current: curOrd.GrossOrderValue, Measurable: true},
-		PaidRevenue:            DeltaMetric{Current: curOrd.PaidRevenue, Measurable: true},
-		Refunds:                DeltaMetric{Current: curOrd.RefundedAmount, Measurable: true},
-		Discounts:              DeltaMetric{Current: curOrd.DiscountMinor, Measurable: true},
-		DeliveryCharges:        DeltaMetric{Current: curOrd.DeliveryFeeMinor, Measurable: true},
-		Taxes:                  DeltaMetric{Current: curOrd.TaxMinor, Measurable: true},
-		NetRevenue:             DeltaMetric{Current: curNet, Measurable: true},
-		NetRevenueFormula:      "Net Revenue = Paid Revenue - Refunded Amount (gross of COGS and expenses)",
-		OutstandingPayments:    DeltaMetric{Current: curOrd.OutstandingMinor, Measurable: true},
-		AverageOrderValue:      DeltaMetric{Current: curAOV, Measurable: true},
-		ProfitAvailable:        false,
-		ProfitUnavailableNote:  "Profit and gross margin require per-product cost prices (COGS) and operating expense records, which are not yet stored in Bizup.",
-		Top3ConcentrationPct:   round2(safePercent(top3Rev, totalProdRev)),
-		ByPaymentMethod:        byMethod,
-		ByChannel:              byChannel,
-		TimeSeries:             series,
+		Meta:                  s.buildMeta(ctx, businessID, w, currency, currencies, premium, params.Compare),
+		GrossOrderValue:       DeltaMetric{Current: curOrd.GrossOrderValue, Measurable: true},
+		PaidRevenue:           DeltaMetric{Current: curOrd.PaidRevenue, Measurable: true},
+		Refunds:               DeltaMetric{Current: curOrd.RefundedAmount, Measurable: true},
+		Discounts:             DeltaMetric{Current: curOrd.DiscountMinor, Measurable: true},
+		DeliveryCharges:       DeltaMetric{Current: curOrd.DeliveryFeeMinor, Measurable: true},
+		Taxes:                 DeltaMetric{Current: curOrd.TaxMinor, Measurable: true},
+		NetRevenue:            DeltaMetric{Current: curNet, Measurable: true},
+		NetRevenueFormula:     "Net Revenue = Paid Revenue - Refunded Amount (gross of COGS and expenses)",
+		OutstandingPayments:   DeltaMetric{Current: curOrd.OutstandingMinor, Measurable: true},
+		AverageOrderValue:     DeltaMetric{Current: curAOV, Measurable: true},
+		ProfitAvailable:       false,
+		ProfitUnavailableNote: "Profit and gross margin require per-product cost prices (COGS) and operating expense records, which are not yet stored in Bizup.",
+		Top3ConcentrationPct:  round2(safePercent(top3Rev, totalProdRev)),
+		ByPaymentMethod:       byMethod,
+		ByChannel:             byChannel,
+		TimeSeries:            series,
 	}
 
 	if params.Compare {

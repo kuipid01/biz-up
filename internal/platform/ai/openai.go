@@ -71,6 +71,7 @@ type openAIRequest struct {
 	Model          string               `json:"model"`
 	Messages       []openAIMessage      `json:"messages"`
 	Temperature    float64              `json:"temperature,omitempty"`
+	PromptCacheKey string               `json:"prompt_cache_key,omitempty"`
 	ResponseFormat openAIResponseFormat `json:"response_format"`
 }
 
@@ -146,6 +147,7 @@ func (o *OpenAI) GenerateStructured(ctx context.Context, req Request) (Response,
 	}
 	payload := openAIRequest{
 		Model: o.model, Messages: messages, Temperature: req.Temperature,
+		PromptCacheKey: req.PromptCacheKey,
 		ResponseFormat: openAIResponseFormat{Type: "json_schema", JSONSchema: map[string]any{
 			"name": "structured_response", "strict": false, "schema": schema,
 		}},

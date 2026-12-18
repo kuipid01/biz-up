@@ -1,9 +1,14 @@
 package analytics
 
 import (
+	"context"
+	"encoding/json"
+	"fmt"
 	"strconv"
+	"time"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/middleware/sse"
 	"github.com/google/uuid"
 
 	apperrors "github.com/kuipid01/bizup/internal/platform/errors"
@@ -148,17 +153,141 @@ func (h *Handler) Analyze(c fiber.Ctx) error {
 	if err != nil {
 		return err
 	}
+	userID, ok := c.Locals("user_id").(uuid.UUID)
+	if !ok || userID == uuid.Nil {
+		return apperrors.Unauthenticated(nil)
+	}
 	var body struct {
 		Question string `json:"question"`
 	}
 	if err := c.Bind().JSON(&body); err != nil {
 		return apperrors.Invalid(err)
 	}
-	res, err := h.service.Analyze(c.Context(), businessID, nil, body.Question, parseQueryParams(c))
+	res, err := h.service.Analyze(c.Context(), businessID, &userID, body.Question, parseQueryParams(c))
 	if err != nil {
 		return err
 	}
 	return c.JSON(res)
+}
+
+func (h *Handler) AnalyzeStream(c fiber.Ctx) error {
+	businessID, err := parseBusinessID(c)
+	if err != nil {
+		return err
+	}
+	userID, ok := c.Locals("user_id").(uuid.UUID)
+	if !ok || userID == uuid.Nil {
+		return apperrors.Unauthenticated(nil)
+	}
+	var body struct {
+		RequestID   string `json:"request_id"`
+		Question    string `json:"question"`
+		LastEventID int64  `json:"last_event_id"`
+	}
+	if err := c.Bind().JSON(&body); err != nil {
+		return apperrors.Invalid(err)
+	}
+	requestID, err := uuid.Parse(body.RequestID)
+	if err != nil {
+		return apperrors.Invalid(fmt.Errorf("request_id must be a UUID"))
+	}
+	if body.LastEventID < 0 {
+		return apperrors.Invalid(fmt.Errorf("last_event_id cannot be negative"))
+	}
+	params := parseQueryParams(c)
+	query, created, err := h.service.BeginAIAnalysisStream(
+		c.Context(), businessID, userID, requestID, body.Question, params,
+	)
+	if err != nil {
+		return err
+	}
+	if created {
+		if _, err := h.service.AppendAIAnalysisEvent(
+			c.Context(), query.ID, requestID, "analysis.started",
+			map[string]any{"question": query.Question, "status": "started"}, false,
+		); err != nil {
+			return err
+		}
+		go h.runAIAnalysisStream(businessID, userID, requestID, query.ID, query.Question, params)
+	}
+	return sse.New(sse.Config{
+		Retry: time.Second,
+		Handler: func(_ fiber.Ctx, stream *sse.Stream) error {
+			cursor := body.LastEventID
+			ticker := time.NewTicker(250 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				pollCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				events, listErr := h.service.repo.ListAIQueryEvents(pollCtx, query.ID, cursor, 50)
+				current, queryErr := h.service.repo.AIQueryByRequest(pollCtx, businessID, userID, requestID)
+				cancel()
+				if listErr != nil {
+					return listErr
+				}
+				if queryErr != nil {
+					return queryErr
+				}
+				for _, event := range events {
+					streamEvent := AIAnalysisStreamEvent{
+						RequestID: requestID.String(), Sequence: event.Sequence,
+						EventType: event.EventType, Payload: json.RawMessage(event.Payload),
+						Completed: event.Completed,
+					}
+					if err := stream.Event(sse.Event{
+						Name: event.EventType, ID: strconv.FormatInt(event.Sequence, 10), Data: streamEvent,
+					}); err != nil {
+						return nil
+					}
+					cursor = event.Sequence
+					if event.Completed {
+						return nil
+					}
+				}
+				if current.Status == "completed" || current.Status == "failed" {
+					return nil
+				}
+				select {
+				case <-stream.Done():
+					return nil
+				case <-ticker.C:
+				}
+			}
+		},
+	})(c)
+}
+
+func (h *Handler) runAIAnalysisStream(
+	businessID, userID, requestID, queryID uuid.UUID,
+	question string,
+	params QueryParams,
+) {
+	ctx, cancel := context.WithTimeout(context.Background(), aiAnalysisWorkerTimeout)
+	defer cancel()
+	emit := func(eventType string, payload any) error {
+		_, err := h.service.AppendAIAnalysisEvent(ctx, queryID, requestID, eventType, payload, false)
+		return err
+	}
+	user := userID
+	result, err := h.service.AnalyzeWithEvents(ctx, businessID, &user, requestID, question, params, emit)
+	if err != nil {
+		h.service.log().Error("AI analyst stream failed", "business_id", businessID, "request_id", requestID, "error", err)
+		errorCtx, errorCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer errorCancel()
+		if _, appendErr := h.service.AppendAIAnalysisEvent(errorCtx, queryID, requestID, "analysis.error", map[string]string{
+			"message": "The analysis could not be completed. Please try again.",
+		}, true); appendErr != nil {
+			h.service.log().Error("AI analyst stream error could not be persisted", "request_id", requestID, "error", appendErr)
+		}
+		return
+	}
+	result.Datasets = []AIDataset{}
+	finalCtx, finalCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer finalCancel()
+	if _, err := h.service.AppendAIAnalysisEvent(finalCtx, queryID, requestID, "analysis.completed", map[string]any{
+		"response": result, "completed": true,
+	}, true); err != nil {
+		h.service.log().Error("AI analyst stream completion could not be persisted", "request_id", requestID, "error", err)
+	}
 }
 
 func (h *Handler) AIHistory(c fiber.Ctx) error {
@@ -196,8 +325,6 @@ func (h *Handler) Export(c fiber.Ctx) error {
 	c.Set("Content-Type", "text/csv")
 	return c.Send(data)
 }
-
-
 
 func (h *Handler) Definitions(c fiber.Ctx) error {
 	return c.JSON(fiber.Map{"items": MetricDefinitions()})

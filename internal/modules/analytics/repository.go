@@ -2,6 +2,8 @@ package analytics
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -9,6 +11,8 @@ import (
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
+
+	"github.com/kuipid01/bizup/internal/database/models"
 )
 
 type Repository struct {
@@ -1366,13 +1370,19 @@ func (r *Repository) UpsertDailySnapshot(ctx context.Context, snap *DailySnapsho
 }
 
 func (r *Repository) LatestSnapshotAt(ctx context.Context, businessID uuid.UUID, currency string) (*time.Time, error) {
-	var computedAt *time.Time
+	var computedAt sql.NullTime
 	err := r.db.WithContext(ctx).
 		Table("analytics_daily_snapshots").
 		Select("MAX(computed_at)").
 		Where("business_id = ? AND UPPER(currency) = UPPER(?)", businessID, currency).
 		Scan(&computedAt).Error
-	return computedAt, err
+	if err != nil {
+		return nil, err
+	}
+	if !computedAt.Valid {
+		return nil, nil
+	}
+	return &computedAt.Time, nil
 }
 
 func (r *Repository) ActiveBusinessIDs(ctx context.Context, limit int) ([]uuid.UUID, error) {
@@ -1458,13 +1468,135 @@ func (r *Repository) SaveAIQuery(ctx context.Context, row *AIQuery) error {
 	return r.db.WithContext(ctx).Create(row).Error
 }
 
+func (r *Repository) BeginAIQuery(ctx context.Context, row *AIQuery) (*AIQuery, bool, error) {
+	result := r.db.WithContext(ctx).Clauses(clause.OnConflict{
+		Columns: []clause.Column{
+			{Name: "business_id"}, {Name: "user_id"}, {Name: "request_id"},
+		},
+		DoNothing: true,
+	}).Create(row)
+	if result.Error != nil {
+		return nil, false, result.Error
+	}
+	if result.RowsAffected > 0 {
+		return row, true, nil
+	}
+	var existing AIQuery
+	err := r.db.WithContext(ctx).
+		Where("business_id = ? AND user_id = ? AND request_id = ?", row.BusinessID, row.UserID, row.RequestID).
+		Take(&existing).Error
+	return &existing, false, err
+}
+
+func (r *Repository) AIQueryByRequest(ctx context.Context, businessID, userID, requestID uuid.UUID) (*AIQuery, error) {
+	var row AIQuery
+	err := r.db.WithContext(ctx).
+		Where("business_id = ? AND user_id = ? AND request_id = ?", businessID, userID, requestID).
+		Take(&row).Error
+	if err != nil {
+		return nil, err
+	}
+	return &row, nil
+}
+
+func (r *Repository) AppendAIQueryEvent(
+	ctx context.Context,
+	queryID uuid.UUID,
+	eventType string,
+	payload models.JSONB,
+	completed bool,
+) (*AIQueryEvent, error) {
+	var event AIQueryEvent
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var sequence int64
+		if err := tx.Raw(`
+			UPDATE analytics_ai_queries
+			SET event_sequence = event_sequence + 1, updated_at = now(),
+				status = CASE
+					WHEN ? = false THEN status
+					WHEN ? = 'analysis.error' THEN 'failed'
+					ELSE 'completed'
+				END
+			WHERE id = ? AND status = 'pending'
+			RETURNING event_sequence
+		`, completed, eventType, queryID).Scan(&sequence).Error; err != nil {
+			return err
+		}
+		if sequence < 1 {
+			return fmt.Errorf("analytics AI query %s no longer exists", queryID)
+		}
+		event = AIQueryEvent{
+			QueryID: queryID, Sequence: sequence, EventType: eventType,
+			Payload: payload, Completed: completed,
+		}
+		return tx.Create(&event).Error
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &event, nil
+}
+
+func (r *Repository) ListAIQueryEvents(ctx context.Context, queryID uuid.UUID, after int64, limit int) ([]AIQueryEvent, error) {
+	if limit < 1 || limit > 100 {
+		limit = 50
+	}
+	var events []AIQueryEvent
+	err := r.db.WithContext(ctx).
+		Where("query_id = ? AND sequence > ?", queryID, after).
+		Order("sequence ASC").
+		Limit(limit).
+		Find(&events).Error
+	return events, err
+}
+
+func (r *Repository) SaveAIQueryResult(
+	ctx context.Context,
+	businessID, userID, requestID uuid.UUID,
+	periodKey, currency string,
+	result *AIAnalysisResult,
+) error {
+	encoded, err := json.Marshal(result)
+	if err != nil {
+		return fmt.Errorf("encode analytics AI query result: %w", err)
+	}
+	update := r.db.WithContext(ctx).Model(&AIQuery{}).
+		Where("business_id = ? AND user_id = ? AND request_id = ? AND status = 'pending'", businessID, userID, requestID).
+		Updates(map[string]any{
+			"response_json": models.JSONB(encoded),
+			"provider":      result.Provider,
+			"model":         result.Model,
+			"period_key":    periodKey,
+			"currency":      currency,
+		})
+	if update.Error != nil {
+		return update.Error
+	}
+	if update.RowsAffected != 1 {
+		return fmt.Errorf("analytics AI query %s was not found", requestID)
+	}
+	return nil
+}
+
+func (r *Repository) CompleteAIQuery(ctx context.Context, businessID, userID, requestID uuid.UUID) error {
+	return r.db.WithContext(ctx).Model(&AIQuery{}).
+		Where("business_id = ? AND user_id = ? AND request_id = ? AND status = 'pending'", businessID, userID, requestID).
+		Update("status", "completed").Error
+}
+
+func (r *Repository) FailAIQuery(ctx context.Context, businessID, userID, requestID uuid.UUID, message string) error {
+	return r.db.WithContext(ctx).Model(&AIQuery{}).
+		Where("business_id = ? AND user_id = ? AND request_id = ? AND status = 'pending'", businessID, userID, requestID).
+		Updates(map[string]any{"status": "failed", "error_message": message}).Error
+}
+
 func (r *Repository) ListAIQueries(ctx context.Context, businessID uuid.UUID, limit int) ([]AIQuery, error) {
 	if limit <= 0 || limit > 30 {
 		limit = 10
 	}
 	var rows []AIQuery
 	err := r.db.WithContext(ctx).
-		Where("business_id = ?", businessID).
+		Where("business_id = ? AND status = 'completed'", businessID).
 		Order("created_at DESC").
 		Limit(limit).
 		Find(&rows).Error

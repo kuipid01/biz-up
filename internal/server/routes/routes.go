@@ -16,6 +16,7 @@ import (
 
 	"github.com/kuipid01/bizup/internal/config"
 	"github.com/kuipid01/bizup/internal/database/models"
+	"github.com/kuipid01/bizup/internal/modules/analytics"
 	authhandler "github.com/kuipid01/bizup/internal/modules/auth/handler"
 	authrepository "github.com/kuipid01/bizup/internal/modules/auth/repository"
 	authservice "github.com/kuipid01/bizup/internal/modules/auth/service"
@@ -31,7 +32,6 @@ import (
 	"github.com/kuipid01/bizup/internal/modules/conversations/assistant"
 	"github.com/kuipid01/bizup/internal/modules/customers"
 	"github.com/kuipid01/bizup/internal/modules/deliveries"
-	"github.com/kuipid01/bizup/internal/modules/analytics"
 	"github.com/kuipid01/bizup/internal/modules/deliveryhub"
 	"github.com/kuipid01/bizup/internal/modules/emailstudio"
 	"github.com/kuipid01/bizup/internal/modules/integrations/whatsapp"
@@ -295,6 +295,14 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 	analyticsRepo := analytics.NewRepository(db)
 	analyticsService := analytics.NewService(analyticsRepo, nil)
 	analyticsService.SetEntitlements(billingService)
+	analyticsService.SetAI(draftProvider, billingService)
+	analyticsService.SetCache(authorizationCache)
+	if err := analyticsService.SetAIAnalystMaxDatasets(cfg.AIAnalystMaxDatasets); err != nil {
+		return fmt.Errorf("configure analytics dataset limit: %w", err)
+	}
+	if aiProviderName != "" {
+		logger.Info("AI business analyst provider configured", "provider", aiProviderName, "model", aiModelName)
+	}
 	analyticsHandler := analytics.NewHandler(analyticsService)
 	analytics.RegisterRoutes(protectedCatalogue, analyticsHandler)
 
