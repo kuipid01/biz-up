@@ -20,6 +20,7 @@ import (
 	"github.com/kuipid01/bizup/internal/modules/deliveries"
 	"github.com/kuipid01/bizup/internal/modules/deliveryhub"
 	"github.com/kuipid01/bizup/internal/modules/orders"
+	"github.com/kuipid01/bizup/internal/platform/validator"
 )
 
 // OrderGateway is the subset of orders.Service used for conversational
@@ -579,6 +580,46 @@ func (s *Service) ensureCustomerName(ctx context.Context, conv *Conversation, re
 	}, true, nil
 }
 
+// ensureCustomerEmail enforces "card checkout needs a payer email". When the
+// customer already has an email it reports blocked=false. When the request
+// carries a new valid email it saves it once and reports blocked=false.
+// Otherwise it asks for the email once, with blocked=true, and no order or
+// payment link is produced. COD and bank transfer never call this gate.
+func (s *Service) ensureCustomerEmail(ctx context.Context, conv *Conversation, req assistant.CheckoutRequest) (*assistant.CheckoutResult, bool, error) {
+	if conv == nil {
+		return nil, false, nil
+	}
+	// An existing email is never overwritten silently.
+	if conv.Customer != nil && conv.Customer.Email != nil && strings.TrimSpace(*conv.Customer.Email) != "" {
+		return nil, false, nil
+	}
+
+	candidate := strings.TrimSpace(req.CustomerEmail)
+	if candidate != "" {
+		normalized, err := validator.NormalizeEmail(candidate)
+		if err != nil {
+			return &assistant.CheckoutResult{
+				Message: "That doesn't look like a valid email address. Please provide a valid email so I can send your secure payment link.",
+			}, true, nil
+		}
+		if conv.CustomerID != nil && s.customerFinder != nil {
+			if err := s.customerFinder.SetCustomerEmail(ctx, conv.BusinessID, *conv.CustomerID, normalized); err == nil {
+				if conv.Customer != nil {
+					value := normalized
+					conv.Customer.Email = &value
+				}
+				return nil, false, nil
+			}
+			// Saving failed (for example the finder is not configured in a test):
+			// fall through and ask, rather than checking out without an email.
+		}
+	}
+
+	return &assistant.CheckoutResult{
+		Message: "I need an email address to send your secure payment link. Please provide your email address.",
+	}, true, nil
+}
+
 // realCustomerNameKnown reports whether the conversation's customer carries a
 // real person's name. The phone-as-name placeholder and the WhatsApp test
 // placeholder ("WhatsApp Lead") are not real names.
@@ -898,6 +939,17 @@ func (s *Service) checkout(ctx context.Context, req assistant.CheckoutRequest) (
 	// order (and a payable link) exists.
 	receiptEmail := ""
 	if method == checkoutMethodCard {
+		// Card checkout needs a payer email. Ask for it (and validate + save
+		// it) before any order or payment link is created, mirroring the name
+		// gate above. The draft and pending order are untouched while we wait.
+		if result, blocked, err := s.ensureCustomerEmail(ctx, conv, req); err != nil {
+			return nil, err
+		} else if blocked {
+			if result != nil {
+				result.Context = current
+			}
+			return result, nil
+		}
 		receiptEmail = s.paymentReceiptEmail(ctx, conv)
 		if receiptEmail == "" {
 			return &assistant.CheckoutResult{
@@ -973,6 +1025,12 @@ func (s *Service) checkout(ctx context.Context, req assistant.CheckoutRequest) (
 		}
 	}
 
+	// Capture the previous link and totals before the order overwrites them, so
+	// a retry of the same pending order can reuse its existing payment link.
+	previousOrderNumber := draft.OrderNumber
+	previousTotal := draft.TotalMinor
+	existingLink := strings.TrimSpace(draft.PaymentLink)
+
 	// The order owns the money. Copy its authoritative amounts back onto the
 	// draft so the next turn shows the same numbers the customer was charged.
 	draft.OrderNumber = order.OrderNumber
@@ -985,6 +1043,14 @@ func (s *Service) checkout(ctx context.Context, req assistant.CheckoutRequest) (
 	draft.PaymentLink = ""
 	draft.AwaitingReceipt = false
 
+	// Link the pending order to the conversation before any provider call or
+	// customer message. If the payment link call fails, the retry must reuse
+	// this order instead of creating a duplicate unlinked order.
+	conv.ActiveOrderID = &order.ID
+	if err := repo.SaveDraftOrder(ctx, req.BusinessID, conv.ID, encodeDraftOrder(draft), &order.ID); err != nil {
+		return nil, err
+	}
+
 	var message string
 	switch method {
 	case checkoutMethodBankTransfer:
@@ -994,29 +1060,42 @@ func (s *Service) checkout(ctx context.Context, req assistant.CheckoutRequest) (
 		if s.paymentGateway == nil {
 			return nil, fmt.Errorf("payment gateway is not configured")
 		}
-		link, err := s.paymentGateway.CreateStorePaymentLink(ctx, req.BusinessID, assistant.PaymentLinkRequest{
-			AmountMinor:   order.Total,
-			Currency:      order.Currency,
-			Reference:     order.OrderNumber,
-			Description:   "Order " + order.OrderNumber,
-			CustomerName:  req.CustomerName,
-			CustomerPhone: req.CustomerPhone,
-			CustomerEmail: receiptEmail,
-		})
-		if err != nil {
-			// Never fall back to an unverified payment destination. A human takes
-			// over and can retry or offer bank transfer.
-			return &assistant.CheckoutResult{
-				Context:        current,
-				Message:        "I couldn't create a secure payment link for this order. Let me connect you with the store owner to finish payment.",
-				Handover:       true,
-				HandoverReason: "Could not create a card payment link for order " + order.OrderNumber,
-			}, nil
+		// Reuse the stored link for the same pending order and total. A retried
+		// checkout or a double click must never create a second payment link
+		// (and a second payable transaction) for the same order.
+		link := ""
+		if existingLink != "" && previousOrderNumber == order.OrderNumber && previousTotal == order.Total {
+			link = existingLink
+		}
+		if link == "" {
+			created, err := s.paymentGateway.CreateStorePaymentLink(ctx, req.BusinessID, assistant.PaymentLinkRequest{
+				AmountMinor:   order.Total,
+				Currency:      order.Currency,
+				Reference:     order.OrderNumber,
+				Description:   "Order " + order.OrderNumber,
+				CustomerName:  req.CustomerName,
+				CustomerPhone: req.CustomerPhone,
+				CustomerEmail: receiptEmail,
+			})
+			if err != nil {
+				// Never fall back to an unverified payment destination. A human
+				// takes over; the retry reuses the linked pending order.
+				return &assistant.CheckoutResult{
+					Context:        current,
+					Message:        "I couldn't create a secure payment link for this order. Let me connect you with the store owner to finish payment.",
+					Handover:       true,
+					HandoverReason: "Could not create a card payment link for order " + order.OrderNumber,
+				}, nil
+			}
+			link = created
 		}
 		draft.PaymentLink = link
 		message = cardPaymentInstructions(order, link)
 	case checkoutMethodCOD:
 		message = cashOnDeliveryInstructions(order)
+		if err := s.confirmCODFulfillmentAfterCheckout(ctx, conv, draft, order); err != nil {
+			return nil, fmt.Errorf("create COD fulfillment: %w", err)
+		}
 	default:
 		return nil, fmt.Errorf("unsupported checkout method: %s", method)
 	}

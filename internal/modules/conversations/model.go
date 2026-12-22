@@ -36,6 +36,10 @@ const (
 	MessageTypeLink             MessageType = "LINK"
 	MessageTypeConversationLink MessageType = "CONVERSATION_LINK"
 	MessageTypeSystem           MessageType = "SYSTEM"
+	MessageTypeAudio            MessageType = "AUDIO"
+	MessageTypeVideo            MessageType = "VIDEO"
+	MessageTypeDocument         MessageType = "DOCUMENT"
+	MessageTypeSticker          MessageType = "STICKER"
 )
 
 type Conversation struct {
@@ -50,6 +54,12 @@ type Conversation struct {
 	ActiveOrderID       *uuid.UUID         `gorm:"type:uuid;index" json:"active_order_id,omitempty"`
 	LastMessageText     string             `gorm:"type:text;not null;default:''" json:"last_message_text"`
 	LastMessageAt       time.Time          `gorm:"not null;default:now()" json:"last_message_at"`
+	// RollingConversationSummary stores compact conversational context that is
+	// not already represented by structured business state. It is JSON.
+	ConversationSummary models.JSONB `gorm:"type:jsonb;not null;default:'{}'" json:"conversation_summary,omitempty"`
+	// SummarizedUpToMessageID is the watermark for incremental summarization.
+	SummarizedUpToMessageID *uuid.UUID `gorm:"type:uuid" json:"summarized_up_to_message_id,omitempty"`
+	SummarizedAt            *time.Time `gorm:"type:timestamptz" json:"summarized_at,omitempty"`
 	UnreadCount         int                `gorm:"not null;default:0" json:"unread_count"`
 	CustomerOnline      bool               `gorm:"-" json:"customer_online"`
 	CustomerLastReadAt  *time.Time         `gorm:"type:timestamptz" json:"customer_last_read_at,omitempty"`
@@ -130,6 +140,17 @@ type ConversationAuditEvent struct {
 	Action         string       `gorm:"type:varchar(64);not null" json:"action"`
 	Metadata       models.JSONB `gorm:"type:jsonb;not null;default:'{}'" json:"metadata"`
 	CreatedAt      time.Time    `gorm:"not null;default:now()" json:"created_at"`
+}
+
+// ConversationSummary is the compact rolling summary of conversational context
+// that is not already represented by structured business state. It must stay
+// small and grounded in actual messages.
+type ConversationSummary struct {
+	Preferences      []string `json:"preferences,omitempty"`
+	OpenRequests     []string `json:"open_requests,omitempty"`
+	Commitments      []string `json:"commitments,omitempty"`
+	Complaints       []string `json:"complaints,omitempty"`
+	ConversationNotes []string `json:"conversation_notes,omitempty"`
 }
 
 // Public product and business projections used by shared product cards and the

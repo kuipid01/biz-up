@@ -152,6 +152,38 @@ type Event struct {
 
 func (Event) TableName() string { return "automation_events" }
 
+type BackgroundJobStatus string
+
+const (
+	BackgroundJobPending   BackgroundJobStatus = "pending"
+	BackgroundJobRunning   BackgroundJobStatus = "running"
+	BackgroundJobCompleted BackgroundJobStatus = "completed"
+	BackgroundJobDead      BackgroundJobStatus = "dead"
+)
+
+type BackgroundJob struct {
+	ID             uuid.UUID           `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
+	BusinessID     uuid.UUID           `gorm:"type:uuid;not null;index" json:"business_id"`
+	SourceEventID  *uuid.UUID          `gorm:"type:uuid;index" json:"source_event_id,omitempty"`
+	Kind           string              `gorm:"type:varchar(100);not null;index" json:"kind"`
+	Payload        models.JSONB        `gorm:"type:jsonb;not null;default:'{}'" json:"payload"`
+	Status         BackgroundJobStatus `gorm:"type:varchar(20);not null;default:'pending';index" json:"status"`
+	IdempotencyKey string              `gorm:"type:varchar(255);not null;uniqueIndex" json:"-"`
+	Attempts       int                 `gorm:"not null;default:0" json:"attempts"`
+	MaxAttempts    int                 `gorm:"not null;default:5" json:"max_attempts"`
+	RunAfter       time.Time           `gorm:"not null;default:now()" json:"run_after"`
+	LockedAt       *time.Time          `gorm:"type:timestamptz" json:"locked_at,omitempty"`
+	LockedBy       string              `gorm:"type:varchar(255);not null;default:''" json:"locked_by,omitempty"`
+	LeaseExpiresAt *time.Time          `gorm:"type:timestamptz" json:"lease_expires_at,omitempty"`
+	LastError      string              `gorm:"type:text;not null;default:''" json:"last_error,omitempty"`
+	StartedAt      *time.Time          `gorm:"type:timestamptz" json:"started_at,omitempty"`
+	CompletedAt    *time.Time          `gorm:"type:timestamptz" json:"completed_at,omitempty"`
+	CreatedAt      time.Time           `gorm:"not null;default:now()" json:"created_at"`
+	UpdatedAt      time.Time           `gorm:"not null;default:now()" json:"updated_at"`
+}
+
+func (BackgroundJob) TableName() string { return "background_jobs" }
+
 type Execution struct {
 	ID              uuid.UUID       `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
 	BusinessID      uuid.UUID       `gorm:"type:uuid;not null;index" json:"business_id"`

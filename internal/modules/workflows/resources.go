@@ -171,7 +171,7 @@ func (s *Service) ProviderConnectionStatus(ctx context.Context, businessID uuid.
 // EmitOrderEvent is called by the orders service after a committed change.
 // The dedupe key combines the order and event type so a retry cannot create a
 // second execution for the same fact.
-func (s *Service) EmitOrderEvent(ctx context.Context, businessID uuid.UUID, eventType string, data map[string]any) {
+func (s *Service) EmitOrderEvent(ctx context.Context, businessID uuid.UUID, eventType string, data map[string]any) error {
 	key := ""
 	if order, ok := data["order"].(map[string]any); ok {
 		if id, ok := order["id"].(string); ok && id != "" {
@@ -199,7 +199,9 @@ func (s *Service) EmitOrderEvent(ctx context.Context, businessID uuid.UUID, even
 			"event", "event.emit.failed",
 			errorGroup("emit_failed", err.Error(), false),
 		)
+		return err
 	}
+	return nil
 }
 
 // canonicalOrderEventType collapses aliases for the same order fact so retries

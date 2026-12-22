@@ -21,6 +21,9 @@ func RegisterRoutes(router fiber.Router, h *Handler) {
 	g.Get("/export", h.Export)
 	g.Post("/reconcile", middleware.RateLimit(10, time.Minute), h.Reconcile)
 
+	g.Post("/ai/requests", middleware.RateLimit(20, time.Minute), h.CreateAIRequest)
+	g.Get("/ai/requests/:requestId/events", h.AIRequestEvents)
+	g.Post("/ai/requests/:requestId/cancel", middleware.RateLimit(20, time.Minute), h.CancelAIRequest)
 	g.Post("/ai/analyze/stream", middleware.RateLimit(20, time.Minute), h.AnalyzeStream)
 	g.Post("/ai/analyze", middleware.RateLimit(20, time.Minute), h.Analyze)
 	g.Get("/ai/history", h.AIHistory)

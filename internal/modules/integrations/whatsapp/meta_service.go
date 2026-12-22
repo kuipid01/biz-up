@@ -939,9 +939,20 @@ func (s *Service) handleMetaMessage(
 	text := message.Body()
 	mediaURL := ""
 	mediaType := ""
+	providerMediaID := ""
+	mimeType := ""
+	filename := ""
+	caption := ""
 	if mediaID, kind, caption, ok := message.MediaAttachment(); ok {
 		mediaType = kind
-		mediaURL = s.storeMetaMedia(ctx, connection, token, mediaID, kind)
+		providerMediaID = mediaID
+		if id, canonical, mediaMIME, mediaFilename, mediaCaption, metadataOK := message.MediaMetadata(); metadataOK {
+			providerMediaID = id
+			mediaType = canonical
+			mimeType = mediaMIME
+			filename = mediaFilename
+			caption = mediaCaption
+		}
 		switch {
 		case caption != "":
 			text = caption
@@ -957,11 +968,8 @@ func (s *Service) handleMetaMessage(
 		ProviderEventType: "message",
 		ProviderMessageID: providerMessageID,
 		SignatureValid:    true,
-		Status:            models.ChannelWebhookEventStatusProcessed,
+		Status:            models.ChannelWebhookEventStatusQueued,
 		RawPayload:        models.JSONB(raw),
-	}
-	if err := s.repository.CreateWebhookEvent(ctx, event); err != nil {
-		return fmt.Errorf("record meta webhook event: %w", err)
 	}
 
 	from := meta.NormalizePhone(message.From)
@@ -976,24 +984,40 @@ func (s *Service) handleMetaMessage(
 		ProviderMessageID: providerMessageID,
 		Status:            models.ChannelMessageDeliveryStatusDelivered,
 	}
-	_ = s.repository.CreateDelivery(ctx, delivery)
+	inserted, err := s.repository.PersistInboundRecords(ctx, event, delivery)
+	if err != nil {
+		return fmt.Errorf("persist meta inbound webhook: %w", err)
+	}
+	if !inserted {
+		return nil
+	}
 
 	inbound := &NormalizedInboundMessage{
 		ConnectionID:      connection.ID,
 		BusinessID:        connection.BusinessID,
 		ProviderMessageID: providerMessageID,
+		ProviderMediaID:   providerMediaID,
 		From:              from,
 		To:                connection.PhoneNumber,
 		Text:              text,
 		MediaType:         mediaType,
 		MediaURL:          mediaURL,
+		MIMEType:          mimeType,
+		Filename:          filename,
+		Caption:           caption,
 		Direction:         "inbound",
 		ReceivedAt:        s.now().UTC(),
 		RawPayload:        raw,
 	}
 
 	if s.inboundHook != nil {
-		_ = s.inboundHook(ctx, inbound)
+		if err := s.inboundHook(ctx, inbound); err != nil {
+			_ = s.repository.UpdateWebhookEventStatus(ctx, connection.ID, providerMessageID, models.ChannelWebhookEventStatusFailed)
+			return fmt.Errorf("process meta inbound webhook: %w", err)
+		}
+	}
+	if err := s.repository.UpdateWebhookEventStatus(ctx, connection.ID, providerMessageID, models.ChannelWebhookEventStatusProcessed); err != nil {
+		return fmt.Errorf("mark meta inbound webhook processed: %w", err)
 	}
 	return nil
 }

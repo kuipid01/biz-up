@@ -213,3 +213,48 @@ func TestAssistantAdapterKeepsAssistantStatusAndSendsWhatsApp(t *testing.T) {
 }
 
 func ctxBackground() context.Context { return context.Background() }
+
+func TestAssistantAdapterSuppressesReplyAfterHumanTakeover(t *testing.T) {
+	repo := newMockConversationRepo()
+	finder := &mockCustomerFinder{customers: make(map[string]*customers.Customer)}
+	sender := &mockWhatsAppSender{}
+	svc := NewService(repo, finder, sender)
+	svc.now = func() time.Time { return time.Date(2026, 12, 3, 16, 0, 0, 0, time.UTC) }
+
+	businessID := uuid.New()
+	connID := uuid.New()
+	custPhone := "+2348011223344"
+	inbound, err := svc.HandleInboundWhatsApp(ctxBackground(), businessID, &connID, custPhone, "help", "", "", "wamid.takeover")
+	if err != nil {
+		t.Fatalf("inbound: %v", err)
+	}
+	repo.conversations[inbound.ConversationID].Customer = finder.customers[custPhone]
+
+	_, err = svc.UpdateStatus(ctxBackground(), businessID, inbound.ConversationID, UpdateConversationStatusDTO{
+		Status:         ConversationStatusNeedsHuman,
+		HandoverReason: "merchant took over",
+	})
+	if err != nil {
+		t.Fatalf("takeover: %v", err)
+	}
+
+	store := svc.AssistantStore()
+	res, err := store.SendAssistantReply(ctxBackground(), assistant.ReplyRequest{
+		BusinessID:     businessID,
+		ConversationID: inbound.ConversationID,
+		ClientID:       "assistant:wamid.takeover",
+		Text:           "This reply must be suppressed.",
+	})
+	if err != nil {
+		t.Fatalf("SendAssistantReply after takeover: %v", err)
+	}
+	if res.MessageID != uuid.Nil {
+		t.Fatalf("suppressed reply created message %s", res.MessageID)
+	}
+	if len(sender.sent) != 0 {
+		t.Fatalf("suppressed reply dispatched %d WhatsApp messages", len(sender.sent))
+	}
+	if conv := repo.conversations[inbound.ConversationID]; conv.Status != ConversationStatusNeedsHuman {
+		t.Fatalf("takeover status changed to %q", conv.Status)
+	}
+}

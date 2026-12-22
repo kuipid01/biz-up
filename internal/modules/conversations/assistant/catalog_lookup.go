@@ -8,6 +8,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/kuipid01/bizup/internal/platform/ai"
 	"github.com/kuipid01/bizup/internal/platform/observability"
 )
 
@@ -37,13 +38,15 @@ func (s *Sink) generateDecisionWithLookup(
 	orderCtx *OrderContext,
 	latestText string,
 	mediaType string,
+	audio []ai.Audio,
+	images []ai.Image,
 ) (assistantDecision, []StoreProduct, error) {
 	var lookupNote string
 	searched := make(map[string]bool)
 	// capped marks the round after the last allowed look-up, where the model
 	// must answer with what it already has.
 	for round := 0; round <= maxCatalogueLookups; round++ {
-		decision, err := s.generateDecision(ctx, log, business, conv, history, products, orderCtx, latestText, mediaType, lookupNote)
+		decision, err := s.generateDecision(ctx, log, business, conv, history, products, orderCtx, latestText, mediaType, audio, images, lookupNote)
 		if err != nil {
 			return assistantDecision{}, products, err
 		}
@@ -64,7 +67,7 @@ func (s *Sink) generateDecisionWithLookup(
 		if round >= maxCatalogueLookups || searched[key] {
 			// No more searches this turn. One final call with the tool disabled
 			// in words keeps the answer honest.
-			decision, err = s.generateDecision(ctx, log, business, conv, history, products, orderCtx, latestText, mediaType,
+			decision, err = s.generateDecision(ctx, log, business, conv, history, products, orderCtx, latestText, mediaType, audio, images,
 				lookupNote+"\nThe look-up limit is reached. Do not use catalog_search again. Answer with the products above or ask a short clarifying question.")
 			if err != nil {
 				return assistantDecision{}, products, err

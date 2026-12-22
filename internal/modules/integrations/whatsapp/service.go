@@ -53,6 +53,8 @@ type Repository interface {
 	UpdateCredential(ctx context.Context, credential *models.ChannelCredential) error
 	GetCredential(ctx context.Context, connectionID uuid.UUID, credentialType models.ChannelCredentialType) (*models.ChannelCredential, error)
 	CreateWebhookEvent(ctx context.Context, event *models.ChannelWebhookEvent) error
+	PersistInboundRecords(ctx context.Context, event *models.ChannelWebhookEvent, delivery *models.ChannelMessageDelivery) (bool, error)
+	UpdateWebhookEventStatus(ctx context.Context, connectionID uuid.UUID, providerMessageID string, status models.ChannelWebhookEventStatus) error
 	CreateDelivery(ctx context.Context, delivery *models.ChannelMessageDelivery) error
 	UpdateDeliveryStatusByProviderID(ctx context.Context, connectionID uuid.UUID, providerMessageID string, status models.ChannelMessageDeliveryStatus, lastError string) error
 	DeliveryByProviderID(ctx context.Context, connectionID uuid.UUID, providerMessageID string) (*models.ChannelMessageDelivery, error)
@@ -295,6 +297,94 @@ func (s *Service) ConnectTwilio(ctx context.Context, req ConnectTwilioRequest) (
 		IsSandbox:    req.IsSandbox,
 		SetupGuide:   setupGuide,
 	}, nil
+}
+
+// ResolveInboundMedia downloads provider media asynchronously, validates its
+// MIME and size, and permanently stores it through the existing media store.
+// It returns the stable storage URL and actual MIME type for the assistant.
+func (s *Service) ResolveInboundMedia(ctx context.Context, connectionID uuid.UUID, providerMediaID, mediaKind, mediaURL, declaredMIME string) (string, string, error) {
+	if s.mediaStore == nil {
+		return "", "", fmt.Errorf("media storage is not configured")
+	}
+	connection, err := s.repository.ByID(ctx, connectionID)
+	if err != nil || connection == nil {
+		return "", "", fmt.Errorf("load media connection")
+	}
+	var data []byte
+	var mime = strings.TrimSpace(declaredMIME)
+	if connection.Provider == ProviderMetaCloud {
+		token := s.metaAccessToken(ctx, connection)
+		if token == "" {
+			return "", "", fmt.Errorf("Meta media credentials are not configured")
+		}
+		info, err := s.metaClient.MediaInfo(ctx, providerMediaID, token)
+		if err != nil || info == nil {
+			return "", "", fmt.Errorf("resolve Meta media: %w", err)
+		}
+		data, mime, err = s.metaClient.DownloadMedia(ctx, info.URL, token)
+		if err != nil {
+			return "", "", err
+		}
+		if strings.TrimSpace(mime) == "" {
+			mime = strings.TrimSpace(info.MimeType)
+		}
+	} else if connection.Provider == ProviderTwilio || connection.Provider == ProviderBizUpManaged {
+		accountSID := connection.BusinessAccountID
+		authToken := ""
+		if connection.Provider == ProviderBizUpManaged {
+			authToken = s.managedTwilioAuthToken
+		} else {
+			cred, err := s.repository.GetCredential(ctx, connection.ID, models.ChannelCredentialTypeAPIKey)
+			if err != nil || cred == nil {
+				return "", "", fmt.Errorf("Twilio media credentials are not configured")
+			}
+			authToken, err = s.decryptCredential(cred.ValueEncrypted)
+			if err != nil {
+				return "", "", fmt.Errorf("decrypt Twilio media credentials")
+			}
+		}
+		data, mime, err = s.twilioClient.DownloadMedia(ctx, accountSID, authToken, mediaURL)
+		if err != nil {
+			return "", "", err
+		}
+	} else {
+		return "", "", fmt.Errorf("unsupported media provider")
+	}
+	if len(data) == 0 {
+		return "", "", fmt.Errorf("media download is empty")
+	}
+	if len(data) > 25<<20 {
+		return "", "", fmt.Errorf("media exceeds 25 MB limit")
+	}
+	canonical := canonicalMediaKind(mime)
+	if canonical == "" {
+		canonical = canonicalMediaKind(mediaKind)
+	}
+	if canonical == "video" || canonical == "document" || canonical == "sticker" {
+		kind := media.Document
+		if canonical == "video" {
+			kind = media.Video
+		} else if canonical == "sticker" {
+			kind = media.Sticker
+		}
+		publicURL, err := s.mediaStore.Upload(ctx, connection.BusinessID, kind, data, mime, mediaExtension(mime))
+		if err != nil {
+			return "", "", err
+		}
+		return publicURL, mime, nil
+	}
+	if canonical != "audio" && canonical != "image" {
+		return "", "", fmt.Errorf("unsupported media type %q", canonical)
+	}
+	kind := media.Image
+	if canonical == "audio" {
+		kind = media.Audio
+	}
+	publicURL, err := s.mediaStore.Upload(ctx, connection.BusinessID, kind, data, mime, mediaExtension(mime))
+	if err != nil {
+		return "", "", err
+	}
+	return publicURL, mime, nil
 }
 
 // GetTwilioStatus returns the current business Twilio WhatsApp connection status.
@@ -562,6 +652,34 @@ func (s *Service) SendMessage(ctx context.Context, req SendMessageRequest) (*mod
 	return delivery, nil
 }
 
+// canonicalMediaKind maps MIME types and provider labels into canonical message
+// kinds. Unknown types remain unsupported instead of being mislabelled.
+func canonicalMediaKind(value string) string {
+	mime := strings.ToLower(strings.TrimSpace(strings.Split(value, ";")[0]))
+	switch {
+	case strings.HasPrefix(mime, "image/"):
+		if strings.Contains(mime, "sticker") {
+			return "sticker"
+		}
+		return "image"
+	case strings.HasPrefix(mime, "audio/"), strings.HasPrefix(mime, "voice/"):
+		return "audio"
+	case strings.HasPrefix(mime, "video/"):
+		return "video"
+	case mime == "application/pdf",
+		strings.HasPrefix(mime, "application/msword"),
+		strings.HasPrefix(mime, "application/vnd."),
+		strings.HasPrefix(mime, "text/"):
+		return "document"
+	default:
+		switch strings.ToLower(strings.TrimSpace(value)) {
+		case "image", "audio", "video", "document", "sticker":
+			return strings.ToLower(strings.TrimSpace(value))
+		}
+		return ""
+	}
+}
+
 // ProcessTwilioWebhook verifies and processes an incoming Twilio WhatsApp message.
 func (s *Service) ProcessTwilioWebhook(
 	ctx context.Context,
@@ -602,24 +720,30 @@ func (s *Service) ProcessTwilioWebhook(
 		return nil, apperrors.NotFound(fmt.Errorf("connection not found"))
 	}
 
-	// Validate Twilio signature
-	if signature != "" {
-		secret := ""
-		if connection.Provider == ProviderBizUpManaged {
-			secret = s.managedTwilioAuthToken
-		} else {
-			cred, err := s.repository.GetCredential(ctx, connection.ID, models.ChannelCredentialTypeAPIKey)
-			if err == nil && cred != nil {
-				if dec, decErr := s.decryptCredential(cred.ValueEncrypted); decErr == nil {
-					secret = dec
-				}
-			}
+	// Twilio webhooks always fail closed. Missing signatures or unconfigured
+	// credentials must never be accepted.
+	secret := ""
+	if connection.Provider == ProviderBizUpManaged {
+		secret = strings.TrimSpace(s.managedTwilioAuthToken)
+	} else {
+		cred, err := s.repository.GetCredential(ctx, connection.ID, models.ChannelCredentialTypeAPIKey)
+		if err != nil {
+			return nil, apperrors.Unavailable(fmt.Errorf("load Twilio webhook credentials: %w", err))
 		}
-		if secret != "" {
-			if !twilio.ValidateSignature(fullURL, formData, signature, secret) {
-				return nil, apperrors.Invalid(fmt.Errorf("invalid twilio webhook signature"))
-			}
+		if cred == nil {
+			return nil, apperrors.Forbidden(fmt.Errorf("Twilio webhook secret is not configured"))
 		}
+		dec, decErr := s.decryptCredential(cred.ValueEncrypted)
+		if decErr != nil {
+			return nil, apperrors.Forbidden(fmt.Errorf("Twilio webhook secret could not be decrypted"))
+		}
+		secret = strings.TrimSpace(dec)
+	}
+	if secret == "" {
+		return nil, apperrors.Forbidden(fmt.Errorf("Twilio webhook secret is not configured"))
+	}
+	if strings.TrimSpace(signature) == "" || !twilio.ValidateSignature(fullURL, formData, signature, secret) {
+		return nil, apperrors.Invalid(fmt.Errorf("invalid twilio webhook signature"))
 	}
 
 	providerMessageID := formData["MessageSid"]
@@ -643,11 +767,8 @@ func (s *Service) ProcessTwilioWebhook(
 		ProviderEventType: "incoming_message",
 		ProviderMessageID: providerMessageID,
 		SignatureValid:    true,
-		Status:            models.ChannelWebhookEventStatusProcessed,
+		Status:            models.ChannelWebhookEventStatusQueued,
 		RawPayload:        models.JSONB(rawPayload),
-	}
-	if err := s.repository.CreateWebhookEvent(ctx, event); err != nil {
-		return nil, fmt.Errorf("record webhook event: %w", err)
 	}
 
 	fromNum := twilio.CleanWhatsAppNumber(formData["From"])
@@ -655,6 +776,7 @@ func (s *Service) ProcessTwilioWebhook(
 	text := formData["Body"]
 	mediaURL := formData["MediaUrl0"]
 	mediaType := formData["MediaContentType0"]
+	canonicalMediaType := canonicalMediaKind(mediaType)
 
 	delivery := &models.ChannelMessageDelivery{
 		ConnectionID:      connection.ID,
@@ -663,11 +785,17 @@ func (s *Service) ProcessTwilioWebhook(
 		Recipient:         toNum,
 		Text:              text,
 		MediaURL:          mediaURL,
-		MediaType:         mediaType,
+		MediaType:         canonicalMediaType,
 		ProviderMessageID: providerMessageID,
 		Status:            models.ChannelMessageDeliveryStatusDelivered,
 	}
-	_ = s.repository.CreateDelivery(ctx, delivery)
+	inserted, err := s.repository.PersistInboundRecords(ctx, event, delivery)
+	if err != nil {
+		return nil, fmt.Errorf("persist inbound webhook: %w", err)
+	}
+	if !inserted {
+		return nil, nil
+	}
 
 	inboundMsg := &NormalizedInboundMessage{
 		ConnectionID:      connection.ID,
@@ -676,15 +804,23 @@ func (s *Service) ProcessTwilioWebhook(
 		From:              fromNum,
 		To:                toNum,
 		Text:              text,
-		MediaType:         mediaType,
+		ProviderMediaID:   mediaURL,
+		MediaType:         canonicalMediaType,
 		MediaURL:          mediaURL,
+		MIMEType:          mediaType,
 		Direction:         "inbound",
 		ReceivedAt:        s.now().UTC(),
 		RawPayload:        rawPayload,
 	}
 
 	if s.inboundHook != nil {
-		_ = s.inboundHook(ctx, inboundMsg)
+		if err := s.inboundHook(ctx, inboundMsg); err != nil {
+			_ = s.repository.UpdateWebhookEventStatus(ctx, connection.ID, providerMessageID, models.ChannelWebhookEventStatusFailed)
+			return nil, fmt.Errorf("process inbound webhook: %w", err)
+		}
+	}
+	if err := s.repository.UpdateWebhookEventStatus(ctx, connection.ID, providerMessageID, models.ChannelWebhookEventStatusProcessed); err != nil {
+		return nil, fmt.Errorf("mark inbound webhook processed: %w", err)
 	}
 
 	return inboundMsg, nil
@@ -847,6 +983,38 @@ func (r *GormRepository) GetCredential(ctx context.Context, connectionID uuid.UU
 func (r *GormRepository) CreateWebhookEvent(ctx context.Context, event *models.ChannelWebhookEvent) error {
 	if err := r.db.WithContext(ctx).Create(event).Error; err != nil {
 		return fmt.Errorf("create webhook event: %w", err)
+	}
+	return nil
+}
+
+func (r *GormRepository) PersistInboundRecords(ctx context.Context, event *models.ChannelWebhookEvent, delivery *models.ChannelMessageDelivery) (bool, error) {
+	inserted := false
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		result := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(event)
+		if result.Error != nil {
+			return fmt.Errorf("create inbound webhook event: %w", result.Error)
+		}
+		if result.RowsAffected == 0 {
+			return nil
+		}
+		inserted = true
+		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(delivery).Error; err != nil {
+			return fmt.Errorf("create inbound delivery: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return inserted, nil
+}
+
+func (r *GormRepository) UpdateWebhookEventStatus(ctx context.Context, connectionID uuid.UUID, providerMessageID string, status models.ChannelWebhookEventStatus) error {
+	result := r.db.WithContext(ctx).Model(&models.ChannelWebhookEvent{}).
+		Where("connection_id = ? AND provider_message_id = ?", connectionID, providerMessageID).
+		Updates(map[string]any{"status": status, "updated_at": time.Now().UTC()})
+	if result.Error != nil {
+		return fmt.Errorf("update webhook event status: %w", result.Error)
 	}
 	return nil
 }

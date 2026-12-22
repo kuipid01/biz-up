@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"math"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -45,6 +46,8 @@ type Service struct {
 	recapOrigin   string
 	logger        *slog.Logger
 	now           func() time.Time
+	cancelMu      sync.Mutex
+	cancelFuncs   map[uuid.UUID]context.CancelFunc
 }
 
 func NewService(repo *Repository, logger *slog.Logger) *Service {
@@ -57,6 +60,7 @@ func NewService(repo *Repository, logger *slog.Logger) *Service {
 		maxAIDatasets: defaultMaxDatasets,
 		logger:        logger,
 		now:           func() time.Time { return time.Now().UTC() },
+		cancelFuncs:   make(map[uuid.UUID]context.CancelFunc),
 	}
 }
 

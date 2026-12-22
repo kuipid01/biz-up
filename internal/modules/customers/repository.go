@@ -15,6 +15,8 @@ import (
 	"gorm.io/gorm/clause"
 
 	"github.com/kuipid01/bizup/internal/database/models"
+	"github.com/kuipid01/bizup/internal/platform/dbtx"
+	"github.com/kuipid01/bizup/internal/platform/validator"
 )
 
 type Repository struct {
@@ -33,7 +35,11 @@ func (r *Repository) CreateCustomer(ctx context.Context, customer *Customer) err
 	if customer.ID == uuid.Nil {
 		customer.ID = uuid.New()
 	}
-	if err := r.db.WithContext(ctx).Create(customer).Error; err != nil {
+	db := dbtx.DB(ctx, r.db)
+	if db == nil {
+		return fmt.Errorf("customer database is not configured")
+	}
+	if err := db.Create(customer).Error; err != nil {
 		if errors.Is(err, gorm.ErrDuplicatedKey) {
 			return fmt.Errorf("customer already exists: %w", err)
 		}
@@ -78,7 +84,8 @@ func (r *Repository) ListCustomers(ctx context.Context, businessID uuid.UUID, li
 
 func (r *Repository) GetCustomerByID(ctx context.Context, businessID, customerID uuid.UUID) (*Customer, error) {
 	var customer Customer
-	err := r.db.WithContext(ctx).
+	db := dbtx.DB(ctx, r.db)
+	err := db.
 		Where("id = ? AND business_id = ?", customerID, businessID).
 		First(&customer).Error
 	if err != nil {
@@ -345,7 +352,8 @@ func escapeLike(value string) string {
 
 func (r *Repository) FindIdentity(ctx context.Context, businessID uuid.UUID, provider, identifier string) (*CustomerIdentity, error) {
 	var identity CustomerIdentity
-	err := r.db.WithContext(ctx).
+	db := dbtx.DB(ctx, r.db)
+	err := db.
 		Where("business_id = ? AND provider = ? AND identifier = ?", businessID, provider, identifier).
 		First(&identity).Error
 	if err != nil {
@@ -371,16 +379,19 @@ func (r *Repository) FindOrCreateByPhone(ctx context.Context, businessID uuid.UU
 
 	// 2. Check if customer exists by phone directly in customers table
 	var customer Customer
-	err = r.db.WithContext(ctx).
+	db := dbtx.DB(ctx, r.db)
+	err = db.
 		Where("business_id = ? AND phone = ?", businessID, phone).
 		First(&customer).Error
 	if err == nil && customer.ID != uuid.Nil {
-		_ = r.CreateIdentity(ctx, &CustomerIdentity{
+		if err := r.CreateIdentity(ctx, &CustomerIdentity{
 			BusinessID: businessID,
 			CustomerID: customer.ID,
 			Provider:   "whatsapp",
 			Identifier: phone,
-		})
+		}); err != nil {
+			return nil, err
+		}
 		return &customer, nil
 	}
 
@@ -397,12 +408,14 @@ func (r *Repository) FindOrCreateByPhone(ctx context.Context, businessID uuid.UU
 		return nil, fmt.Errorf("create customer by phone: %w", err)
 	}
 
-	_ = r.CreateIdentity(ctx, &CustomerIdentity{
+	if err := r.CreateIdentity(ctx, &CustomerIdentity{
 		BusinessID: businessID,
 		CustomerID: newCust.ID,
 		Provider:   "whatsapp",
 		Identifier: phone,
-	})
+	}); err != nil {
+		return nil, err
+	}
 
 	return &newCust, nil
 }
@@ -411,7 +424,8 @@ func (r *Repository) CreateIdentity(ctx context.Context, identity *CustomerIdent
 	if identity.ID == uuid.Nil {
 		identity.ID = uuid.New()
 	}
-	return r.db.WithContext(ctx).Clauses(clause.OnConflict{DoNothing: true}).Create(identity).Error
+	db := dbtx.DB(ctx, r.db)
+	return db.Clauses(clause.OnConflict{DoNothing: true}).Create(identity).Error
 }
 
 // SetCustomerName stores a collected real name on a customer record, split
@@ -423,6 +437,35 @@ func (r *Repository) SetCustomerName(ctx context.Context, businessID, customerID
 		return fmt.Errorf("customer name is required")
 	}
 	return r.UpdateCustomerName(ctx, businessID, customerID, first, last)
+}
+
+// SetCustomerEmail stores a collected email on a customer record. It
+// normalizes the address first and reports ErrRecordNotFound when the
+// customer does not belong to the business.
+func (r *Repository) SetCustomerEmail(ctx context.Context, businessID, customerID uuid.UUID, email string) error {
+	normalized, err := validator.NormalizeEmail(email)
+	if err != nil {
+		return err
+	}
+	return r.UpdateCustomerEmail(ctx, businessID, customerID, normalized)
+}
+
+// UpdateCustomerEmail replaces a customer's email with a collected, validated
+// address. It only writes the email column, so it cannot clobber other
+// fields, and reports ErrRecordNotFound when the customer does not belong
+// to the business.
+func (r *Repository) UpdateCustomerEmail(ctx context.Context, businessID, customerID uuid.UUID, email string) error {
+	result := r.db.WithContext(ctx).
+		Model(&Customer{}).
+		Where("id = ? AND business_id = ?", customerID, businessID).
+		Updates(map[string]any{"email": email})
+	if result.Error != nil {
+		return fmt.Errorf("update customer email: %w", result.Error)
+	}
+	if result.RowsAffected == 0 {
+		return gorm.ErrRecordNotFound
+	}
+	return nil
 }
 
 // UpdateCustomerName replaces a customer's name with a collected real name.

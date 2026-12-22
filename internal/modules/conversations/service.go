@@ -2,10 +2,14 @@ package conversations
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/kuipid01/bizup/internal/modules/conversations/assistant"
 
 	"github.com/google/uuid"
 	"gorm.io/gorm"
@@ -14,6 +18,7 @@ import (
 	"github.com/kuipid01/bizup/internal/modules/customers"
 	"github.com/kuipid01/bizup/internal/modules/deliveryhub"
 	"github.com/kuipid01/bizup/internal/modules/integrations/whatsapp"
+	"github.com/kuipid01/bizup/internal/platform/dbtx"
 	apperrors "github.com/kuipid01/bizup/internal/platform/errors"
 )
 
@@ -60,6 +65,9 @@ type CustomerFinder interface {
 	// SetCustomerName stores a collected real name on the customer record.
 	// It is implemented by customers.Repository.
 	SetCustomerName(ctx context.Context, businessID, customerID uuid.UUID, fullName string) error
+	// SetCustomerEmail stores a collected email on the customer record.
+	// It is implemented by customers.Repository.
+	SetCustomerEmail(ctx context.Context, businessID, customerID uuid.UUID, email string) error
 }
 
 // CustomerAddressGateway is the customer-address surface used by conversational
@@ -116,6 +124,9 @@ type Service struct {
 	templateDeliveryUpdate  string
 	templatePaymentReminder string
 	templateAbandonedCart   string
+	conversationSummarizer ConversationSummarizer
+	summaryLocks          map[uuid.UUID]*sync.Mutex
+	summaryLocksMu        sync.Mutex
 }
 
 // SetEventSink enables conversation lifecycle events. Call it once at startup.
@@ -136,6 +147,187 @@ func (s *Service) SetWhatsAppTemplates(orderConfirmed, deliveryUpdate, paymentRe
 	s.templateDeliveryUpdate = strings.TrimSpace(deliveryUpdate)
 	s.templatePaymentReminder = strings.TrimSpace(paymentReminder)
 	s.templateAbandonedCart = strings.TrimSpace(abandonedCart)
+}
+
+// WhatsAppWindowOpen reports whether the customer's 24-hour service window is
+// still open for the given conversation.
+func (s *Service) WhatsAppWindowOpen(conv *Conversation) bool {
+	return s.IsWhatsAppWindowOpen(conv)
+}
+
+// IsWhatsAppWindowOpen reports whether the customer's 24-hour service window
+// is still open for the given conversation.
+func (s *Service) IsWhatsAppWindowOpen(conv *Conversation) bool {
+	if conv == nil {
+		return true
+	}
+	now := time.Now().UTC()
+	if s != nil && s.now != nil {
+		now = s.now().UTC()
+	}
+	return isWhatsAppWindowOpen(conv.LastMessageAt, now)
+}
+
+// ConversationSummarizer produces an updated rolling summary from the previous
+// summary and newly added messages. It is optional; when nil, summarization
+// is skipped.
+type ConversationSummarizer interface {
+	Summarize(ctx context.Context, previous assistant.ConversationSummary, newMessages []ConversationMessage) (assistant.ConversationSummary, error)
+}
+
+// SetConversationSummarizer wires the optional summarizer used by rolling
+// memory updates.
+func (s *Service) SetConversationSummarizer(summarizer ConversationSummarizer) {
+	if s == nil {
+		return
+	}
+	s.conversationSummarizer = summarizer
+}
+
+// SaveConversationSummary persists a rolling summary and its watermark.
+func (s *Service) SaveConversationSummary(ctx context.Context, businessID, conversationID uuid.UUID, summary assistant.ConversationSummary, watermark *uuid.UUID) error {
+	conv, err := s.repo.GetConversationByID(ctx, businessID, conversationID)
+	if err != nil || conv == nil {
+		return err
+	}
+	raw, err := json.Marshal(summary)
+	if err != nil {
+		return err
+	}
+	conv.ConversationSummary = models.JSONB(raw)
+	conv.SummarizedUpToMessageID = watermark
+	now := s.now().UTC()
+	conv.SummarizedAt = &now
+	return s.repo.UpdateConversation(ctx, conv)
+}
+
+// SummarizeConversation incrementally updates the rolling summary using the
+// configured summarizer. It only summarizes when enough new messages have
+// fallen outside the recent window. Failures preserve the previous summary.
+const summaryMessageThreshold = 8
+
+// pendingMessagesForSummary returns messages newer than the saved watermark.
+// When the watermark exists, it asks the repository for messages after that
+// watermark directly, so a watermark older than the recent-message window is
+// still summarized instead of being lost.
+func (s *Service) pendingMessagesForSummary(ctx context.Context, conv *Conversation) ([]ConversationMessage, error) {
+	if conv == nil {
+		return nil, nil
+	}
+	if conv.SummarizedUpToMessageID != nil {
+		if lister, ok := s.repo.(interface {
+			ListMessagesAfter(ctx context.Context, conversationID, afterMessageID uuid.UUID, limit int) ([]ConversationMessage, error)
+		}); ok {
+			msgs, err := lister.ListMessagesAfter(ctx, conv.ID, *conv.SummarizedUpToMessageID, 500)
+			if err == nil {
+				return msgs, nil
+			}
+		}
+	}
+	rows, err := s.repo.ListMessagesBefore(ctx, conv.ID, nil, 100)
+	if err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 {
+		return nil, nil
+	}
+	if conv.SummarizedUpToMessageID == nil {
+		return rows, nil
+	}
+	for i, row := range rows {
+		if row.ID == *conv.SummarizedUpToMessageID {
+			return rows[i+1:], nil
+		}
+	}
+	return rows, nil
+}
+
+// SummaryDue reports whether the conversation has at least the threshold number
+// of new messages since its last summary. Callers use it to schedule a summary
+// job only when work is actually due.
+func (s *Service) SummaryDue(ctx context.Context, businessID, conversationID uuid.UUID) bool {
+	if s == nil || s.conversationSummarizer == nil {
+		return false
+	}
+	conv, err := s.repo.GetConversationByID(ctx, businessID, conversationID)
+	if err != nil || conv == nil {
+		return false
+	}
+	if counter, ok := s.repo.(interface {
+		CountMessagesAfter(ctx context.Context, conversationID uuid.UUID, afterMessageID *uuid.UUID) (int64, error)
+	}); ok {
+		count, err := counter.CountMessagesAfter(ctx, conversationID, conv.SummarizedUpToMessageID)
+		if err == nil {
+			return count >= summaryMessageThreshold
+		}
+	}
+	msgs, err := s.pendingMessagesForSummary(ctx, conv)
+	if err != nil {
+		return false
+	}
+	return len(msgs) >= summaryMessageThreshold
+}
+
+func (s *Service) SummarizeConversation(ctx context.Context, businessID, conversationID uuid.UUID) error {
+	if s == nil || s.conversationSummarizer == nil {
+		return nil
+	}
+	// Concurrency safety: serialize per conversation in-process.
+	s.summaryLocksMu.Lock()
+	mu, ok := s.summaryLocks[conversationID]
+	if !ok {
+		mu = &sync.Mutex{}
+		s.summaryLocks[conversationID] = mu
+	}
+	s.summaryLocksMu.Unlock()
+	mu.Lock()
+	defer mu.Unlock()
+
+	summarize := func(conv *Conversation) (assistant.ConversationSummary, *uuid.UUID, error) {
+		newMsgs, err := s.pendingMessagesForSummary(ctx, conv)
+		if err != nil {
+			return assistant.ConversationSummary{}, nil, err
+		}
+		if len(newMsgs) < summaryMessageThreshold {
+			return assistant.ConversationSummary{}, nil, nil
+		}
+		previous := assistant.ConversationSummary{}
+		_ = json.Unmarshal(conv.ConversationSummary, &previous)
+		updated, err := s.conversationSummarizer.Summarize(ctx, previous, newMsgs)
+		if err != nil {
+			return assistant.ConversationSummary{}, nil, err
+		}
+		watermark := newMsgs[len(newMsgs)-1].ID
+		return updated, &watermark, nil
+	}
+
+	// Database-level lock path: hold a row lock across load+summarize+save.
+	type summaryLocker interface {
+		UpdateConversationSummary(ctx context.Context, businessID, conversationID uuid.UUID, fn func(*Conversation) (assistant.ConversationSummary, *uuid.UUID, error)) error
+	}
+	if locker, ok := s.repo.(summaryLocker); ok {
+		return locker.UpdateConversationSummary(ctx, businessID, conversationID, summarize)
+	}
+
+	// Fallback path (no DB lock support).
+	conv, err := s.repo.GetConversationByID(ctx, businessID, conversationID)
+	if err != nil || conv == nil {
+		return err
+	}
+	prevWatermark := conv.SummarizedUpToMessageID
+	updated, watermark, err := summarize(conv)
+	if err != nil || watermark == nil {
+		return err
+	}
+	// Optimistic concurrency: only write if the watermark has not moved since
+	// we loaded it, so a concurrent job cannot overwrite a newer summary.
+	if saver, ok := s.repo.(interface {
+		SaveConversationSummaryConditional(ctx context.Context, businessID, conversationID uuid.UUID, summary assistant.ConversationSummary, watermark, expectedWatermark *uuid.UUID) (bool, error)
+	}); ok {
+		_, err := saver.SaveConversationSummaryConditional(ctx, businessID, conversationID, updated, watermark, prevWatermark)
+		return err
+	}
+	return s.SaveConversationSummary(ctx, businessID, conversationID, updated, watermark)
 }
 
 // templateName returns the configured name for a template kind, or the
@@ -176,6 +368,7 @@ func NewService(repo ConversationRepository, customerFinder CustomerFinder, what
 		whatsappSender: whatsappSender,
 		now:            time.Now,
 		hub:            NewHub(),
+		summaryLocks:   make(map[uuid.UUID]*sync.Mutex),
 	}
 }
 
@@ -335,8 +528,45 @@ func (s *Service) UpdateStatus(ctx context.Context, businessID, convID uuid.UUID
 		conv.HandoverReason = strings.TrimSpace(dto.HandoverReason)
 	}
 
-	if err := s.repo.UpdateConversation(ctx, conv); err != nil {
+	update := func() error { return s.repo.UpdateConversation(ctx, conv) }
+	if locker, ok := s.repo.(interface {
+		WithConversationLock(context.Context, uuid.UUID, uuid.UUID, func() error) error
+	}); ok {
+		if err := locker.WithConversationLock(ctx, businessID, convID, update); err != nil {
+			return nil, err
+		}
+	} else if err := update(); err != nil {
 		return nil, err
+	}
+	return conv, nil
+}
+
+// withConversationTurn runs fn while holding the per-conversation lock shared
+// with the AI assistant turn, so web checkout and address saves cannot race an
+// assistant reply or a second web request for the same conversation. The
+// callback context is marked as lock-held so nested assistant sends reuse the
+// lock instead of taking it twice (which would self-deadlock).
+func (s *Service) withConversationTurn(ctx context.Context, businessID, conversationID uuid.UUID, fn func(context.Context) error) error {
+	lockedCtx := assistant.WithConversationLockHeld(ctx)
+	if locker, ok := s.repo.(interface {
+		WithConversationLock(context.Context, uuid.UUID, uuid.UUID, func() error) error
+	}); ok {
+		return locker.WithConversationLock(ctx, businessID, conversationID, func() error {
+			return fn(lockedCtx)
+		})
+	}
+	return fn(lockedCtx)
+}
+
+// freshConversation reloads one conversation so work done under the lock sees
+// the latest draft and active order, never a stale copy loaded before the lock.
+func (s *Service) freshConversation(ctx context.Context, businessID, conversationID uuid.UUID) (*Conversation, error) {
+	conv, err := s.repo.GetConversationByID(ctx, businessID, conversationID)
+	if err != nil {
+		return nil, err
+	}
+	if conv == nil {
+		return nil, apperrors.NotFound(fmt.Errorf("conversation not found"))
 	}
 	return conv, nil
 }
@@ -349,6 +579,34 @@ func (s *Service) MarkAsRead(ctx context.Context, businessID, convID uuid.UUID) 
 }
 
 func (s *Service) HandleInboundWhatsApp(
+	ctx context.Context,
+	businessID uuid.UUID,
+	connectionID *uuid.UUID,
+	fromPhone string,
+	text string,
+	mediaURL string,
+	mediaType string,
+	providerMessageID string,
+) (*ConversationMessage, error) {
+	var db *gorm.DB
+	if repository, ok := s.repo.(interface{ DB() *gorm.DB }); ok {
+		db = repository.DB()
+	}
+	var message *ConversationMessage
+	err := dbtx.Transaction(ctx, db, func(txCtx context.Context) error {
+		var err error
+		message, err = s.handleInboundWhatsApp(txCtx, businessID, connectionID, fromPhone, text, mediaURL, mediaType, providerMessageID)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return message, nil
+}
+
+// handleInboundWhatsApp performs customer, conversation, message and outbox
+// writes under the caller-owned transaction established by HandleInboundWhatsApp.
+func (s *Service) handleInboundWhatsApp(
 	ctx context.Context,
 	businessID uuid.UUID,
 	connectionID *uuid.UUID,
@@ -408,13 +666,45 @@ func (s *Service) HandleInboundWhatsApp(
 	}
 
 	// 3. Save message
+	messageType := MessageTypeText
+	switch strings.ToLower(strings.TrimSpace(mediaType)) {
+	case "image":
+		messageType = MessageTypeImage
+	case "audio":
+		messageType = MessageTypeAudio
+	case "video":
+		messageType = MessageTypeVideo
+	case "document":
+		messageType = MessageTypeDocument
+	case "sticker":
+		messageType = MessageTypeSticker
+	}
+	if strings.TrimSpace(mediaURL) != "" || strings.TrimSpace(mediaType) != "" {
+		if messageType == MessageTypeText {
+			messageType = MessageTypeDocument
+		}
+	}
+	if strings.TrimSpace(text) == "" {
+		switch messageType {
+		case MessageTypeAudio:
+			text = "[audio]"
+		case MessageTypeVideo:
+			text = "[video]"
+		case MessageTypeDocument:
+			text = "[document]"
+		case MessageTypeSticker:
+			text = "[sticker]"
+		case MessageTypeImage:
+			text = "[image]"
+		}
+	}
 	msg := &ConversationMessage{
 		ConversationID:    conv.ID,
 		BusinessID:        businessID,
 		SenderRole:        SenderRoleCustomer,
 		SenderID:          cleanPhone,
 		Text:              strings.TrimSpace(text),
-		MessageType:       MessageTypeText,
+		MessageType:       messageType,
 		MediaType:         strings.TrimSpace(mediaType),
 		MediaURL:          strings.TrimSpace(mediaURL),
 		ProviderMessageID: strings.TrimSpace(providerMessageID),
@@ -429,6 +719,27 @@ func (s *Service) HandleInboundWhatsApp(
 
 	if err := s.repo.CreateMessage(ctx, msg); err != nil {
 		return nil, fmt.Errorf("save inbound message: %w", err)
+	}
+	if s.eventSink != nil {
+		messageData := map[string]any{
+			"business_id": businessID.String(),
+			"message": map[string]any{
+				"conversation_id":     conv.ID.String(),
+				"provider_message_id": providerMessageID,
+				"text":                msg.Text,
+				"from":                cleanPhone,
+				"media_type":          msg.MediaType,
+				"media_url":           msg.MediaURL,
+				"received_at":         now,
+			},
+		}
+		dedupeKey := fmt.Sprintf("%s:message:%s", businessID, providerMessageID)
+		if strings.TrimSpace(providerMessageID) == "" {
+			dedupeKey = fmt.Sprintf("%s:message:%s", businessID, msg.ID)
+		}
+		if err := s.eventSink.EmitEvent(ctx, businessID, "message.received", messageData, dedupeKey); err != nil {
+			return nil, fmt.Errorf("create inbound message event: %w", err)
+		}
 	}
 
 	// Notify live dashboard SSE listeners immediately when an inbound WhatsApp

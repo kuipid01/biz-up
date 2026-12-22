@@ -135,6 +135,9 @@ func (g *Gemini) GenerateStructured(ctx context.Context, req Request) (Response,
 	for _, image := range req.Images {
 		parts = append(parts, geminiPart{InlineData: &geminiInlineData{MIMEType: image.MIME, Data: image.Data}})
 	}
+	for _, audio := range req.Audio {
+		parts = append(parts, geminiPart{InlineData: &geminiInlineData{MIMEType: audio.MIME, Data: audio.Data}})
+	}
 	schema, _ := normalizeSchemaTypes(req.Schema, strings.ToUpper).(map[string]any)
 	if len(schema) == 0 {
 		schema = req.Schema

@@ -3,8 +3,10 @@ package analytics
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/gofiber/fiber/v3"
@@ -210,15 +212,18 @@ func (h *Handler) AnalyzeStream(c fiber.Ctx) error {
 		}
 		go h.runAIAnalysisStream(businessID, userID, requestID, query.ID, query.Question, params)
 	}
+	return h.streamAIRequestEvents(c, businessID, userID, requestID, query.ID, body.LastEventID)
+}
+
+func (h *Handler) streamAIRequestEvents(c fiber.Ctx, businessID, userID, requestID, queryID uuid.UUID, cursor int64) error {
 	return sse.New(sse.Config{
 		Retry: time.Second,
 		Handler: func(_ fiber.Ctx, stream *sse.Stream) error {
-			cursor := body.LastEventID
 			ticker := time.NewTicker(250 * time.Millisecond)
 			defer ticker.Stop()
 			for {
 				pollCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-				events, listErr := h.service.repo.ListAIQueryEvents(pollCtx, query.ID, cursor, 50)
+				events, listErr := h.service.repo.ListAIQueryEvents(pollCtx, queryID, cursor, 50)
 				current, queryErr := h.service.repo.AIQueryByRequest(pollCtx, businessID, userID, requestID)
 				cancel()
 				if listErr != nil {
@@ -227,23 +232,26 @@ func (h *Handler) AnalyzeStream(c fiber.Ctx) error {
 				if queryErr != nil {
 					return queryErr
 				}
-				for _, event := range events {
-					streamEvent := AIAnalysisStreamEvent{
-						RequestID: requestID.String(), Sequence: event.Sequence,
-						EventType: event.EventType, Payload: json.RawMessage(event.Payload),
-						Completed: event.Completed,
+				if len(events) > 0 {
+					for _, event := range events {
+						streamEvent := AIAnalysisStreamEvent{
+							RequestID: requestID.String(), Sequence: event.Sequence,
+							EventType: event.EventType, Payload: json.RawMessage(event.Payload),
+							Completed: event.Completed,
+						}
+						if err := stream.Event(sse.Event{
+							Name: event.EventType, ID: strconv.FormatInt(event.Sequence, 10), Data: streamEvent,
+						}); err != nil {
+							return nil
+						}
+						cursor = event.Sequence
+						if event.Completed {
+							return nil
+						}
 					}
-					if err := stream.Event(sse.Event{
-						Name: event.EventType, ID: strconv.FormatInt(event.Sequence, 10), Data: streamEvent,
-					}); err != nil {
-						return nil
-					}
-					cursor = event.Sequence
-					if event.Completed {
-						return nil
-					}
+					continue
 				}
-				if current.Status == "completed" || current.Status == "failed" {
+				if current.Status == "completed" || current.Status == "failed" || current.Status == "cancelled" {
 					return nil
 				}
 				select {
@@ -256,6 +264,107 @@ func (h *Handler) AnalyzeStream(c fiber.Ctx) error {
 	})(c)
 }
 
+func (h *Handler) CreateAIRequest(c fiber.Ctx) error {
+	businessID, err := parseBusinessID(c)
+	if err != nil {
+		return err
+	}
+	userID, ok := c.Locals("user_id").(uuid.UUID)
+	if !ok || userID == uuid.Nil {
+		return apperrors.Unauthenticated(nil)
+	}
+	var body struct {
+		RequestID string `json:"request_id"`
+		Question  string `json:"question"`
+	}
+	if err := c.Bind().JSON(&body); err != nil {
+		return apperrors.Invalid(err)
+	}
+	requestID := uuid.New()
+	if strings.TrimSpace(body.RequestID) != "" {
+		parsed, err := uuid.Parse(strings.TrimSpace(body.RequestID))
+		if err != nil {
+			return apperrors.Invalid(fmt.Errorf("request_id must be a UUID"))
+		}
+		requestID = parsed
+	}
+	params := parseQueryParams(c)
+	query, created, err := h.service.BeginAIAnalysisStream(c.Context(), businessID, userID, requestID, body.Question, params)
+	if err != nil {
+		return err
+	}
+	if created {
+		if _, err := h.service.AppendAIAnalysisEvent(c.Context(), query.ID, requestID, "request.started", map[string]any{
+			"question": query.Question, "status": "started",
+		}, false); err != nil {
+			return err
+		}
+		go h.runAIAnalysisStream(businessID, userID, requestID, query.ID, query.Question, params)
+	}
+	return c.Status(fiber.StatusAccepted).JSON(fiber.Map{
+		"request_id": requestID.String(),
+		"status":     query.Status,
+		"created":    created,
+		"question":   query.Question,
+		"created_at": query.CreatedAt,
+	})
+}
+
+func (h *Handler) AIRequestEvents(c fiber.Ctx) error {
+	businessID, err := parseBusinessID(c)
+	if err != nil {
+		return err
+	}
+	userID, ok := c.Locals("user_id").(uuid.UUID)
+	if !ok || userID == uuid.Nil {
+		return apperrors.Unauthenticated(nil)
+	}
+	requestID, err := uuid.Parse(c.Params("requestId"))
+	if err != nil {
+		return apperrors.Invalid(fmt.Errorf("request_id must be a UUID"))
+	}
+	cursor := int64(0)
+	if v := strings.TrimSpace(c.Query("last_event_id")); v != "" {
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || n < 0 {
+			return apperrors.Invalid(fmt.Errorf("last_event_id must be a non-negative integer"))
+		}
+		cursor = n
+	}
+	if v := strings.TrimSpace(c.Get("Last-Event-ID")); v != "" {
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || n < 0 {
+			return apperrors.Invalid(fmt.Errorf("Last-Event-ID must be a non-negative integer"))
+		}
+		cursor = n
+	}
+	query, err := h.service.GetAIAnalysisRequest(c.Context(), businessID, userID, requestID)
+	if err != nil {
+		return err
+	}
+	return h.streamAIRequestEvents(c, businessID, userID, requestID, query.ID, cursor)
+}
+
+func (h *Handler) CancelAIRequest(c fiber.Ctx) error {
+	businessID, err := parseBusinessID(c)
+	if err != nil {
+		return err
+	}
+	userID, ok := c.Locals("user_id").(uuid.UUID)
+	if !ok || userID == uuid.Nil {
+		return apperrors.Unauthenticated(nil)
+	}
+	requestID, err := uuid.Parse(c.Params("requestId"))
+	if err != nil {
+		return apperrors.Invalid(fmt.Errorf("request_id must be a UUID"))
+	}
+	query, err := h.service.CancelAIAnalysisRequest(c.Context(), businessID, userID, requestID)
+	if err != nil {
+		return err
+	}
+	return c.JSON(fiber.Map{"request_id": requestID.String(), "status": query.Status})
+}
+
 func (h *Handler) runAIAnalysisStream(
 	businessID, userID, requestID, queryID uuid.UUID,
 	question string,
@@ -263,6 +372,8 @@ func (h *Handler) runAIAnalysisStream(
 ) {
 	ctx, cancel := context.WithTimeout(context.Background(), aiAnalysisWorkerTimeout)
 	defer cancel()
+	h.service.RegisterAIRequestCancel(requestID, cancel)
+	defer h.service.UnregisterAIRequestCancel(requestID)
 	emit := func(eventType string, payload any) error {
 		_, err := h.service.AppendAIAnalysisEvent(ctx, queryID, requestID, eventType, payload, false)
 		return err
@@ -270,21 +381,30 @@ func (h *Handler) runAIAnalysisStream(
 	user := userID
 	result, err := h.service.AnalyzeWithEvents(ctx, businessID, &user, requestID, question, params, emit)
 	if err != nil {
+		if errors.Is(err, context.Canceled) || ctx.Err() != nil {
+			return
+		}
 		h.service.log().Error("AI analyst stream failed", "business_id", businessID, "request_id", requestID, "error", err)
 		errorCtx, errorCancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer errorCancel()
-		if _, appendErr := h.service.AppendAIAnalysisEvent(errorCtx, queryID, requestID, "analysis.error", map[string]string{
+		if _, appendErr := h.service.AppendAIAnalysisEvent(errorCtx, queryID, requestID, "request.failed", map[string]any{
+			"status":  "failed",
+			"step_id": "query",
+			"code":    "analysis_failed",
 			"message": "The analysis could not be completed. Please try again.",
 		}, true); appendErr != nil {
 			h.service.log().Error("AI analyst stream error could not be persisted", "request_id", requestID, "error", appendErr)
 		}
 		return
 	}
+	if ctx.Err() != nil {
+		return
+	}
 	result.Datasets = []AIDataset{}
 	finalCtx, finalCancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer finalCancel()
-	if _, err := h.service.AppendAIAnalysisEvent(finalCtx, queryID, requestID, "analysis.completed", map[string]any{
-		"response": result, "completed": true,
+	if _, err := h.service.AppendAIAnalysisEvent(finalCtx, queryID, requestID, "response.completed", map[string]any{
+		"status": "completed", "response": result, "completed": true,
 	}, true); err != nil {
 		h.service.log().Error("AI analyst stream completion could not be persisted", "request_id", requestID, "error", err)
 	}

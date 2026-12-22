@@ -10,8 +10,11 @@ import (
 
 	"github.com/google/uuid"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"github.com/kuipid01/bizup/internal/database/models"
+	"github.com/kuipid01/bizup/internal/modules/conversations/assistant"
+	"github.com/kuipid01/bizup/internal/platform/dbtx"
 )
 
 type Repository struct {
@@ -20,6 +23,13 @@ type Repository struct {
 
 func NewRepository(db *gorm.DB) *Repository {
 	return &Repository{db: db}
+}
+
+// DB exposes the repository's database handle for explicit use-case-level
+// transactions. It does not replace repository methods or leak transaction
+// ownership into unrelated callers.
+func (r *Repository) DB() *gorm.DB {
+	return r.db
 }
 
 // BusinessOwnerEmail returns the business owner's account email. It is the
@@ -45,7 +55,8 @@ func (r *Repository) CreateConversation(ctx context.Context, conv *Conversation)
 	if conv.ID == uuid.Nil {
 		conv.ID = uuid.New()
 	}
-	if err := r.db.WithContext(ctx).Create(conv).Error; err != nil {
+	db := dbtx.DB(ctx, r.db)
+	if err := db.Create(conv).Error; err != nil {
 		return fmt.Errorf("create conversation: %w", err)
 	}
 	return nil
@@ -72,7 +83,8 @@ func (r *Repository) GetConversationByID(ctx context.Context, businessID, convID
 
 func (r *Repository) FindOpenForCustomer(ctx context.Context, businessID, customerID uuid.UUID, channel string) (*Conversation, error) {
 	var conv Conversation
-	err := r.db.WithContext(ctx).
+	db := dbtx.DB(ctx, r.db)
+	err := db.
 		Where("business_id = ? AND customer_id = ? AND channel = ? AND status != ?", businessID, customerID, channel, ConversationStatusClosed).
 		Order("last_message_at DESC").
 		First(&conv).Error
@@ -199,11 +211,93 @@ func (r *Repository) CustomerOnline(ctx context.Context, convID uuid.UUID) (bool
 	return online[convID], nil
 }
 
+// UpdateConversationSummary runs fn under a row-level lock on the conversation
+// (SELECT ... FOR UPDATE) so concurrent summary jobs cannot overwrite each
+// other. fn returns the new summary and watermark; returning nil watermark
+// skips the write.
+func (r *Repository) UpdateConversationSummary(ctx context.Context, businessID, conversationID uuid.UUID, fn func(*Conversation) (assistant.ConversationSummary, *uuid.UUID, error)) error {
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var conv Conversation
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("id = ? AND business_id = ?", conversationID, businessID).
+			First(&conv).Error; err != nil {
+			return err
+		}
+		prevWatermark := conv.SummarizedUpToMessageID
+		summary, watermark, err := fn(&conv)
+		if err != nil {
+			return err
+		}
+		if watermark == nil {
+			// Not enough new messages; skip write.
+			return nil
+		}
+		raw, err := json.Marshal(summary)
+		if err != nil {
+			return err
+		}
+		// Conditional update on the watermark guards against any stale writer
+		// that did not observe the row lock (for example a fallback path).
+		query := tx.Model(&Conversation{}).
+			Where("id = ? AND business_id = ?", conversationID, businessID)
+		if prevWatermark == nil {
+			query = query.Where("summarized_up_to_message_id IS NULL")
+		} else {
+			query = query.Where("summarized_up_to_message_id = ?", *prevWatermark)
+		}
+		return query.Updates(map[string]any{
+			"conversation_summary":         models.JSONB(raw),
+			"summarized_up_to_message_id": watermark,
+			"summarized_at":                time.Now().UTC(),
+		}).Error
+	})
+}
+
+// SaveConversationSummaryConditional writes a rolling summary only when the
+// stored watermark still matches expectedWatermark. It returns false when
+// another job advanced the watermark first.
+func (r *Repository) SaveConversationSummaryConditional(ctx context.Context, businessID, conversationID uuid.UUID, summary assistant.ConversationSummary, watermark, expectedWatermark *uuid.UUID) (bool, error) {
+	raw, err := json.Marshal(summary)
+	if err != nil {
+		return false, err
+	}
+	query := r.db.WithContext(ctx).Model(&Conversation{}).
+		Where("id = ? AND business_id = ?", conversationID, businessID)
+	if expectedWatermark == nil {
+		query = query.Where("summarized_up_to_message_id IS NULL")
+	} else {
+		query = query.Where("summarized_up_to_message_id = ?", *expectedWatermark)
+	}
+	result := query.Updates(map[string]any{
+		"conversation_summary":         models.JSONB(raw),
+		"summarized_up_to_message_id": watermark,
+		"summarized_at":                time.Now().UTC(),
+	})
+	if result.Error != nil {
+		return false, result.Error
+	}
+	return result.RowsAffected > 0, nil
+}
+
 func (r *Repository) UpdateConversation(ctx context.Context, conv *Conversation) error {
-	if err := r.db.WithContext(ctx).Save(conv).Error; err != nil {
+	db := dbtx.DB(ctx, r.db)
+	if err := db.Save(conv).Error; err != nil {
 		return fmt.Errorf("update conversation: %w", err)
 	}
 	return nil
+}
+
+// WithConversationLock serializes one AI/human turn per conversation across
+// API instances. PostgreSQL transaction advisory locks are released on commit,
+// rollback, context disconnect, or process crash.
+func (r *Repository) WithConversationLock(ctx context.Context, businessID, conversationID uuid.UUID, fn func() error) error {
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		key := fmt.Sprintf("%s:%s", businessID.String(), conversationID.String())
+		if err := tx.Exec("SELECT pg_advisory_xact_lock(hashtextextended(?::text, 0))", key).Error; err != nil {
+			return fmt.Errorf("lock conversation: %w", err)
+		}
+		return fn()
+	})
 }
 
 // DeleteConversation permanently removes one conversation owned by the
@@ -258,7 +352,8 @@ func (r *Repository) CreateMessage(ctx context.Context, msg *ConversationMessage
 	if msg.ID == uuid.Nil {
 		msg.ID = uuid.New()
 	}
-	if err := r.db.WithContext(ctx).Create(msg).Error; err != nil {
+	db := dbtx.DB(ctx, r.db)
+	if err := db.Create(msg).Error; err != nil {
 		return fmt.Errorf("create conversation message: %w", err)
 	}
 	return nil
@@ -327,6 +422,59 @@ func (r *Repository) ListMessagesBefore(ctx context.Context, conversationID uuid
 		messages[left], messages[right] = messages[right], messages[left]
 	}
 	return messages, nil
+}
+
+// ListMessagesAfter returns messages newer than the given watermark message,
+// oldest first, without relying on the recent-message window. This keeps a
+// summary watermark usable even when it is older than the last 100 messages.
+func (r *Repository) ListMessagesAfter(ctx context.Context, conversationID, afterMessageID uuid.UUID, limit int) ([]ConversationMessage, error) {
+	if limit <= 0 || limit > 1000 {
+		limit = 500
+	}
+	var watermark ConversationMessage
+	if err := r.db.WithContext(ctx).
+		Select("id, created_at").
+		Where("id = ? AND conversation_id = ?", afterMessageID, conversationID).
+		First(&watermark).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("load summary watermark message: %w", err)
+	}
+	var messages []ConversationMessage
+	if err := r.db.WithContext(ctx).
+		Preload("Attachments").
+		Where("conversation_id = ? AND created_at > ?", conversationID, watermark.CreatedAt).
+		Order("created_at ASC").
+		Limit(limit).
+		Find(&messages).Error; err != nil {
+		return nil, fmt.Errorf("list messages after watermark: %w", err)
+	}
+	return messages, nil
+}
+
+// CountMessagesAfter counts messages newer than the optional watermark. When
+// the watermark is nil or cannot be found, all conversation messages count.
+func (r *Repository) CountMessagesAfter(ctx context.Context, conversationID uuid.UUID, afterMessageID *uuid.UUID) (int64, error) {
+	query := r.db.WithContext(ctx).Model(&ConversationMessage{}).
+		Where("conversation_id = ?", conversationID)
+	if afterMessageID != nil {
+		var watermark ConversationMessage
+		err := r.db.WithContext(ctx).
+			Select("id, created_at").
+			Where("id = ? AND conversation_id = ?", *afterMessageID, conversationID).
+			First(&watermark).Error
+		if err == nil {
+			query = query.Where("created_at > ?", watermark.CreatedAt)
+		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return 0, fmt.Errorf("load summary watermark message: %w", err)
+		}
+	}
+	var count int64
+	if err := query.Count(&count).Error; err != nil {
+		return 0, fmt.Errorf("count messages after watermark: %w", err)
+	}
+	return count, nil
 }
 
 func (r *Repository) ListMessages(ctx context.Context, conversationID uuid.UUID, limit, offset int) ([]ConversationMessage, error) {
@@ -833,17 +981,38 @@ func (r *Repository) SaveDraftOrder(ctx context.Context, businessID, conversatio
 // quiet since before the cutoff, oldest first. The template sweeps use it
 // to find abandoned carts and unpaid orders. Only WhatsApp rows with a
 // connected channel are returned, because only they can receive a template.
-func (r *Repository) ListQuietConversations(ctx context.Context, before time.Time, limit int) ([]templateSweepRow, error) {
+// ListQuietConversations returns WhatsApp conversations that have been quiet
+// since before the cutoff, oldest first. The optional `after` bound (passed
+// as the second variadic argument) excludes conversations older than the
+// reminder's eligibility window, so expired rows cannot occupy the batch
+// limit and starve newer eligible conversations.
+func (r *Repository) ListQuietConversations(ctx context.Context, before time.Time, rest ...interface{}) ([]templateSweepRow, error) {
+	after := time.Time{}
+	limit := 50
+	for _, arg := range rest {
+		switch v := arg.(type) {
+		case time.Time:
+			after = v
+		case int:
+			if v > 0 {
+				limit = v
+			}
+		}
+	}
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
 	var rows []templateSweepRow
-	err := r.db.WithContext(ctx).
+	query := r.db.WithContext(ctx).
 		Table("conversations AS c").
 		Select("c.id AS conversation_id, c.business_id AS business_id, c.active_order_id AS active_order_id, c.last_message_at AS last_message_at, c.draft_order AS draft_order").
 		Where("c.channel = ? AND c.channel_connection_id IS NOT NULL", "whatsapp").
 		Where("c.status != ?", ConversationStatusClosed).
-		Where("c.last_message_at < ?", before).
+		Where("c.last_message_at < ?", before)
+	if !after.IsZero() {
+		query = query.Where("c.last_message_at >= ?", after)
+	}
+	err := query.
 		Order("c.last_message_at ASC").
 		Limit(limit).
 		Scan(&rows).Error
@@ -851,6 +1020,12 @@ func (r *Repository) ListQuietConversations(ctx context.Context, before time.Tim
 		return nil, fmt.Errorf("list quiet conversations: %w", err)
 	}
 	return rows, nil
+}
+
+// ListQuietConversationsBetween is an explicit alias for callers that prefer
+// named bounds.
+func (r *Repository) ListQuietConversationsBetween(ctx context.Context, before, after time.Time, limit int) ([]templateSweepRow, error) {
+	return r.ListQuietConversations(ctx, before, after, limit)
 }
 
 // FindConversationByActiveOrder locates the conversation whose checkout created

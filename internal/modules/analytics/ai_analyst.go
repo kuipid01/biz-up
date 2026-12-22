@@ -131,8 +131,20 @@ func (s *Service) analyze(
 		PeriodTo: window.LocalEnd.AddDate(0, 0, -1).Format("2006-01-02"),
 		Range:    window.RangeKey, Granularity: window.Granularity, Compare: params.Compare,
 	}
+	nowISO := func() string { return s.now().UTC().Format(time.RFC3339) }
+	if err := emitAnalysisEvent(emit, "request.understanding", map[string]any{
+		"step_id": "understand", "title": "Understanding request",
+		"description": "Identify the requested business insight, metric, dimension, and visualization.",
+		"status":      "running", "started_at": nowISO(),
+	}); err != nil {
+		return nil, err
+	}
 	if !isAnalyticsQuestion(strings.ToLower(question)) {
 		result := outOfScopeAnalysis(s.now().UTC())
+		_ = emitAnalysisEvent(emit, "step.updated", map[string]any{
+			"step_id": "understand", "status": "completed", "completed_at": nowISO(),
+			"details": "The question is outside the available analytics scope.",
+		})
 		if err := s.saveAIQuery(ctx, businessID, userID, requestID, question, reporting, result); err != nil {
 			return nil, err
 		}
@@ -140,14 +152,28 @@ func (s *Service) analyze(
 	}
 	if !hasSupportedAnalyticsIntent(question) {
 		result := unsupportedDatasetAnalysis(strings.ToLower(question), s.now().UTC())
+		_ = emitAnalysisEvent(emit, "step.updated", map[string]any{
+			"step_id": "understand", "status": "completed", "completed_at": nowISO(),
+			"details": "The requested dataset is not available.",
+		})
 		if err := s.saveAIQuery(ctx, businessID, userID, requestID, question, reporting, result); err != nil {
 			return nil, err
 		}
 		return result, nil
 	}
+	if err := emitAnalysisEvent(emit, "step.updated", map[string]any{
+		"step_id": "understand", "status": "completed", "completed_at": nowISO(),
+		"details": "Scope, period, currency, and question intent are resolved.",
+	}); err != nil {
+		return nil, err
+	}
 
 	maxDatasets := s.maxDatasetLimit()
-	if err := emitAnalysisEvent(emit, "analysis.tool_started", map[string]any{"tool": "dataset_selection"}); err != nil {
+	if err := emitAnalysisEvent(emit, "query.planning", map[string]any{
+		"step_id": "plan", "title": "Planning analytics query",
+		"description": "Select approved datasets, metrics, filters, and date range.",
+		"status":      "running", "started_at": nowISO(),
+	}); err != nil {
 		return nil, err
 	}
 	selection, selectionLimitations, selectionUsage, selectionPromptBytes := s.selectDatasets(ctx, businessID, question, params, reporting, maxDatasets)
@@ -157,35 +183,68 @@ func (s *Service) analyze(
 		selection, _ = deterministicDatasetSelection(question, params, maxDatasets)
 		selectionLimitations = append(selectionLimitations, "The AI dataset selection was invalid; a safe deterministic dataset selection was used.")
 	}
-	if err := emitAnalysisEvent(emit, "analysis.tool_completed", map[string]any{
-		"tool": "dataset_selection", "selected_count": len(selection),
+	normalizeDatasetSelection(selection, params)
+	selectedKeys := make([]string, 0, len(selection))
+	for _, item := range selection {
+		selectedKeys = append(selectedKeys, item.Key)
+	}
+	if err := emitAnalysisEvent(emit, "step.updated", map[string]any{
+		"step_id": "plan", "status": "completed", "completed_at": nowISO(),
+		"datasets": selectedKeys, "details": fmt.Sprintf("Selected %d approved dataset(s).", len(selection)),
 	}); err != nil {
 		return nil, err
 	}
-	normalizeDatasetSelection(selection, params)
-	if err := emitAnalysisEvent(emit, "analysis.tool_started", map[string]any{"tool": "dataset_retrieval"}); err != nil {
+	if err := emitAnalysisEvent(emit, "query.started", map[string]any{
+		"step_id": "query", "title": "Querying dataset",
+		"description": "Run the validated analytics query and retrieve verified aggregates.",
+		"status":      "running", "datasets": selectedKeys, "started_at": nowISO(),
+	}); err != nil {
 		return nil, err
 	}
 	datasets, retrievalLimitations := s.retrieveDatasets(ctx, businessID, params, reporting.Timezone, selection)
-	if err := emitAnalysisEvent(emit, "analysis.tool_completed", map[string]any{
-		"tool": "dataset_retrieval", "dataset_count": len(datasets), "datasets": datasets,
+	if err := emitAnalysisEvent(emit, "query.completed", map[string]any{
+		"step_id": "query", "status": "completed", "completed_at": nowISO(),
+		"dataset_count": len(datasets), "datasets": datasets,
 	}); err != nil {
 		return nil, err
 	}
 	limitations := append(selectionLimitations, retrievalLimitations...)
+	if err := emitAnalysisEvent(emit, "data.processing", map[string]any{
+		"step_id": "process", "title": "Processing results",
+		"description": "Aggregate, rank, calculate shares, and validate the returned data.",
+		"status":      "running", "started_at": nowISO(),
+	}); err != nil {
+		return nil, err
+	}
+	if err := emitAnalysisEvent(emit, "step.updated", map[string]any{
+		"step_id": "process", "status": "completed", "completed_at": nowISO(),
+		"details": "Verified datasets are ready for visualization.",
+	}); err != nil {
+		return nil, err
+	}
 	if len(datasets) == 0 {
 		result := deterministicDatasetAnalysis(question, reporting, nil, limitations, s.now().UTC())
 		result.TokenUsage.SelectionInputTokens = selectionUsage.InputTokens
 		result.TokenUsage.SelectionOutputTokens = selectionUsage.OutputTokens
 		result.TokenUsage.CachedInputTokens = selectionUsage.CachedInputTokens
 		result.TokenUsage.SelectionPromptBytes = selectionPromptBytes
+		if err := emitAnalysisEvent(emit, "visualization.ready", map[string]any{
+			"step_id": "visualize", "status": "completed", "completed_at": nowISO(),
+			"visuals": []AIVisual{}, "block_count": len(result.Presentation.Blocks),
+		}); err != nil {
+			return nil, err
+		}
 		if err := s.saveAIQuery(ctx, businessID, userID, requestID, question, reporting, result); err != nil {
 			return nil, err
 		}
 		return result, nil
 	}
 
-	if err := emitAnalysisEvent(emit, "analysis.tool_started", map[string]any{"tool": "presentation_generation"}); err != nil {
+	if err := emitAnalysisEvent(emit, "visualization.preparing", map[string]any{
+		"step_id": "visualize", "title": "Preparing visualization",
+		"description": "Build chart configuration, structured data, and the business explanation.",
+		"status":      "running", "started_at": nowISO(),
+	}); err != nil {
 		return nil, err
 	}
 	result := s.analyzeRetrievedDatasets(ctx, businessID, question, reporting, datasets, limitations)
@@ -193,8 +252,9 @@ func (s *Service) analyze(
 	result.TokenUsage.SelectionOutputTokens = selectionUsage.OutputTokens
 	result.TokenUsage.CachedInputTokens += selectionUsage.CachedInputTokens
 	result.TokenUsage.SelectionPromptBytes = selectionPromptBytes
-	if err := emitAnalysisEvent(emit, "analysis.tool_completed", map[string]any{
-		"tool": "presentation_generation", "block_count": len(result.Presentation.Blocks),
+	if err := emitAnalysisEvent(emit, "visualization.ready", map[string]any{
+		"step_id": "visualize", "status": "completed", "completed_at": nowISO(),
+		"visuals": result.Visuals, "block_count": len(result.Presentation.Blocks),
 	}); err != nil {
 		return nil, err
 	}

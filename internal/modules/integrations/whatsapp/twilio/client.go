@@ -141,6 +141,39 @@ func (c *Client) SendWhatsAppMessage(ctx context.Context, input SendMessageInput
 	return &response, nil
 }
 
+// DownloadMedia fetches inbound media using the Twilio account credentials.
+// It is used only by asynchronous media-processing jobs, never by the webhook
+// acknowledgement path.
+func (c *Client) DownloadMedia(ctx context.Context, accountSID, authToken, mediaURL string) ([]byte, string, error) {
+	if strings.TrimSpace(accountSID) == "" || strings.TrimSpace(authToken) == "" {
+		return nil, "", fmt.Errorf("twilio media credentials are required")
+	}
+	if strings.TrimSpace(mediaURL) == "" {
+		return nil, "", fmt.Errorf("twilio media url is required")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, mediaURL, nil)
+	if err != nil {
+		return nil, "", fmt.Errorf("create twilio media request: %w", err)
+	}
+	req.SetBasicAuth(accountSID, authToken)
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, "", fmt.Errorf("download twilio media: %w", err)
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 25<<20))
+	if err != nil {
+		return nil, "", fmt.Errorf("read twilio media: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, "", fmt.Errorf("download twilio media failed (status %d)", resp.StatusCode)
+	}
+	if len(data) == 0 {
+		return nil, "", fmt.Errorf("twilio media download is empty")
+	}
+	return data, resp.Header.Get("Content-Type"), nil
+}
+
 // AccountDetails represents Twilio account verification metadata.
 type AccountDetails struct {
 	SID          string `json:"sid"`
@@ -270,4 +303,3 @@ func CleanWhatsAppNumber(raw string) string {
 	normalized := NormalizeWhatsAppNumber(raw)
 	return strings.TrimPrefix(normalized, "whatsapp:")
 }
-

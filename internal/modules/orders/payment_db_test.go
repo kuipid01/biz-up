@@ -86,7 +86,18 @@ func TestPaidAmountAndDuplicateWebhookAgainstPostgres(t *testing.T) {
 		t.Fatalf("mismatch emitted %v", sink.events)
 	}
 
-	if _, err := svc.MarkPaidByReferenceAmount(ctx, businessID, orderNumber, 100000); err != nil {
+	if _, err := svc.MarkPaidByReferenceAmountCurrency(ctx, businessID, orderNumber, 0, "NGN"); err == nil {
+		t.Fatal("a zero payment was accepted")
+	}
+	if _, err := svc.MarkPaidByReferenceAmountCurrency(ctx, businessID, orderNumber, 100000, "USD"); err == nil {
+		t.Fatal("a wrong-currency payment was accepted")
+	}
+	db.Table("orders").Select("payment_status").Where("id = ?", orderID).Scan(&status)
+	if status != "pending" {
+		t.Fatalf("payment status after invalid settlement = %q, want pending", status)
+	}
+
+	if _, err := svc.MarkPaidByReferenceAmountCurrency(ctx, businessID, orderNumber, 100000, "NGN"); err != nil {
 		t.Fatalf("mark paid: %v", err)
 	}
 	if len(sink.events) != 1 || sink.events[0] != "order.paid" {

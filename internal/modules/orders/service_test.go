@@ -57,8 +57,9 @@ func (c *recordingDeliveryCanceller) CancelForOrder(_ context.Context, businessI
 	return nil
 }
 
-func (s *recordingEventSink) EmitOrderEvent(_ context.Context, _ uuid.UUID, eventType string, _ map[string]any) {
+func (s *recordingEventSink) EmitOrderEvent(_ context.Context, _ uuid.UUID, eventType string, _ map[string]any) error {
 	s.events = append(s.events, eventType)
+	return nil
 }
 
 func TestCancelDeliveryUsesTheDeliveriesHook(t *testing.T) {

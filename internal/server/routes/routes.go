@@ -2,7 +2,11 @@ package routes
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -380,6 +384,9 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 	// progress posts) are signed with the same secret as API tokens.
 	conversationService.SetOrderLinkSecret(cfg.JWTSecret)
 	conversationService.SetWhatsAppTemplates(cfg.MetaTemplateOrderConfirmed, cfg.MetaTemplateDeliveryUpdate, cfg.MetaTemplatePaymentReminder, cfg.MetaTemplateAbandonedCart)
+	if draftProvider != nil {
+		conversationService.SetConversationSummarizer(conversations.NewGeminiConversationSummarizer(draftProvider))
+	}
 	conversationHandler := conversations.NewHandler(conversationService)
 	conversationHandler.SetMediaStore(mediaStore)
 	conversationHandler.SetSecureCookies(cfg.Environment == "production")
@@ -540,16 +547,138 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 		return user.Email, nil
 	})
 	emailstudio.RegisterRoutes(protectedCatalogue, emailstudio.NewHandler(emailStudio))
-	// Email automations and the AI conversation assistant both ride the existing
-	// outbox dispatcher instead of adding competing DB pollers.
-	workflowService.SetEventObserver(emailStudio.HandleEvent)
+	// Durable downstream jobs are created in the same transaction as source
+	// event completion. The old in-memory queues are no longer the source of truth.
 	assistantSink := assistant.NewSink(
 		conversationService.AssistantStore(),
 		draftProvider,
 		billingService,
 		logger.With("module", "assistant"),
 	)
-	workflowService.AddEventObserver(assistantSink.HandleEvent)
+	assistantSink.SetMediaResolver(func(ctx context.Context, businessID, conversationID, connectionID uuid.UUID, providerMessageID, providerMediaID, mediaKind, mediaURL, mimeType string) (*assistant.ResolvedMedia, error) {
+		publicURL, resolvedMIME, err := whatsappService.ResolveInboundMedia(ctx, connectionID, providerMediaID, mediaKind, mediaURL, mimeType)
+		if err != nil {
+			return nil, err
+		}
+		resolved := &assistant.ResolvedMedia{MIME: resolvedMIME, URL: publicURL}
+		if strings.HasPrefix(strings.ToLower(resolvedMIME), "audio/") {
+			resp, err := http.Get(publicURL)
+			if err != nil {
+				return nil, err
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+				return nil, fmt.Errorf("stored audio fetch failed (status %d)", resp.StatusCode)
+			}
+			data, err := io.ReadAll(io.LimitReader(resp.Body, 25<<20))
+			if err != nil {
+				return nil, err
+			}
+			resolved.Data = data
+		}
+		return resolved, nil
+	})
+	workflowService.SetDurableJobProvider(func(eventType string, payload map[string]any) []workflows.BackgroundJobSpec {
+		copyPayload := make(map[string]any, len(payload)+1)
+		for key, value := range payload {
+			copyPayload[key] = value
+		}
+		copyPayload["_background_event_type"] = eventType
+		raw, _ := json.Marshal(copyPayload)
+		sum := sha256.Sum256(raw)
+		suffix := hex.EncodeToString(sum[:])
+		specs := make([]workflows.BackgroundJobSpec, 0, 2)
+		if eventType == "message.received" {
+			specs = append(specs, workflows.BackgroundJobSpec{
+				Kind:           "assistant.reply",
+				Payload:        models.JSONB(raw),
+				IdempotencyKey: "assistant:reply:" + suffix,
+				MaxAttempts:    5,
+			})
+			// Schedule a summary only when enough new messages have accumulated
+			// since the last watermark. Bucket the idempotency key by hour so a
+			// burst does not create one job per message.
+			bizIDStr, _ := copyPayload["business_id"].(string)
+			convID := ""
+			summaryBucket := ""
+			if msg, ok := copyPayload["message"].(map[string]any); ok {
+				convID, _ = msg["conversation_id"].(string)
+				if v, ok := msg["received_at"]; ok {
+					summaryBucket = fmt.Sprintf("%v", v)
+				}
+			}
+			if len(summaryBucket) > 13 {
+				summaryBucket = summaryBucket[:13]
+			}
+			if convID != "" && bizIDStr != "" {
+				if bizID, err := uuid.Parse(bizIDStr); err == nil {
+					if convUUID, err := uuid.Parse(convID); err == nil {
+						if conversationService.SummaryDue(context.Background(), bizID, convUUID) {
+							summaryKey := "conversation:summary:" + convID + ":" + summaryBucket
+							specs = append(specs, workflows.BackgroundJobSpec{
+								Kind:           "conversation.summary",
+								Payload:        models.JSONB(raw),
+								IdempotencyKey: summaryKey,
+								MaxAttempts:    5,
+							})
+						}
+					}
+				}
+			}
+		}
+		if eventType == "order.paid" {
+			specs = append(specs, workflows.BackgroundJobSpec{
+				Kind:           "assistant.paid_order",
+				Payload:        models.JSONB(raw),
+				IdempotencyKey: "assistant:paid:" + suffix,
+				MaxAttempts:    5,
+			})
+		}
+		if _, ok := emailstudio.EventDefinitionForOutbox(eventType); ok {
+			specs = append(specs, workflows.BackgroundJobSpec{
+				Kind:           "email.send",
+				Payload:        models.JSONB(raw),
+				IdempotencyKey: "email:" + eventType + ":" + suffix,
+				MaxAttempts:    5,
+			})
+		}
+		return specs
+	})
+	workflowService.SetBackgroundJobHandler("assistant.reply", func(ctx context.Context, job workflows.BackgroundJob) error {
+		payload := make(map[string]any)
+		if err := json.Unmarshal(job.Payload, &payload); err != nil {
+			return fmt.Errorf("decode assistant reply job: %w", err)
+		}
+		return assistantSink.HandleBackgroundJob(ctx, job.BusinessID, payload)
+	})
+	workflowService.SetBackgroundJobHandler("assistant.paid_order", func(ctx context.Context, job workflows.BackgroundJob) error {
+		payload := make(map[string]any)
+		if err := json.Unmarshal(job.Payload, &payload); err != nil {
+			return fmt.Errorf("decode paid-order assistant job: %w", err)
+		}
+		return assistantSink.HandleBackgroundJob(ctx, job.BusinessID, payload)
+	})
+	workflowService.SetBackgroundJobHandler("conversation.summary", func(ctx context.Context, job workflows.BackgroundJob) error {
+		payload := make(map[string]any)
+		if err := json.Unmarshal(job.Payload, &payload); err != nil {
+			return fmt.Errorf("decode conversation summary job: %w", err)
+		}
+		msg, _ := payload["message"].(map[string]any)
+		convIDStr, _ := msg["conversation_id"].(string)
+		convID, err := uuid.Parse(convIDStr)
+		if err != nil {
+			return fmt.Errorf("invalid conversation id: %w", err)
+		}
+		return conversationService.SummarizeConversation(ctx, job.BusinessID, convID)
+	})
+	workflowService.SetBackgroundJobHandler("email.send", func(ctx context.Context, job workflows.BackgroundJob) error {
+		payload := make(map[string]any)
+		if err := json.Unmarshal(job.Payload, &payload); err != nil {
+			return fmt.Errorf("decode email job: %w", err)
+		}
+		eventType, _ := payload["_background_event_type"].(string)
+		return emailStudio.HandleBackgroundJob(ctx, job.BusinessID, eventType, payload)
+	})
 	orderService.SetLogger(logger.With("module", "orders"))
 	orderService.SetEventSink(workflowService)
 	orderService.SetStockDeductor(catalogueService)
@@ -558,10 +687,8 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 	conversationService.SetEventSink(workflowService)
 	dispatcherCtx, stopDispatcher := context.WithCancel(context.Background())
 	workflowService.StartDispatcher(dispatcherCtx, 2*time.Second)
-	// Email delivery and AI assistant replies run on their own workers so slow
-	// external providers cannot hold up the workflow dispatcher.
-	emailStudio.Start(dispatcherCtx)
-	assistantSink.Start(dispatcherCtx)
+	// Durable jobs survive API restarts and are claimed with PostgreSQL leases.
+	workflowService.StartBackgroundWorkers(dispatcherCtx, time.Second)
 	// Template sweeps remind quiet carts and unpaid orders hourly. The
 	// fallback itself (131047 -> template) needs no schedule; it runs inside
 	// every customer send.
@@ -602,8 +729,8 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 		automations.PaystackStoreBaseURL = base
 	}
 	automationsService.SetBankDirectory(automations.NewPaystackBankDirectory(cfg.PaystackSecretKey, cfg.PaystackBaseURL))
-	automationsService.SetOrderPaidHook(func(ctx context.Context, businessID uuid.UUID, reference string, amountMinor int64) error {
-		order, err := orderService.MarkPaidByReferenceAmount(ctx, businessID, reference, amountMinor)
+	automationsService.SetOrderPaidHook(func(ctx context.Context, businessID uuid.UUID, reference string, amountMinor int64, currency string) error {
+		order, err := orderService.MarkPaidByReferenceAmountCurrency(ctx, businessID, reference, amountMinor, currency)
 		if err != nil {
 			return err
 		}
@@ -679,12 +806,17 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 			"text": msg.Text, "from": msg.From,
 			"provider_message_id": msg.ProviderMessageID,
 			"media_type":          msg.MediaType, "media_url": msg.MediaURL,
-			"received_at": msg.ReceivedAt,
+			"provider_media_id": msg.ProviderMediaID,
+			"mime_type":         msg.MIMEType,
+			"filename":          msg.Filename,
+			"caption":           msg.Caption,
+			"voice_note":        msg.VoiceNote,
+			"connection_id":     msg.ConnectionID.String(),
+			"received_at":       msg.ReceivedAt,
 		}
 		if saved != nil {
 			message["conversation_id"] = saved.ConversationID.String()
 		}
-		workflowService.EmitMessageReceived(ctx, msg.BusinessID, message)
 		return nil
 	}
 	whatsappService.SetInboundHook(ingestInboundWhatsApp)

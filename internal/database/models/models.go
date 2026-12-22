@@ -80,28 +80,28 @@ const (
 )
 
 type Business struct {
-	ID           uuid.UUID      `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
-	Name         string         `gorm:"type:varchar(200);not null" json:"name"`
-	Description  string         `gorm:"type:text;not null;default:''" json:"description"`
-	BusinessType string         `gorm:"type:varchar(100);not null" json:"business_type"`
-	Country      string         `gorm:"type:varchar(2);not null" json:"country"`
-	Currency     string         `gorm:"type:varchar(3);not null" json:"currency"`
-	Metadata     JSONB          `gorm:"type:jsonb;not null;default:'{}'" json:"metadata"`
-	DefaultLowStockThreshold int `gorm:"column:default_low_stock_threshold;not null;default:0" json:"default_low_stock_threshold"`
-	Status       BusinessStatus `gorm:"type:varchar(20);not null;default:active;index" json:"status"`
+	ID                       uuid.UUID      `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
+	Name                     string         `gorm:"type:varchar(200);not null" json:"name"`
+	Description              string         `gorm:"type:text;not null;default:''" json:"description"`
+	BusinessType             string         `gorm:"type:varchar(100);not null" json:"business_type"`
+	Country                  string         `gorm:"type:varchar(2);not null" json:"country"`
+	Currency                 string         `gorm:"type:varchar(3);not null" json:"currency"`
+	Metadata                 JSONB          `gorm:"type:jsonb;not null;default:'{}'" json:"metadata"`
+	DefaultLowStockThreshold int            `gorm:"column:default_low_stock_threshold;not null;default:0" json:"default_low_stock_threshold"`
+	Status                   BusinessStatus `gorm:"type:varchar(20);not null;default:active;index" json:"status"`
 	// Voluntary deletion recovery window. A workspace with status
 	// pending_deletion is scheduled for final deletion at DeletionScheduledFor.
-	DeletionRequestedAt  *time.Time       `gorm:"type:timestamptz" json:"deletion_requested_at,omitempty"`
-	DeletionScheduledFor *time.Time       `gorm:"type:timestamptz;index" json:"deletion_scheduled_for,omitempty"`
-	DeletionRequestedBy  *uuid.UUID       `gorm:"type:uuid" json:"-"`
+	DeletionRequestedAt  *time.Time `gorm:"type:timestamptz" json:"deletion_requested_at,omitempty"`
+	DeletionScheduledFor *time.Time `gorm:"type:timestamptz;index" json:"deletion_scheduled_for,omitempty"`
+	DeletionRequestedBy  *uuid.UUID `gorm:"type:uuid" json:"-"`
 	// DeletionDisabledChannels stores channel connection IDs disabled when the
 	// workspace entered pending_deletion, so recovery can restore only those
 	// whose stored credentials are still valid.
 	DeletionDisabledChannels JSONB            `gorm:"type:jsonb;not null;default:'[]'" json:"-"`
 	Memberships              []BusinessMember `gorm:"foreignKey:BusinessID" json:"-"`
-	CreatedAt            time.Time        `gorm:"not null;default:now()" json:"created_at"`
-	UpdatedAt            time.Time        `gorm:"not null;default:now()" json:"updated_at"`
-	DeletedAt            gorm.DeletedAt   `gorm:"index" json:"-"`
+	CreatedAt                time.Time        `gorm:"not null;default:now()" json:"created_at"`
+	UpdatedAt                time.Time        `gorm:"not null;default:now()" json:"updated_at"`
+	DeletedAt                gorm.DeletedAt   `gorm:"index" json:"-"`
 }
 
 type BusinessRole string
@@ -248,10 +248,10 @@ const (
 
 type ChannelWebhookEvent struct {
 	ID                uuid.UUID                 `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
-	ConnectionID      uuid.UUID                 `gorm:"type:uuid;not null;index" json:"connection_id"`
+	ConnectionID      uuid.UUID                 `gorm:"type:uuid;not null;index;uniqueIndex:uq_channel_webhook_event" json:"connection_id"`
 	Provider          string                    `gorm:"type:varchar(64);not null;index" json:"provider"`
 	ProviderEventType string                    `gorm:"type:varchar(64);not null;index" json:"provider_event_type"`
-	ProviderMessageID string                    `gorm:"type:varchar(128);not null;index" json:"provider_message_id"`
+	ProviderMessageID string                    `gorm:"type:varchar(128);not null;uniqueIndex:uq_channel_webhook_event" json:"provider_message_id"`
 	SignatureValid    bool                      `gorm:"not null;default:true" json:"signature_valid"`
 	Status            ChannelWebhookEventStatus `gorm:"type:varchar(32);not null;default:'queued';index" json:"status"`
 	RawPayload        JSONB                     `gorm:"type:jsonb;not null" json:"raw_payload"`

@@ -5,11 +5,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
+	"gorm.io/gorm"
 
 	"github.com/kuipid01/bizup/internal/database/models"
 	apperrors "github.com/kuipid01/bizup/internal/platform/errors"
@@ -101,4 +103,60 @@ func (s *Service) AppendAIAnalysisEvent(
 		RequestID: requestID.String(), Sequence: stored.Sequence,
 		EventType: stored.EventType, Payload: encoded, Completed: stored.Completed,
 	}, nil
+}
+
+func (s *Service) GetAIAnalysisRequest(ctx context.Context, businessID, userID, requestID uuid.UUID) (*AIQuery, error) {
+	if businessID == uuid.Nil || userID == uuid.Nil || requestID == uuid.Nil {
+		return nil, apperrors.Invalid(fmt.Errorf("business, user, and request identifiers are required"))
+	}
+	row, err := s.repo.AIQueryByRequest(ctx, businessID, userID, requestID)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, apperrors.NotFound(fmt.Errorf("AI request not found"))
+		}
+		return nil, err
+	}
+	return row, nil
+}
+
+func (s *Service) RegisterAIRequestCancel(requestID uuid.UUID, cancel context.CancelFunc) {
+	if requestID == uuid.Nil || cancel == nil {
+		return
+	}
+	s.cancelMu.Lock()
+	if s.cancelFuncs == nil {
+		s.cancelFuncs = make(map[uuid.UUID]context.CancelFunc)
+	}
+	s.cancelFuncs[requestID] = cancel
+	s.cancelMu.Unlock()
+}
+
+func (s *Service) UnregisterAIRequestCancel(requestID uuid.UUID) {
+	s.cancelMu.Lock()
+	delete(s.cancelFuncs, requestID)
+	s.cancelMu.Unlock()
+}
+
+func (s *Service) CancelAIAnalysisRequest(ctx context.Context, businessID, userID, requestID uuid.UUID) (*AIQuery, error) {
+	row, err := s.GetAIAnalysisRequest(ctx, businessID, userID, requestID)
+	if err != nil {
+		return nil, err
+	}
+	if row.Status != "pending" {
+		return row, nil
+	}
+	if _, err := s.AppendAIAnalysisEvent(ctx, row.ID, requestID, "analysis.cancelled", map[string]any{
+		"status":  "cancelled",
+		"message": "Cancelled by user.",
+	}, true); err != nil {
+		return nil, err
+	}
+	s.cancelMu.Lock()
+	cancel := s.cancelFuncs[requestID]
+	s.cancelMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	row.Status = "cancelled"
+	return row, nil
 }

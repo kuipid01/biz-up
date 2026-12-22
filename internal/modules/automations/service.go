@@ -5,15 +5,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/google/uuid"
 
+	"github.com/kuipid01/bizup/internal/database/models"
 	apperrors "github.com/kuipid01/bizup/internal/platform/errors"
 )
 
 // OrderPaidHook is invoked when a successful payment webhook is processed.
-type OrderPaidHook func(ctx context.Context, businessID uuid.UUID, reference string, amountMinor int64) error
+type OrderPaidHook func(ctx context.Context, businessID uuid.UUID, reference string, amountMinor int64, currency string) error
 
 // Service contains the business logic for automations, shipping, payment, and PayConnect.
 type Service struct {
@@ -421,26 +424,60 @@ func (s *Service) ProcessPayConnectWebhook(ctx context.Context, businessID uuid.
 		return apperrors.Invalid(fmt.Errorf("invalid payconnect webhook payload"))
 	}
 
-	// Log the webhook event as an automation log entry
-	log := AutomationLog{
-		BusinessID:  businessID,
-		TriggerData: payload,
-		Status:      "success",
-	}
-	_ = s.repo.CreateAutomationLog(ctx, log)
-
-	// PayConnect emits `payment.succeeded` with the canonical payment in `data`.
-	// Only a payment event may settle an order; a refund or chargeback that
-	// happens to carry a "succeeded" status must not.
 	status := strings.ToLower(strings.TrimSpace(event.Data.Status))
 	paymentEvent := strings.HasPrefix(event.Type, "payment.")
 	succeeded := event.Type == "payment.succeeded" || event.Type == "payment.success" ||
 		(paymentEvent && status == "succeeded") || status == "paid"
-	if succeeded {
-		if s.orderPaidHook != nil && event.Data.Reference != "" {
-			_ = s.orderPaidHook(ctx, businessID, event.Data.Reference, event.Data.Amount)
+	if !succeeded {
+		return nil
+	}
+
+	reference := strings.TrimSpace(event.Data.Reference)
+	if reference == "" {
+		return apperrors.Invalid(fmt.Errorf("payconnect payment reference is required"))
+	}
+
+	apiKey, baseURL, err := s.repo.GetPayConnectAPIKey(ctx, businessID)
+	if err != nil {
+		return apperrors.Forbidden(fmt.Errorf("PayConnect is not connected for this store"))
+	}
+
+	var payment payConnectVerifiedPayment
+	if err := payConnectRequest(ctx, baseURL, apiKey, http.MethodGet, "/payments/"+url.PathEscape(reference), nil, &payment); err != nil {
+		var apiErr *payconnectAPIError
+		if errors.As(err, &apiErr) {
+			if apiErr.Status == http.StatusUnauthorized || apiErr.Status == http.StatusForbidden {
+				return apperrors.Forbidden(fmt.Errorf("PayConnect rejected the verification request"))
+			}
+			if apiErr.Status == http.StatusNotFound {
+				return apperrors.Invalid(fmt.Errorf("PayConnect payment was not found"))
+			}
+			return apperrors.Unavailable(fmt.Errorf("verify PayConnect payment: %w", err))
+		}
+		return apperrors.Unavailable(fmt.Errorf("verify PayConnect payment: %w", err))
+	}
+
+	if err := payment.verify(reference, event.Data.Currency); err != nil {
+		return err
+	}
+	if s.orderPaidHook != nil {
+		if err := s.orderPaidHook(ctx, businessID, payment.Reference, payment.Amount, payment.Currency); err != nil {
+			_ = s.repo.CreateAutomationLog(ctx, AutomationLog{
+				BusinessID:  businessID,
+				TriggerData: models.JSONB(payload),
+				Status:      "failed",
+				ErrorMsg:    err.Error(),
+			})
+			return err
 		}
 	}
+
+	log := AutomationLog{
+		BusinessID:  businessID,
+		TriggerData: models.JSONB(payload),
+		Status:      "success",
+	}
+	_ = s.repo.CreateAutomationLog(ctx, log)
 	return nil
 }
 

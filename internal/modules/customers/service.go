@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 
+	"github.com/kuipid01/bizup/internal/platform/dbtx"
 	apperrors "github.com/kuipid01/bizup/internal/platform/errors"
 )
 
@@ -38,9 +39,9 @@ func (s *Service) SetEventSink(sink EventSink) {
 	s.sink = sink
 }
 
-func (s *Service) emitCustomerCreated(ctx context.Context, businessID uuid.UUID, customer *Customer) {
+func (s *Service) emitCustomerCreated(ctx context.Context, businessID uuid.UUID, customer *Customer) error {
 	if s == nil || s.sink == nil || customer == nil || businessID == uuid.Nil {
-		return
+		return nil
 	}
 	email := ""
 	if customer.Email != nil {
@@ -60,7 +61,9 @@ func (s *Service) emitCustomerCreated(ctx context.Context, businessID uuid.UUID,
 	if err := s.sink.EmitEvent(ctx, businessID, "customer.created", data, key); err != nil {
 		slog.Default().Warn("customer created event could not be emitted",
 			"customer_id", customer.ID.String(), "business_id", businessID.String(), "error", err)
+		return err
 	}
+	return nil
 }
 
 // --- Customer CRUD ---
@@ -89,10 +92,15 @@ func (s *Service) CreateCustomer(ctx context.Context, businessID uuid.UUID, dto 
 		Status:     status,
 	}
 
-	if err := s.repo.CreateCustomer(ctx, customer); err != nil {
+	err := dbtx.Transaction(ctx, s.repo.db, func(txCtx context.Context) error {
+		if err := s.repo.CreateCustomer(txCtx, customer); err != nil {
+			return err
+		}
+		return s.emitCustomerCreated(txCtx, businessID, customer)
+	})
+	if err != nil {
 		return nil, err
 	}
-	s.emitCustomerCreated(ctx, businessID, customer)
 	return customer, nil
 }
 

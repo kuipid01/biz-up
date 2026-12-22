@@ -15,6 +15,17 @@ import (
 	"github.com/kuipid01/bizup/internal/platform/ai"
 )
 
+type conversationLockContextKey struct{}
+
+func WithConversationLockHeld(ctx context.Context) context.Context {
+	return context.WithValue(ctx, conversationLockContextKey{}, true)
+}
+
+func ConversationLockHeld(ctx context.Context) bool {
+	held, _ := ctx.Value(conversationLockContextKey{}).(bool)
+	return held
+}
+
 // Store is the persistence and messaging boundary the AI assistant needs.
 // Keeping it as a narrow interface lets the worker package remain independent
 // of GORM and testable with an in-memory stub.
@@ -62,7 +73,7 @@ func (c Config) withDefaults() Config {
 		c.EnqueueBudget = 2 * time.Second
 	}
 	if c.RecentMessageLimit <= 0 {
-		c.RecentMessageLimit = 12
+		c.RecentMessageLimit = 20
 	}
 	if c.SmallCatalogueThreshold <= 0 {
 		c.SmallCatalogueThreshold = 40
@@ -93,6 +104,19 @@ type ConversationInfo struct {
 	// can check out. CustomerName is empty in that case, so the model never
 	// greets a buyer by their phone number or by a placeholder.
 	CustomerNameKnown bool
+	// Summary is the compact rolling conversation summary (Layer 2). It must
+	// never override structured business state from the database.
+	Summary ConversationSummary
+}
+
+// ConversationSummary is the compact rolling summary of conversational context
+// that is not already represented by structured business state.
+type ConversationSummary struct {
+	Preferences       []string `json:"preferences,omitempty"`
+	OpenRequests      []string `json:"open_requests,omitempty"`
+	Commitments       []string `json:"commitments,omitempty"`
+	Complaints        []string `json:"complaints,omitempty"`
+	ConversationNotes []string `json:"conversation_notes,omitempty"`
 }
 
 // ChatMessage is a single turn in the conversation history passed as context.
@@ -468,6 +492,7 @@ type CheckoutRequest struct {
 	BankAccountID    string
 	CustomerName     string
 	CustomerPhone    string
+	CustomerEmail    string
 	ConfirmationText string
 }
 

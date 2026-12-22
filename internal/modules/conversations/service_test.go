@@ -289,6 +289,19 @@ func (f *mockCustomerFinder) SetCustomerName(ctx context.Context, businessID, cu
 	return fmt.Errorf("customer not found")
 }
 
+// SetCustomerEmail stores the collected email on the mock customer so tests
+// can assert the AI saved a valid address exactly once.
+func (f *mockCustomerFinder) SetCustomerEmail(ctx context.Context, businessID, customerID uuid.UUID, email string) error {
+	for _, cust := range f.customers {
+		if cust.ID == customerID {
+			value := email
+			cust.Email = &value
+			return nil
+		}
+	}
+	return fmt.Errorf("customer not found")
+}
+
 type mockWhatsAppSender struct {
 	sent []whatsapp.SendMessageRequest
 }

@@ -142,6 +142,48 @@ func TestGeminiRetriesTransientFailure(t *testing.T) {
 	}
 }
 
+// TestGeminiGenerateStructuredIncludesAudio verifies that a provider-neutral
+// audio part reaches Gemini as inline_data, not as placeholder text.
+func TestGeminiGenerateStructuredIncludesAudio(t *testing.T) {
+	var captured map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&captured)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"{\"reply\":\"I understood the audio\"}"}]}}]}`))
+	}))
+	defer server.Close()
+
+	provider, err := NewGemini(GeminiConfig{APIKey: "test-key", BaseURL: server.URL})
+	if err != nil {
+		t.Fatalf("NewGemini() error = %v", err)
+	}
+	_, err = provider.GenerateStructured(context.Background(), Request{
+		Prompt: "Understand this customer request",
+		Audio:  []Audio{{MIME: "audio/ogg", Data: "YmFzZS02NA=="}},
+		Schema: map[string]any{"type": "OBJECT"},
+	})
+	if err != nil {
+		t.Fatalf("GenerateStructured audio error = %v", err)
+	}
+	contents, _ := captured["contents"].([]any)
+	if len(contents) == 0 {
+		t.Fatal("Gemini request missing contents")
+	}
+	user, _ := contents[0].(map[string]any)
+	parts, _ := user["parts"].([]any)
+	found := false
+	for _, raw := range parts {
+		part, _ := raw.(map[string]any)
+		inline, _ := part["inline_data"].(map[string]any)
+		if inline != nil && inline["mime_type"] == "audio/ogg" && inline["data"] == "YmFzZS02NA==" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("audio inline_data missing from Gemini request: %#v", captured)
+	}
+}
+
 func TestGeminiGenerateStructuredReturnsAPIError(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)

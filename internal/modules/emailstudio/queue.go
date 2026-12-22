@@ -100,6 +100,13 @@ func (s *Service) HandleEvent(ctx context.Context, businessID uuid.UUID, eventTy
 	}
 }
 
+// HandleBackgroundJob executes an email automation from a durable PostgreSQL
+// job instead of the in-memory delivery queue.
+func (s *Service) HandleBackgroundJob(ctx context.Context, businessID uuid.UUID, eventType string, payload map[string]any) error {
+	s.processEvent(ctx, businessID, eventType, payload)
+	return nil
+}
+
 // Drain waits until the queue is empty and no worker is mid-send, for tests and
 // orderly shutdown. Waiting on the queue alone would return while a send is
 // still being delivered and billed.

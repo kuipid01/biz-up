@@ -72,6 +72,25 @@ func customerGreetingName(conv *Conversation) string {
 	return name
 }
 
+// isWhatsAppWindowOpen reports whether the 24-hour customer-service window is
+// still open for a conversation, based on the customer's last inbound
+// message time. An unknown (zero) time is treated as open so normal
+// in-window replies keep working when no timestamp is available.
+func isWhatsAppWindowOpen(lastInbound, now time.Time) bool {
+	if lastInbound.IsZero() {
+		return true
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	return now.Sub(lastInbound.UTC()) < 24*time.Hour
+}
+
+// isWhatsAppWindowClosed is the inverse of isWhatsAppWindowOpen.
+func isWhatsAppWindowClosed(lastInbound, now time.Time) bool {
+	return !isWhatsAppWindowOpen(lastInbound, now)
+}
+
 // isWhatsAppWindowClosedError reports whether Meta refused the send because
 // the 24 hour customer-service window is closed. Only then may a template
 // replace the free-form text.
@@ -185,6 +204,9 @@ func (s *Service) NotifyPaymentReminder(ctx context.Context, businessID, orderID
 	if err != nil || conv == nil {
 		return err
 	}
+	if conv.Status != ConversationStatusAssistant {
+		return nil
+	}
 	order, err := s.orderGateway.GetOrder(ctx, businessID, orderID)
 	if err != nil || order == nil {
 		return err
@@ -260,16 +282,24 @@ type templateSweepRow struct {
 // listTemplateSweepConversations reads quiet WhatsApp conversations. A nil
 // result with no error means the repository cannot run the sweep (tests use
 // record-only stores); the sweep then does nothing.
-func (s *Service) listTemplateSweepConversations(ctx context.Context, before time.Time, limit int) ([]templateSweepRow, error) {
+func (s *Service) listTemplateSweepConversations(ctx context.Context, before, after time.Time, limit int) ([]templateSweepRow, error) {
 	lister, ok := s.repo.(interface {
-		ListQuietConversations(ctx context.Context, before time.Time, limit int) ([]templateSweepRow, error)
+		ListQuietConversations(ctx context.Context, before time.Time, rest ...interface{}) ([]templateSweepRow, error)
 	})
 	if !ok {
-		return nil, nil
+		lister2, ok2 := s.repo.(interface {
+			ListQuietConversations(ctx context.Context, before time.Time, limit int) ([]templateSweepRow, error)
+		})
+		if !ok2 {
+			return nil, nil
+		}
+		rows, err := lister2.ListQuietConversations(ctx, before, limit)
+		if err != nil {
+			return nil, err
+		}
+		return rows, nil
 	}
-	// The repository implementation lives in repository.go and returns rows
-	// in this package's sweep type.
-	rows, err := lister.ListQuietConversations(ctx, before, limit)
+	rows, err := lister.ListQuietConversations(ctx, before, after, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -282,7 +312,8 @@ func (s *Service) listTemplateSweepConversations(ctx context.Context, before tim
 func (s *Service) runAbandonedCartSweep(ctx context.Context) {
 	now := s.now().UTC()
 	before := now.Add(-24 * time.Hour)
-	rows, err := s.listTemplateSweepConversations(ctx, before, templateSweepLimit)
+	after := now.Add(-72 * time.Hour)
+	rows, err := s.listTemplateSweepConversations(ctx, before, after, templateSweepLimit)
 	if err != nil || len(rows) == 0 {
 		return
 	}
@@ -311,6 +342,9 @@ func (s *Service) notifyAbandonedCart(ctx context.Context, row templateSweepRow,
 	}
 	s.emitAbandonedCart(ctx, row.BusinessID, conv, draft)
 	if conv.Channel != "whatsapp" || conv.ChannelConnectionID == nil || conv.Status == ConversationStatusClosed {
+		return nil
+	}
+	if conv.Status != ConversationStatusAssistant {
 		return nil
 	}
 	name, params := s.abandonedCartTemplate(ctx, row.BusinessID, conv, draft)
@@ -381,7 +415,8 @@ func (s *Service) emitAbandonedCart(ctx context.Context, businessID uuid.UUID, c
 func (s *Service) runPaymentReminderSweep(ctx context.Context) {
 	now := s.now().UTC()
 	before := now.Add(-24 * time.Hour)
-	rows, err := s.listTemplateSweepConversations(ctx, before, templateSweepLimit)
+	after := now.Add(-7 * 24 * time.Hour)
+	rows, err := s.listTemplateSweepConversations(ctx, before, after, templateSweepLimit)
 	if err != nil || len(rows) == 0 {
 		return
 	}

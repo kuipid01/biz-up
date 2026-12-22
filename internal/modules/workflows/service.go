@@ -37,7 +37,22 @@ type Service struct {
 	// eventObservers see every processed outbox event once. Email Studio and
 	// the AI conversation assistant subscribe here so they share the workflow
 	// outbox instead of adding competing DB pollers.
-	eventObservers []func(ctx context.Context, businessID uuid.UUID, eventType string, data map[string]any)
+	eventObservers     []func(ctx context.Context, businessID uuid.UUID, eventType string, data map[string]any)
+	durableJobProvider func(eventType string, payload map[string]any) []BackgroundJobSpec
+	jobHandlers        map[string]BackgroundJobHandler
+}
+
+type BackgroundJobHandler func(context.Context, BackgroundJob) error
+
+func (s *Service) SetDurableJobProvider(provider func(eventType string, payload map[string]any) []BackgroundJobSpec) {
+	s.durableJobProvider = provider
+}
+
+func (s *Service) SetBackgroundJobHandler(kind string, handler BackgroundJobHandler) {
+	if s.jobHandlers == nil {
+		s.jobHandlers = make(map[string]BackgroundJobHandler)
+	}
+	s.jobHandlers[kind] = handler
 }
 
 // SetEventObserver replaces registered side consumers with a single observer.
@@ -73,7 +88,7 @@ func NewService(repo *Repository, userRepo *userRepo.Repository, deps Deps, logg
 	if dbd, ok := deps.(*DBDeps); ok {
 		safe.FindRiderFn = dbd.FindRider
 	}
-	return &Service{repo: repo, userRepo: userRepo, deps: deps, safeDeps: safe, logger: logger, metrics: NewMetrics(), workerCount: 4}
+	return &Service{repo: repo, userRepo: userRepo, deps: deps, safeDeps: safe, logger: logger, metrics: NewMetrics(), workerCount: 4, jobHandlers: make(map[string]BackgroundJobHandler)}
 }
 
 // SetWorkerCount bounds how many claimed events one batch processes at once.
@@ -85,6 +100,60 @@ func (s *Service) SetWorkerCount(count int) {
 }
 
 func (s *Service) Metrics() *Metrics { return s.metrics }
+
+// StartBackgroundWorkers claims durable jobs with PostgreSQL leases. In-process
+// handlers execute after the claim transaction commits, so crashes and
+// deployments leave unfinished work recoverable.
+func (s *Service) StartBackgroundWorkers(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		interval = time.Second
+	}
+	go func() {
+		workerID := observability.NewID()
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				jobs, err := s.repo.ClaimBackgroundJobs(ctx, workerID, 20, 10*time.Minute)
+				if err != nil {
+					s.logger.With("service", "workflows").Error("Background jobs could not be claimed",
+						"event", "background_jobs.claim_failed",
+						errorGroup("claim_failed", err.Error(), true),
+					)
+					continue
+				}
+				for i := range jobs {
+					job := jobs[i]
+					handler := s.jobHandlers[job.Kind]
+					if handler == nil {
+						_ = s.repo.FailBackgroundJob(ctx, job.ID, workerID, true,
+							"unsupported background job type: "+job.Kind, 0)
+						continue
+					}
+					runCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Minute)
+					err := handler(runCtx, job)
+					cancel()
+					if err == nil {
+						if err := s.repo.CompleteBackgroundJob(ctx, job.ID, workerID); err != nil {
+							s.logger.With("service", "workflows").Error("Background job completion could not be persisted",
+								"event", "background_job.complete_failed",
+								"job_id", job.ID,
+								errorGroup("persistence_error", err.Error(), true),
+							)
+						}
+						continue
+					}
+					attemptDelay := time.Duration(1<<min(job.Attempts, 5)) * time.Second
+					jitter := time.Duration((job.ID.String()[0] & 7)) * 100 * time.Millisecond
+					_ = s.repo.FailBackgroundJob(ctx, job.ID, workerID, false, err.Error(), attemptDelay+jitter)
+				}
+			}
+		}
+	}()
+}
 
 // ─── Workflow CRUD ───────────────────────────────────────────────────────────
 
@@ -854,7 +923,22 @@ func (s *Service) processClaimedEvent(ctx context.Context, event *Event, batchID
 		return eventStatusFailed, err
 	}
 
-	if markErr := s.repo.MarkEventProcessed(ctx, event.ID); markErr != nil {
+	payload := make(map[string]any)
+	if len(event.Payload) > 0 {
+		_ = json.Unmarshal(event.Payload, &payload)
+	}
+	payload["workflows_matched"] = outcome.WorkflowsMatched
+	var specs []BackgroundJobSpec
+	if s.durableJobProvider != nil {
+		specs = s.durableJobProvider(event.EventType, payload)
+	}
+	var markErr error
+	if len(specs) > 0 {
+		markErr = s.repo.CompleteEventWithJobs(ctx, event.ID, event.BusinessID, specs)
+	} else {
+		markErr = s.repo.MarkEventProcessed(ctx, event.ID)
+	}
+	if markErr != nil {
 		s.metrics.EventsFailed.Add(1)
 		log.Error("Automation event status could not be persisted",
 			"event", "event.status.persist_failed",
@@ -1036,18 +1120,18 @@ func (s *Service) processEvent(ctx context.Context, event *Event) (eventOutcome,
 			outcome.Status = eventStatusFailed
 			outcome.Err = err
 			if len(s.eventObservers) > 0 {
-		// Pass workflow match stats so downstream sinks (e.g. AI assistant)
-		// know whether an explicit automation workflow already handled this event.
-		observerCtx := make(map[string]any, len(execCtx)+1)
-		for k, v := range execCtx {
-			observerCtx[k] = v
-		}
-		observerCtx["workflows_matched"] = outcome.WorkflowsMatched
-		for _, observer := range s.eventObservers {
-			observer(ctx, event.BusinessID, event.EventType, observerCtx)
-		}
-	}
-	logEventCompleted(log, &outcome)
+				// Pass workflow match stats so downstream sinks (e.g. AI assistant)
+				// know whether an explicit automation workflow already handled this event.
+				observerCtx := make(map[string]any, len(execCtx)+1)
+				for k, v := range execCtx {
+					observerCtx[k] = v
+				}
+				observerCtx["workflows_matched"] = outcome.WorkflowsMatched
+				for _, observer := range s.eventObservers {
+					observer(ctx, event.BusinessID, event.EventType, observerCtx)
+				}
+			}
+			logEventCompleted(log, &outcome)
 			return outcome, err
 		}
 		if !created {

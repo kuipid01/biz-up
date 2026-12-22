@@ -1515,11 +1515,12 @@ func (r *Repository) AppendAIQueryEvent(
 				status = CASE
 					WHEN ? = false THEN status
 					WHEN ? = 'analysis.error' THEN 'failed'
+					WHEN ? = 'analysis.cancelled' THEN 'cancelled'
 					ELSE 'completed'
 				END
 			WHERE id = ? AND status = 'pending'
 			RETURNING event_sequence
-		`, completed, eventType, queryID).Scan(&sequence).Error; err != nil {
+		`, completed, eventType, eventType, queryID).Scan(&sequence).Error; err != nil {
 			return err
 		}
 		if sequence < 1 {

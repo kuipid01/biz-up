@@ -27,6 +27,16 @@ type assistantStoreAdapter struct {
 	svc *Service
 }
 
+func (a *assistantStoreAdapter) WithConversationLock(ctx context.Context, businessID, conversationID uuid.UUID, fn func() error) error {
+	locker, ok := a.svc.repo.(interface {
+		WithConversationLock(context.Context, uuid.UUID, uuid.UUID, func() error) error
+	})
+	if !ok {
+		return fn()
+	}
+	return locker.WithConversationLock(ctx, businessID, conversationID, fn)
+}
+
 func (a *assistantStoreAdapter) GetConversation(ctx context.Context, businessID, conversationID uuid.UUID) (*assistant.ConversationInfo, error) {
 	conv, err := a.svc.repo.GetConversationByID(ctx, businessID, conversationID)
 	if err != nil {
@@ -47,6 +57,9 @@ func (a *assistantStoreAdapter) GetConversation(ctx context.Context, businessID,
 		ChannelConnectionID: conv.ChannelConnectionID,
 		LastMessageAt:       conv.LastMessageAt,
 	}
+	// Rolling summary (Layer 2) is loaded from the database. It is context,
+	// never authoritative business state.
+	_ = json.Unmarshal(conv.ConversationSummary, &info.Summary)
 	if conv.Customer != nil {
 		// Only a real person's name is shown to the model. A phone-as-name
 		// placeholder (or the WhatsApp test placeholder) reads as "no name
@@ -210,12 +223,31 @@ func (a *assistantStoreAdapter) ConfirmPaidOrder(ctx context.Context, businessID
 }
 
 func (a *assistantStoreAdapter) SendAssistantReply(ctx context.Context, req assistant.ReplyRequest) (*assistant.ReplyResult, error) {
+	if assistant.ConversationLockHeld(ctx) {
+		return a.sendAssistantReplyLocked(ctx, req)
+	}
+	var result *assistant.ReplyResult
+	err := a.WithConversationLock(ctx, req.BusinessID, req.ConversationID, func() error {
+		var sendErr error
+		result, sendErr = a.sendAssistantReplyLocked(ctx, req)
+		return sendErr
+	})
+	return result, err
+}
+
+func (a *assistantStoreAdapter) sendAssistantReplyLocked(ctx context.Context, req assistant.ReplyRequest) (*assistant.ReplyResult, error) {
 	conv, err := a.svc.repo.GetConversationByID(ctx, req.BusinessID, req.ConversationID)
 	if err != nil {
 		return nil, err
 	}
 	if conv == nil {
 		return nil, fmt.Errorf("conversation not found")
+	}
+	// Human ownership is checked at the send boundary, not only when the job
+	// begins. This prevents Gemini output generated before takeover from being
+	// delivered after the merchant takes control.
+	if conv.Status != ConversationStatusAssistant {
+		return &assistant.ReplyResult{}, nil
 	}
 
 	// Idempotency guard: if this inbound message was already answered, return
@@ -312,9 +344,8 @@ func (a *assistantStoreAdapter) SendAssistantReply(ctx context.Context, req assi
 		cardsSent++
 	}
 
-	// Keep the conversation status as "assistant" so the AI continues handling
-	// follow-up turns unless a merchant or handover changes it.
-	conv.Status = ConversationStatusAssistant
+	// AI replies preserve the existing ownership state. They must never reset
+	// needs_human, you, or closed conversations back to assistant.
 	conv.LastMessageText = messageSummary(msg)
 	conv.LastMessageAt = a.svc.now().UTC()
 	_ = a.svc.repo.UpdateConversation(ctx, conv)
@@ -367,6 +398,19 @@ func (a *assistantStoreAdapter) updateMessage(ctx context.Context, msg *Conversa
 }
 
 func (a *assistantStoreAdapter) HandoverToHuman(ctx context.Context, req assistant.HandoverRequest) (*assistant.ReplyResult, error) {
+	if assistant.ConversationLockHeld(ctx) {
+		return a.handoverToHumanLocked(ctx, req)
+	}
+	var result *assistant.ReplyResult
+	err := a.WithConversationLock(ctx, req.BusinessID, req.ConversationID, func() error {
+		var handoverErr error
+		result, handoverErr = a.handoverToHumanLocked(ctx, req)
+		return handoverErr
+	})
+	return result, err
+}
+
+func (a *assistantStoreAdapter) handoverToHumanLocked(ctx context.Context, req assistant.HandoverRequest) (*assistant.ReplyResult, error) {
 	conv, err := a.svc.repo.GetConversationByID(ctx, req.BusinessID, req.ConversationID)
 	if err != nil {
 		return nil, err
@@ -437,23 +481,61 @@ func (a *assistantStoreAdapter) sendWhatsAppTextWithTemplate(ctx context.Context
 	if recipient == "" {
 		return nil
 	}
+
+	// Determine whether the 24-hour customer-service window is still open.
+	// When it is closed, Meta rejects free-form text, so prefer an approved
+	// template up front instead of failing first and retrying.
+	windowOpen := isWhatsAppWindowOpen(conv.LastMessageAt, a.svc.now().UTC())
+	trimmedTemplate := strings.TrimSpace(templateName)
+
+	// Window closed and an approved template is available: send the template
+	// directly. Free text would only be rejected by Meta.
+	if !windowOpen && trimmedTemplate != "" {
+		delivery, err := a.svc.whatsappSender.SendMessage(ctx, whatsapp.SendMessageRequest{
+			ConnectionID:    *conv.ChannelConnectionID,
+			Recipient:       recipient,
+			TemplateName:    trimmedTemplate,
+			TemplateParams:  templateParams,
+			MessageCategory: "utility",
+		})
+		if err != nil {
+			return err
+		}
+		if delivery != nil {
+			msg.ProviderMessageID = delivery.ProviderMessageID
+			msg.Status = string(delivery.Status)
+			appendTemplateNote(msg, trimmedTemplate)
+		}
+		return nil
+	}
+
+	// Window closed and no approved template: do not send ordinary free text.
+	// Record a clear failure so the caller can surface it and leave the
+	// conversation available for human intervention.
+	if !windowOpen && trimmedTemplate == "" {
+		return fmt.Errorf("whatsapp 24-hour window closed and no approved template configured")
+	}
+
+	// Window open (or unknown): send free-form text. If Meta still rejects
+	// it because the window is closed (131047) and a template was named,
+	// retry once with that template.
 	delivery, err := a.svc.whatsappSender.SendMessage(ctx, whatsapp.SendMessageRequest{
 		ConnectionID: *conv.ChannelConnectionID,
 		Recipient:    recipient,
 		Text:         text,
 	})
-	if err != nil && strings.TrimSpace(templateName) != "" && isWhatsAppWindowClosedError(err) {
+	if err != nil && trimmedTemplate != "" && isWhatsAppWindowClosedError(err) {
 		delivery, err = a.svc.whatsappSender.SendMessage(ctx, whatsapp.SendMessageRequest{
 			ConnectionID:    *conv.ChannelConnectionID,
 			Recipient:       recipient,
-			TemplateName:    strings.TrimSpace(templateName),
+			TemplateName:    trimmedTemplate,
 			TemplateParams:  templateParams,
 			MessageCategory: "utility",
 		})
 		if err == nil && delivery != nil {
 			msg.ProviderMessageID = delivery.ProviderMessageID
 			msg.Status = string(delivery.Status)
-			appendTemplateNote(msg, templateName)
+			appendTemplateNote(msg, trimmedTemplate)
 			return nil
 		}
 	}

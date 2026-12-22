@@ -2,13 +2,16 @@ package assistant
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
 
+	"github.com/kuipid01/bizup/internal/platform/ai"
 	"github.com/kuipid01/bizup/internal/platform/observability"
 )
 
@@ -27,6 +30,26 @@ const pipelineFailureReply = "Sorry — I couldn't finish that just now. I'm con
 //  5. Generate a grounded structured AI decision (reply, products, or handover).
 //  6. Persist the message to the inbox, broadcast SSE, and dispatch on WhatsApp.
 func (s *Sink) processJob(ctx context.Context, workerID int, job replyJob) {
+	if locker, ok := s.store.(interface {
+		WithConversationLock(context.Context, uuid.UUID, uuid.UUID, func() error) error
+	}); ok && job.conversationID != uuid.Nil {
+		_ = locker.WithConversationLock(ctx, job.businessID, job.conversationID, func() error {
+			s.processJobUnlocked(WithConversationLockHeld(ctx), workerID, job)
+			return nil
+		})
+		return
+	}
+	if job.conversationID != uuid.Nil {
+		key := job.businessID.String() + ":" + job.conversationID.String()
+		raw, _ := s.conversationLocks.LoadOrStore(key, &sync.Mutex{})
+		lock := raw.(*sync.Mutex)
+		lock.Lock()
+		defer lock.Unlock()
+	}
+	s.processJobUnlocked(ctx, workerID, job)
+}
+
+func (s *Sink) processJobUnlocked(ctx context.Context, workerID int, job replyJob) {
 	if job.orderID != uuid.Nil {
 		s.processPaidOrder(ctx, workerID, job)
 		return
@@ -79,6 +102,66 @@ func (s *Sink) processJob(ctx context.Context, workerID int, job replyJob) {
 	// Step 2: Deduplicate using deterministic client_id on conversation_messages
 	// so event retries never produce duplicate WhatsApp replies.
 	clientID := buildAssistantClientID(job)
+	// Unsupported media is acknowledged and handed to a human rather than sent
+	// to the model as empty or fabricated attachment content.
+	switch strings.ToLower(strings.TrimSpace(job.mediaType)) {
+	case "video", "document", "sticker":
+		if s.mediaResolver != nil {
+			if _, err := s.mediaResolver(runCtx, job.businessID, conv.ID, job.connectionID,
+				job.providerMessageID, job.providerMediaID, job.mediaType, job.mediaURL, job.mimeType); err != nil {
+				log.Error("AI assistant could not permanently store unsupported media",
+					"event", "assistant.media.storage_failed",
+					"error", observability.RedactText(err.Error()),
+				)
+			}
+		}
+		s.executeHandover(runCtx, log, conv, clientID, assistantDecision{
+			ReplyText:      "Thanks for sharing that file. I can't review this type of attachment automatically yet, but I've received it and will connect you with someone who can help.",
+			HandoverReason: "Received unsupported media attachment: " + strings.ToLower(strings.TrimSpace(job.mediaType)),
+		}, started)
+		return
+	}
+
+	var audio []ai.Audio
+	var images []ai.Image
+	if strings.EqualFold(strings.TrimSpace(job.mediaType), "image") && s.mediaResolver != nil {
+		resolved, err := s.mediaResolver(runCtx, job.businessID, conv.ID, job.connectionID,
+			job.providerMessageID, job.providerMediaID, job.mediaType, job.mediaURL, job.mimeType)
+		if err == nil && resolved != nil && len(resolved.Data) > 0 {
+			mime := strings.TrimSpace(resolved.MIME)
+			if !strings.HasPrefix(strings.ToLower(mime), "image/") {
+				mime = "image/jpeg"
+			}
+			images = append(images, ai.Image{MIME: mime, Data: base64.StdEncoding.EncodeToString(resolved.Data)})
+		}
+	}
+	if strings.EqualFold(strings.TrimSpace(job.mediaType), "audio") && s.mediaResolver != nil {
+		resolved, err := s.mediaResolver(runCtx, job.businessID, conv.ID, job.connectionID,
+			job.providerMessageID, job.providerMediaID, job.mediaType, job.mediaURL, job.mimeType)
+		if err != nil {
+			log.Error("AI assistant could not resolve inbound audio",
+				"event", "assistant.media.resolve_failed",
+				"error", observability.RedactText(err.Error()),
+			)
+			s.executeHandover(runCtx, log, conv, clientID, assistantDecision{
+				ReplyText:      "Thanks for the audio. I couldn't process it clearly just now, so I've connected you with someone from our team.",
+				HandoverReason: "Audio media could not be processed: " + err.Error(),
+			}, started)
+			return
+		}
+		if resolved == nil || len(resolved.Data) == 0 {
+			s.executeHandover(runCtx, log, conv, clientID, assistantDecision{
+				ReplyText:      "Thanks for the audio. I couldn't process it clearly just now, so I've connected you with someone from our team.",
+				HandoverReason: "Audio media download returned no content",
+			}, started)
+			return
+		}
+		mime := strings.TrimSpace(resolved.MIME)
+		if !strings.HasPrefix(strings.ToLower(mime), "audio/") {
+			mime = "audio/ogg"
+		}
+		audio = append(audio, ai.Audio{MIME: mime, Data: base64.StdEncoding.EncodeToString(resolved.Data)})
+	}
 	if clientID != "" {
 		exists, err := s.store.HasMessageByClientID(runCtx, conv.ID, clientID)
 		if err != nil {
@@ -160,7 +243,7 @@ func (s *Sink) processJob(ctx context.Context, workerID int, job replyJob) {
 	// Step 6: Ask AI for a grounded decision (reply, products, cart edit, checkout
 	// or handover). The model may search the live shop before it answers, so a
 	// big catalogue or an odd word never becomes a guessed answer.
-	decision, products, err := s.generateDecisionWithLookup(runCtx, log, business, conv, history, products, orderCtx, job.text, job.mediaType)
+	decision, products, err := s.generateDecisionWithLookup(runCtx, log, business, conv, history, products, orderCtx, job.text, job.mediaType, audio, images)
 	if err != nil {
 		log.Error("AI assistant reply generation failed",
 			"event", "assistant.ai.failed",

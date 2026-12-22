@@ -12,6 +12,7 @@ import (
 	"gorm.io/gorm/clause"
 
 	"github.com/kuipid01/bizup/internal/database/models"
+	"github.com/kuipid01/bizup/internal/platform/dbtx"
 	apperrors "github.com/kuipid01/bizup/internal/platform/errors"
 )
 
@@ -22,6 +23,7 @@ type Repository struct {
 func NewRepository(db *gorm.DB) *Repository { return &Repository{db: db} }
 
 func (r *Repository) DB() *gorm.DB { return r.db }
+
 // BusinessActive reports whether the workspace still accepts new automation
 // work. Pending-deletion, suspended and closed workspaces return false.
 func (r *Repository) BusinessActive(ctx context.Context, businessID uuid.UUID) (bool, error) {
@@ -33,7 +35,6 @@ func (r *Repository) BusinessActive(ctx context.Context, businessID uuid.UUID) (
 	}
 	return count > 0, nil
 }
-
 
 // ─── Workflows ───────────────────────────────────────────────────────────────
 
@@ -87,7 +88,11 @@ func (r *Repository) UpdateDraft(ctx context.Context, businessID, workflowID uui
 }
 
 func (r *Repository) DeleteWorkflow(ctx context.Context, businessID, workflowID uuid.UUID) error {
-	res := r.db.WithContext(ctx).
+	db := dbtx.DB(ctx, r.db)
+	if db == nil {
+		return fmt.Errorf("workflow database is not configured")
+	}
+	res := db.
 		Where("id = ? AND business_id = ?", workflowID, businessID).
 		Delete(&Workflow{})
 	if res.Error != nil {
@@ -314,7 +319,11 @@ func (r *Repository) InsertEvent(ctx context.Context, event *Event) (bool, error
 	if event.AvailableAt.IsZero() {
 		event.AvailableAt = time.Now().UTC()
 	}
-	res := r.db.WithContext(ctx).
+	db := dbtx.DB(ctx, r.db)
+	if db == nil {
+		return false, fmt.Errorf("workflow database is not configured")
+	}
+	res := db.
 		Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "dedupe_key"}}, DoNothing: true}).
 		Create(event)
 	if res.Error != nil {
@@ -365,6 +374,138 @@ func (r *Repository) MarkEventProcessed(ctx context.Context, eventID uuid.UUID) 
 	now := time.Now().UTC()
 	return r.db.WithContext(ctx).Model(&Event{}).Where("id = ?", eventID).
 		Updates(map[string]any{"status": "processed", "processed_at": now, "last_error": ""}).Error
+}
+
+type BackgroundJobSpec struct {
+	Kind           string
+	Payload        models.JSONB
+	IdempotencyKey string
+	MaxAttempts    int
+	RunAfter       time.Time
+}
+
+// CompleteEventWithJobs atomically commits downstream work and completion of
+// the source outbox event. Neither durable handoff can happen without the other.
+func (r *Repository) CompleteEventWithJobs(ctx context.Context, eventID uuid.UUID, businessID uuid.UUID, specs []BackgroundJobSpec) error {
+	now := time.Now().UTC()
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		for _, spec := range specs {
+			if spec.Kind == "" || spec.IdempotencyKey == "" {
+				return fmt.Errorf("background job kind and idempotency key are required")
+			}
+			maxAttempts := spec.MaxAttempts
+			if maxAttempts <= 0 {
+				maxAttempts = 5
+			}
+			runAfter := spec.RunAfter
+			if runAfter.IsZero() {
+				runAfter = now
+			}
+			sourceEventID := eventID
+			job := BackgroundJob{
+				BusinessID: businessID, SourceEventID: &sourceEventID,
+				Kind: spec.Kind, Payload: spec.Payload,
+				Status: BackgroundJobPending, IdempotencyKey: spec.IdempotencyKey,
+				MaxAttempts: maxAttempts, RunAfter: runAfter,
+			}
+			res := tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "idempotency_key"}}, DoNothing: true}).Create(&job)
+			if res.Error != nil {
+				return fmt.Errorf("create background job: %w", res.Error)
+			}
+		}
+		result := tx.Model(&Event{}).Where("id = ?", eventID).
+			Updates(map[string]any{"status": "processed", "processed_at": now, "last_error": ""})
+		if result.Error != nil {
+			return fmt.Errorf("mark event processed: %w", result.Error)
+		}
+		return nil
+	})
+}
+
+func (r *Repository) ClaimBackgroundJobs(ctx context.Context, workerID string, limit int, lease time.Duration) ([]BackgroundJob, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	now := time.Now().UTC()
+	leaseExpires := now.Add(lease)
+	var jobs []BackgroundJob
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).
+			Where("status = 'pending' AND run_after <= ?", now).
+			Or("status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?", now).
+			Order("run_after ASC, created_at ASC").Limit(limit).Find(&jobs).Error; err != nil {
+			return err
+		}
+		if len(jobs) == 0 {
+			return nil
+		}
+		ids := make([]uuid.UUID, 0, len(jobs))
+		for i := range jobs {
+			ids = append(ids, jobs[i].ID)
+		}
+		if err := tx.Model(&BackgroundJob{}).Where("id IN ?", ids).Updates(map[string]any{
+			"status": "running", "locked_at": now, "locked_by": workerID,
+			"lease_expires_at": leaseExpires, "attempts": gorm.Expr("attempts + 1"),
+			"started_at": now, "updated_at": now,
+		}).Error; err != nil {
+			return err
+		}
+		return tx.Where("id IN ?", ids).Find(&jobs).Error
+	})
+	if err != nil {
+		return nil, fmt.Errorf("claim background jobs: %w", err)
+	}
+	return jobs, nil
+}
+
+func (r *Repository) CompleteBackgroundJob(ctx context.Context, jobID uuid.UUID, workerID string) error {
+	now := time.Now().UTC()
+	result := r.db.WithContext(ctx).Model(&BackgroundJob{}).
+		Where("id = ? AND status = 'running' AND locked_by = ?", jobID, workerID).
+		Updates(map[string]any{
+			"status": "completed", "completed_at": now, "locked_at": nil,
+			"locked_by": "", "lease_expires_at": nil, "last_error": "", "updated_at": now,
+		})
+	if result.Error != nil {
+		return fmt.Errorf("complete background job: %w", result.Error)
+	}
+	if result.RowsAffected == 0 {
+		return fmt.Errorf("background job lease was lost")
+	}
+	return nil
+}
+
+func (r *Repository) FailBackgroundJob(ctx context.Context, jobID uuid.UUID, workerID string, permanent bool, message string, retryAfter time.Duration) error {
+	now := time.Now().UTC()
+	var job BackgroundJob
+	if err := r.db.WithContext(ctx).Where("id = ? AND locked_by = ?", jobID, workerID).Take(&job).Error; err != nil {
+		return fmt.Errorf("load background job: %w", err)
+	}
+	status := BackgroundJobPending
+	runAfter := now.Add(retryAfter)
+	lockedAt := (*time.Time)(nil)
+	lockedBy := ""
+	leaseExpires := (*time.Time)(nil)
+	completedAt := (*time.Time)(nil)
+	if permanent || job.Attempts >= job.MaxAttempts {
+		status = BackgroundJobDead
+		runAfter = now
+		completedAt = &now
+	}
+	result := r.db.WithContext(ctx).Model(&BackgroundJob{}).
+		Where("id = ? AND status = 'running' AND locked_by = ?", jobID, workerID).
+		Updates(map[string]any{
+			"status": status, "run_after": runAfter, "locked_at": lockedAt,
+			"locked_by": lockedBy, "lease_expires_at": leaseExpires,
+			"completed_at": completedAt, "last_error": message, "updated_at": now,
+		})
+	if result.Error != nil {
+		return fmt.Errorf("fail background job: %w", result.Error)
+	}
+	if result.RowsAffected == 0 {
+		return fmt.Errorf("background job lease was lost")
+	}
+	return nil
 }
 
 func (r *Repository) MarkEventFailed(ctx context.Context, eventID uuid.UUID, attempts int, message string) error {

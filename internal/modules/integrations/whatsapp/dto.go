@@ -72,12 +72,18 @@ type NormalizedInboundMessage struct {
 	ConnectionID      uuid.UUID       `json:"connection_id"`
 	BusinessID        uuid.UUID       `json:"business_id"`
 	ProviderMessageID string          `json:"provider_message_id"`
+	ProviderMediaID   string          `json:"provider_media_id,omitempty"`
 	CustomerID        *uuid.UUID      `json:"customer_id,omitempty"`
 	From              string          `json:"from"`
 	To                string          `json:"to"`
 	Text              string          `json:"text,omitempty"`
 	MediaType         string          `json:"media_type,omitempty"`
 	MediaURL          string          `json:"media_url,omitempty"`
+	MIMEType          string          `json:"mime_type,omitempty"`
+	Filename          string          `json:"filename,omitempty"`
+	Caption           string          `json:"caption,omitempty"`
+	DurationSeconds   int64           `json:"duration_seconds,omitempty"`
+	VoiceNote         bool            `json:"voice_note,omitempty"`
 	Direction         string          `json:"direction"`
 	ReceivedAt        time.Time       `json:"received_at"`
 	RawPayload        json.RawMessage `json:"raw_payload"`
