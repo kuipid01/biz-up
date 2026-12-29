@@ -294,6 +294,7 @@ func (s *Service) selectDatasets(
 		catalogue, question, contextJSON,
 	)
 	response, err := s.aiProvider.GenerateStructured(ctx, ai.Request{
+		BusinessID:        businessID,
 		SystemInstruction: datasetSelectionSystemPrompt,
 		Prompt:            prompt,
 		Schema:            datasetSelectionSchema(maxDatasets),
@@ -359,6 +360,7 @@ func (s *Service) analyzeRetrievedDatasets(
 	response, err := s.aiProvider.GenerateStructured(ctx, ai.Request{
 		SystemInstruction: aiAnalystSystemPrompt,
 		Prompt:            string(input),
+		BusinessID:        businessID,
 		Schema:            presentationSchemaForDatasets(datasets),
 		Temperature:       0.2,
 		PromptCacheKey:    "bizup-analytics-ui-presentation-v" + uiComponentCatalogueVersion,

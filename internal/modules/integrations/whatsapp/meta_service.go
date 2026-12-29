@@ -984,7 +984,23 @@ func (s *Service) handleMetaMessage(
 		ProviderMessageID: providerMessageID,
 		Status:            models.ChannelMessageDeliveryStatusDelivered,
 	}
-	inserted, err := s.repository.PersistInboundRecords(ctx, event, delivery)
+	workPayload, _ := json.Marshal(map[string]any{
+		"connection_id":       connection.ID.String(),
+		"business_id":         connection.BusinessID.String(),
+		"provider_message_id": providerMessageID,
+		"provider_media_id":   providerMediaID,
+		"provider":            ProviderMetaCloud,
+		"from":                from,
+		"to":                  connection.PhoneNumber,
+		"text":                text,
+		"media_type":          mediaType,
+		"media_url":           mediaURL,
+		"mime_type":           mimeType,
+		"filename":            filename,
+		"caption":             caption,
+		"received_at":         s.now().UTC(),
+	})
+	inserted, err := s.repository.PersistInboundRecords(ctx, event, delivery, models.JSONB(workPayload))
 	if err != nil {
 		return fmt.Errorf("persist meta inbound webhook: %w", err)
 	}
@@ -1015,6 +1031,11 @@ func (s *Service) handleMetaMessage(
 			_ = s.repository.UpdateWebhookEventStatus(ctx, connection.ID, providerMessageID, models.ChannelWebhookEventStatusFailed)
 			return fmt.Errorf("process meta inbound webhook: %w", err)
 		}
+	}
+	if completer, ok := s.repository.(interface {
+		CompleteInboundWorkByProvider(context.Context, uuid.UUID, string) error
+	}); ok {
+		_ = completer.CompleteInboundWorkByProvider(ctx, connection.ID, providerMessageID)
 	}
 	if err := s.repository.UpdateWebhookEventStatus(ctx, connection.ID, providerMessageID, models.ChannelWebhookEventStatusProcessed); err != nil {
 		return fmt.Errorf("mark meta inbound webhook processed: %w", err)

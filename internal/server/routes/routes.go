@@ -237,6 +237,16 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 	} else {
 		logger.Info("AI product draft provider disabled", "reason", "no GEMINI_API_KEY or OPENAI_API_KEY is set")
 	}
+	providerGate := assistant.NewProviderGate(assistant.GateConfig{
+		MaxConcurrent:        cfg.GeminiMaxConcurrent,
+		RequestsPerMinute:    cfg.GeminiRequestsPerMinute,
+		InputTokensPerMinute: cfg.GeminiInputTokensPerMinute,
+		Provider:             aiProviderName,
+		Model:                aiModelName,
+		DB:                   db,
+		Cooldown:             cfg.GeminiCooldown,
+	})
+	draftProvider = assistant.NewGatewayProvider(draftProvider, providerGate)
 	catalogueDrafter := catalogueservice.NewDrafter(draftProvider)
 	catalogueService := catalogueservice.New(cataloguerepository.New(db))
 	catalogue := cataloguehandler.New(
@@ -384,6 +394,7 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 	// progress posts) are signed with the same secret as API tokens.
 	conversationService.SetOrderLinkSecret(cfg.JWTSecret)
 	conversationService.SetWhatsAppTemplates(cfg.MetaTemplateOrderConfirmed, cfg.MetaTemplateDeliveryUpdate, cfg.MetaTemplatePaymentReminder, cfg.MetaTemplateAbandonedCart)
+	conversationService.SetConversationCoalesceWindow(cfg.ConversationCoalesce)
 	if draftProvider != nil {
 		conversationService.SetConversationSummarizer(conversations.NewGeminiConversationSummarizer(draftProvider))
 	}
@@ -554,6 +565,18 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 		draftProvider,
 		billingService,
 		logger.With("module", "assistant"),
+		assistant.Config{
+			ConversationWorkers:   cfg.ConversationWorkers,
+			ClaimBatch:            cfg.ConversationClaimBatch,
+			MaxBatch:              cfg.ConversationMaxBatch,
+			MaxTurnAttempts:       cfg.ConversationMaxAttempts,
+			CoalesceWindow:        cfg.ConversationCoalesce,
+			TurnLease:             cfg.ConversationLease,
+			LeaseRenewInterval:    cfg.ConversationLeaseRenewInterval,
+			OutboundWorkers:       cfg.OutboundWorkers,
+			OutboundMaxAttempts:   cfg.OutboundMaxAttempts,
+			WhatsAppRatePerSecond: cfg.WhatsAppRatePerSecond,
+		},
 	)
 	assistantSink.SetMediaResolver(func(ctx context.Context, businessID, conversationID, connectionID uuid.UUID, providerMessageID, providerMediaID, mediaKind, mediaURL, mimeType string) (*assistant.ResolvedMedia, error) {
 		publicURL, resolvedMIME, err := whatsappService.ResolveInboundMedia(ctx, connectionID, providerMediaID, mediaKind, mediaURL, mimeType)
@@ -589,12 +612,8 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 		suffix := hex.EncodeToString(sum[:])
 		specs := make([]workflows.BackgroundJobSpec, 0, 2)
 		if eventType == "message.received" {
-			specs = append(specs, workflows.BackgroundJobSpec{
-				Kind:           "assistant.reply",
-				Payload:        models.JSONB(raw),
-				IdempotencyKey: "assistant:reply:" + suffix,
-				MaxAttempts:    5,
-			})
+			// AI replies are no longer per-message jobs. The durable conversation
+			// pipeline claims conversations and coalesces bursts into turns.
 			// Schedule a summary only when enough new messages have accumulated
 			// since the last watermark. Bucket the idempotency key by hour so a
 			// burst does not create one job per message.
@@ -644,13 +663,6 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 		}
 		return specs
 	})
-	workflowService.SetBackgroundJobHandler("assistant.reply", func(ctx context.Context, job workflows.BackgroundJob) error {
-		payload := make(map[string]any)
-		if err := json.Unmarshal(job.Payload, &payload); err != nil {
-			return fmt.Errorf("decode assistant reply job: %w", err)
-		}
-		return assistantSink.HandleBackgroundJob(ctx, job.BusinessID, payload)
-	})
 	workflowService.SetBackgroundJobHandler("assistant.paid_order", func(ctx context.Context, job workflows.BackgroundJob) error {
 		payload := make(map[string]any)
 		if err := json.Unmarshal(job.Payload, &payload); err != nil {
@@ -671,6 +683,19 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 		}
 		return conversationService.SummarizeConversation(ctx, job.BusinessID, convID)
 	})
+	workflowService.SetBackgroundJobHandler("workflow.resume", func(ctx context.Context, job workflows.BackgroundJob) error {
+		payload := make(map[string]any)
+		if err := json.Unmarshal(job.Payload, &payload); err != nil {
+			return fmt.Errorf("decode workflow resume job: %w", err)
+		}
+		executionIDText, _ := payload["execution_id"].(string)
+		executionID, err := uuid.Parse(executionIDText)
+		if err != nil {
+			return fmt.Errorf("invalid workflow execution id: %w", err)
+		}
+		resumeNodeID, _ := payload["resume_node_id"].(string)
+		return workflowService.ResumeWaitingExecution(ctx, job.BusinessID, executionID, resumeNodeID)
+	})
 	workflowService.SetBackgroundJobHandler("email.send", func(ctx context.Context, job workflows.BackgroundJob) error {
 		payload := make(map[string]any)
 		if err := json.Unmarshal(job.Payload, &payload); err != nil {
@@ -686,9 +711,20 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 	customerService.SetEventSink(workflowService)
 	conversationService.SetEventSink(workflowService)
 	dispatcherCtx, stopDispatcher := context.WithCancel(context.Background())
+	providerGate.StartReservationJanitor(dispatcherCtx, 30*time.Second)
 	workflowService.StartDispatcher(dispatcherCtx, 2*time.Second)
+	// Durable conversation pipeline: conversation-keyed AI turn workers and a
+	// separate outbound WhatsApp delivery worker pool. Both poll PostgreSQL,
+	// so a restart or crash recovers unfinished work.
 	// Durable jobs survive API restarts and are claimed with PostgreSQL leases.
+	// Each kind gets its own worker pool so slow AI replies cannot block
+	// paid-order confirmation, conversation summaries or email sends.
+	workflowService.SetBackgroundJobWorkers("assistant.reply", 8)
+	workflowService.SetBackgroundJobWorkers("assistant.paid_order", 8)
+	workflowService.SetBackgroundJobWorkers("conversation.summary", 2)
+	workflowService.SetBackgroundJobWorkers("email.send", 4)
 	workflowService.StartBackgroundWorkers(dispatcherCtx, time.Second)
+	assistantSink.StartPipeline(dispatcherCtx)
 	// Template sweeps remind quiet carts and unpaid orders hourly. The
 	// fallback itself (131047 -> template) needs no schedule; it runs inside
 	// every customer send.
@@ -820,6 +856,7 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 		return nil
 	}
 	whatsappService.SetInboundHook(ingestInboundWhatsApp)
+	whatsappService.StartInboundRecovery(dispatcherCtx, time.Second)
 	if !strings.EqualFold(cfg.Environment, "production") {
 		processPending := func(ctx context.Context) (int, error) {
 			return workflowService.ProcessPendingEvents(ctx, 25)

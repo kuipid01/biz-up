@@ -145,9 +145,17 @@ type Event struct {
 	LastError   string       `gorm:"type:text;not null;default:''" json:"last_error,omitempty"`
 	// TraceID/RequestID preserve the originating request across asynchronous
 	// outbox processing, so logs stay correlated after the HTTP call ends.
-	TraceID   string    `gorm:"type:varchar(64);not null;default:''" json:"trace_id,omitempty"`
-	RequestID string    `gorm:"type:varchar(64);not null;default:''" json:"request_id,omitempty"`
-	CreatedAt time.Time `gorm:"not null;default:now()" json:"created_at"`
+	TraceID        string     `gorm:"type:varchar(64);not null;default:''" json:"trace_id,omitempty"`
+	RequestID      string     `gorm:"type:varchar(64);not null;default:''" json:"request_id,omitempty"`
+	CreatedAt      time.Time  `gorm:"not null;default:now()" json:"created_at"`
+	LockedBy       string     `gorm:"type:varchar(128);not null;default:''" json:"locked_by,omitempty"`
+	LockedAt       *time.Time `gorm:"type:timestamptz" json:"locked_at,omitempty"`
+	LeaseExpiresAt *time.Time `gorm:"type:timestamptz" json:"lease_expires_at,omitempty"`
+	AttemptCount   int        `gorm:"not null;default:0" json:"attempt_count"`
+	MaxAttempts    int        `gorm:"not null;default:8" json:"max_attempts"`
+	NextAttemptAt  *time.Time `gorm:"type:timestamptz" json:"next_attempt_at,omitempty"`
+	DeadLetteredAt *time.Time `gorm:"type:timestamptz" json:"dead_lettered_at,omitempty"`
+	FencingToken   int64      `gorm:"not null;default:0" json:"fencing_token"`
 }
 
 func (Event) TableName() string { return "automation_events" }
@@ -185,20 +193,32 @@ type BackgroundJob struct {
 func (BackgroundJob) TableName() string { return "background_jobs" }
 
 type Execution struct {
-	ID              uuid.UUID       `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
-	BusinessID      uuid.UUID       `gorm:"type:uuid;not null;index" json:"business_id"`
-	WorkflowID      uuid.UUID       `gorm:"type:uuid;not null;index" json:"workflow_id"`
-	WorkflowVersion int             `gorm:"not null" json:"workflow_version"`
-	EventID         *uuid.UUID      `gorm:"type:uuid" json:"event_id,omitempty"`
-	TriggerType     string          `gorm:"type:varchar(64);not null;default:''" json:"trigger_type"`
-	Status          ExecutionStatus `gorm:"type:varchar(20);not null;default:'pending'" json:"status"`
-	Mode            string          `gorm:"type:varchar(20);not null;default:'live'" json:"mode"`
-	Context         models.JSONB    `gorm:"type:jsonb;not null;default:'{}'" json:"-"`
-	Error           string          `gorm:"type:text;not null;default:''" json:"error,omitempty"`
-	CorrelationID   string          `gorm:"type:varchar(64);not null;default:''" json:"correlation_id"`
-	StartedAt       *time.Time      `gorm:"type:timestamptz" json:"started_at,omitempty"`
-	FinishedAt      *time.Time      `gorm:"type:timestamptz" json:"finished_at,omitempty"`
-	CreatedAt       time.Time       `gorm:"not null;default:now()" json:"created_at"`
+	ID                      uuid.UUID       `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
+	BusinessID              uuid.UUID       `gorm:"type:uuid;not null;index" json:"business_id"`
+	WorkflowID              uuid.UUID       `gorm:"type:uuid;not null;index" json:"workflow_id"`
+	WorkflowVersion         int             `gorm:"not null" json:"workflow_version"`
+	EventID                 *uuid.UUID      `gorm:"type:uuid" json:"event_id,omitempty"`
+	TriggerType             string          `gorm:"type:varchar(64);not null;default:''" json:"trigger_type"`
+	Status                  ExecutionStatus `gorm:"type:varchar(20);not null;default:'pending'" json:"status"`
+	Mode                    string          `gorm:"type:varchar(20);not null;default:'live'" json:"mode"`
+	Context                 models.JSONB    `gorm:"type:jsonb;not null;default:'{}'" json:"-"`
+	Error                   string          `gorm:"type:text;not null;default:''" json:"error,omitempty"`
+	CorrelationID           string          `gorm:"type:varchar(64);not null;default:''" json:"correlation_id"`
+	StartedAt               *time.Time      `gorm:"type:timestamptz" json:"started_at,omitempty"`
+	FinishedAt              *time.Time      `gorm:"type:timestamptz" json:"finished_at,omitempty"`
+	CreatedAt               time.Time       `gorm:"not null;default:now()" json:"created_at"`
+	LockedBy                string          `gorm:"type:varchar(128);not null;default:''" json:"locked_by,omitempty"`
+	LockedAt                *time.Time      `gorm:"type:timestamptz" json:"locked_at,omitempty"`
+	LeaseExpiresAt          *time.Time      `gorm:"type:timestamptz" json:"lease_expires_at,omitempty"`
+	FencingToken            int64           `gorm:"not null;default:0" json:"fencing_token"`
+	AttemptCount            int             `gorm:"not null;default:0" json:"attempt_count"`
+	MaxAttempts             int             `gorm:"not null;default:5" json:"max_attempts"`
+	NextAttemptAt           *time.Time      `gorm:"type:timestamptz" json:"next_attempt_at,omitempty"`
+	WaitUntil               *time.Time      `gorm:"type:timestamptz" json:"wait_until,omitempty"`
+	WaitNodeID              string          `gorm:"type:varchar(120);not null;default:''" json:"wait_node_id,omitempty"`
+	CancellationRequestedAt *time.Time      `gorm:"type:timestamptz" json:"cancellation_requested_at,omitempty"`
+	DeadLetteredAt          *time.Time      `gorm:"type:timestamptz" json:"dead_lettered_at,omitempty"`
+	LastError               string          `gorm:"type:text;not null;default:''" json:"last_error,omitempty"`
 
 	WorkflowName string          `gorm:"-" json:"workflow_name,omitempty"`
 	NodeRuns     []NodeExecution `gorm:"-" json:"node_runs,omitempty"`
@@ -207,19 +227,24 @@ type Execution struct {
 func (Execution) TableName() string { return "automation_executions" }
 
 type NodeExecution struct {
-	ID          uuid.UUID    `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
-	ExecutionID uuid.UUID    `gorm:"type:uuid;not null;index" json:"execution_id"`
-	BusinessID  uuid.UUID    `gorm:"type:uuid;not null;index" json:"business_id"`
-	NodeID      string       `gorm:"type:varchar(120);not null" json:"node_id"`
-	NodeType    string       `gorm:"type:varchar(80);not null" json:"node_type"`
-	Status      NodeStatus   `gorm:"type:varchar(20);not null;default:'pending'" json:"status"`
-	Branch      string       `gorm:"type:varchar(20);not null;default:''" json:"branch,omitempty"`
-	Input       models.JSONB `gorm:"type:jsonb;not null;default:'{}'" json:"input"`
-	Output      models.JSONB `gorm:"type:jsonb;not null;default:'{}'" json:"output"`
-	Error       string       `gorm:"type:text;not null;default:''" json:"error,omitempty"`
-	Attempt     int          `gorm:"not null;default:1" json:"attempt"`
-	StartedAt   *time.Time   `gorm:"type:timestamptz" json:"started_at,omitempty"`
-	FinishedAt  *time.Time   `gorm:"type:timestamptz" json:"finished_at,omitempty"`
+	ID            uuid.UUID    `gorm:"type:uuid;default:gen_random_uuid();primaryKey" json:"id"`
+	ExecutionID   uuid.UUID    `gorm:"type:uuid;not null;index" json:"execution_id"`
+	BusinessID    uuid.UUID    `gorm:"type:uuid;not null;index" json:"business_id"`
+	NodeID        string       `gorm:"type:varchar(120);not null" json:"node_id"`
+	NodeType      string       `gorm:"type:varchar(80);not null" json:"node_type"`
+	Status        NodeStatus   `gorm:"type:varchar(20);not null;default:'pending'" json:"status"`
+	Branch        string       `gorm:"type:varchar(20);not null;default:''" json:"branch,omitempty"`
+	Input         models.JSONB `gorm:"type:jsonb;not null;default:'{}'" json:"input"`
+	Output        models.JSONB `gorm:"type:jsonb;not null;default:'{}'" json:"output"`
+	Error         string       `gorm:"type:text;not null;default:''" json:"error,omitempty"`
+	Attempt       int          `gorm:"not null;default:1" json:"attempt"`
+	StartedAt     *time.Time   `gorm:"type:timestamptz" json:"started_at,omitempty"`
+	FinishedAt    *time.Time   `gorm:"type:timestamptz" json:"finished_at,omitempty"`
+	NextAttemptAt *time.Time   `gorm:"type:timestamptz" json:"next_attempt_at,omitempty"`
+	MaxAttempts   int          `gorm:"not null;default:3" json:"max_attempts"`
+	Retryable     bool         `gorm:"not null;default:true" json:"retryable"`
+	LastError     string       `gorm:"type:text;not null;default:''" json:"last_error,omitempty"`
+	OperationKey  string       `gorm:"type:varchar(180);not null;default:''" json:"operation_key,omitempty"`
 }
 
 func (NodeExecution) TableName() string { return "automation_node_executions" }

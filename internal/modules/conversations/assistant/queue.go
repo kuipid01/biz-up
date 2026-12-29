@@ -30,6 +30,8 @@ type replyJob struct {
 	providerMediaID   string
 	mimeType          string
 	connectionID      uuid.UUID
+	turnID            uuid.UUID
+	clientIDOverride  string
 }
 
 // Sink consumes "message.received" outbox events asynchronously so AI store
@@ -45,6 +47,40 @@ type Sink struct {
 	now               func() time.Time
 	conversationLocks sync.Map
 	mediaResolver     func(context.Context, uuid.UUID, uuid.UUID, uuid.UUID, string, string, string, string, string) (*ResolvedMedia, error)
+	gate              *ProviderGate
+	metrics           *PipelineMetrics
+}
+
+// SetProviderGate installs the shared Gemini rate-limit and concurrency gate.
+func (s *Sink) SetProviderGate(gate *ProviderGate) {
+	s.gate = gate
+}
+
+// callModel runs one provider call through the shared gate.
+func (s *Sink) callModel(ctx context.Context, req ai.Request) (ai.Response, error) {
+	reservation := uuid.Nil
+	if s.gate != nil {
+		estimated := int64(len(req.Prompt)/4) + 1
+		for _, image := range req.Images {
+			estimated += int64(len(image.Data)) / 4
+		}
+		for _, audio := range req.Audio {
+			estimated += int64(len(audio.Data)) / 4
+		}
+		reservation, err := s.gate.AcquireReservation(ctx, estimated)
+		if err != nil {
+			return ai.Response{}, err
+		}
+		defer s.gate.ReleaseReservation(reservation)
+	}
+	response, err := s.provider.GenerateStructured(ctx, req)
+	if s.gate != nil {
+		if s.gate.db != nil {
+			s.gate.ReconcileReservation(context.WithoutCancel(ctx), reservation, int64(response.Usage.InputTokens))
+		}
+		err = s.gate.ObserveResult(err)
+	}
+	return response, err
 }
 
 // ResolvedMedia is provider-neutral audio/image bytes ready for Gemini.
@@ -82,6 +118,7 @@ func NewSink(store Store, provider ai.Provider, meter UsageMeter, logger *slog.L
 		cfg:      resolved,
 		queue:    make(chan replyJob, resolved.QueueDepth),
 		now:      func() time.Time { return time.Now().UTC() },
+		metrics:  &PipelineMetrics{},
 	}
 }
 

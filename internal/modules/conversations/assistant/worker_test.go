@@ -21,13 +21,16 @@ type fakeProvider struct {
 	responses []ai.Response
 	requests  []ai.Request
 	err       error
+	// errCount limits the error to the first N calls; 0 with err set means
+	// every call fails.
+	errCount int
 }
 
 func (f *fakeProvider) GenerateStructured(_ context.Context, req ai.Request) (ai.Response, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.requests = append(f.requests, req)
-	if f.err != nil {
+	if f.err != nil && (f.errCount == 0 || len(f.requests) <= f.errCount) {
 		return ai.Response{}, f.err
 	}
 	idx := len(f.requests) - 1
@@ -616,6 +619,49 @@ func TestAssistantModelFailureHandsOverInsteadOfSilence(t *testing.T) {
 	}
 	if !strings.Contains(store.handovers[0].Reason, "model") {
 		t.Fatalf("handover reason should name the failure, got %q", store.handovers[0].Reason)
+	}
+}
+
+func TestAssistantTransientModelFailureRetriesThenReplies(t *testing.T) {
+	bizID := uuid.New()
+	convID := uuid.New()
+	store := &fakeStore{
+		conv:         &ConversationInfo{ID: convID, BusinessID: bizID, Channel: "whatsapp", Status: "assistant"},
+		seenClientID: map[string]bool{},
+		history:      []ChatMessage{{SenderRole: "customer", Text: "hello", ProviderMessageID: "wamid.retry.1"}},
+		business:     &BusinessInfo{ID: bizID, Name: "TeeLab", Currency: "NGN"},
+		activeCount:  1,
+	}
+	provider := &fakeProvider{
+		err:      errors.New("provider timeout"),
+		errCount: 1,
+		responses: []ai.Response{{JSON: mustJSON(t, assistantDecision{
+			Action:    "reply",
+			ReplyText: "Hi, welcome back.",
+		})}},
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sink := NewSink(store, provider, nil, testLogger(), Config{Workers: 1, QueueDepth: 8})
+	sink.Start(ctx)
+	sink.HandleEvent(ctx, bizID, "message.received", map[string]any{
+		"message": map[string]any{
+			"conversation_id":     convID.String(),
+			"provider_message_id": "wamid.retry.1",
+			"text":                "hello",
+		},
+	})
+	sink.Drain(ctx)
+
+	if provider.callCount() != 2 {
+		t.Fatalf("expected one retry after a transient failure, got %d model calls", provider.callCount())
+	}
+	if len(store.handovers) != 0 {
+		t.Fatalf("a retried model failure must not hand over, got %d handovers", len(store.handovers))
+	}
+	if len(store.replies) != 1 || store.replies[0].Text != "Hi, welcome back." {
+		t.Fatalf("expected the retried reply, got %v", store.replies)
 	}
 }
 

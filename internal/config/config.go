@@ -136,6 +136,23 @@ type Config struct {
 	// WorkflowWorkers bounds concurrent event processing per batch.
 	WorkflowWorkers    int      `json:"workflow_workers"`
 	CORSAllowedOrigins []string `json:"cors_allowed_origins"`
+
+	// Conversation pipeline settings (durable conversation queue, AI turn
+	// workers, and the independent outbound delivery workers).
+	ConversationWorkers            int           `json:"conversation_workers"`
+	ConversationClaimBatch         int           `json:"conversation_claim_batch"`
+	ConversationMaxBatch           int           `json:"conversation_max_batch"`
+	ConversationMaxAttempts        int           `json:"conversation_max_attempts"`
+	ConversationCoalesce           time.Duration `json:"conversation_coalesce_window"`
+	ConversationLease              time.Duration `json:"conversation_turn_lease"`
+	ConversationLeaseRenewInterval time.Duration `json:"conversation_turn_lease_renew_interval"`
+	OutboundWorkers                int           `json:"outbound_workers"`
+	OutboundMaxAttempts            int           `json:"outbound_max_attempts"`
+	WhatsAppRatePerSecond          float64       `json:"whatsapp_rate_per_second"`
+	GeminiMaxConcurrent            int           `json:"gemini_max_concurrent"`
+	GeminiRequestsPerMinute        int           `json:"gemini_requests_per_minute"`
+	GeminiInputTokensPerMinute     int           `json:"gemini_input_tokens_per_minute"`
+	GeminiCooldown                 time.Duration `json:"gemini_cooldown"`
 }
 
 func Load() (*Config, error) {
@@ -206,6 +223,59 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("AI_ANALYST_MAX_DATASETS: %w", err)
 	}
+	convWorkers, err := parseIntRange(os.Getenv("CONVERSATION_WORKERS"), 8, 1, 128)
+	if err != nil {
+		return nil, fmt.Errorf("CONVERSATION_WORKERS: %w", err)
+	}
+	convClaimBatch, err := parseIntRange(os.Getenv("CONVERSATION_CLAIM_BATCH"), 4, 1, 100)
+	if err != nil {
+		return nil, fmt.Errorf("CONVERSATION_CLAIM_BATCH: %w", err)
+	}
+	convMaxBatch, err := parseIntRange(os.Getenv("CONVERSATION_MAX_BATCH"), 20, 1, 200)
+	if err != nil {
+		return nil, fmt.Errorf("CONVERSATION_MAX_BATCH: %w", err)
+	}
+	convMaxAttempts, err := parseIntRange(os.Getenv("CONVERSATION_MAX_ATTEMPTS"), 5, 1, 20)
+	if err != nil {
+		return nil, fmt.Errorf("CONVERSATION_MAX_ATTEMPTS: %w", err)
+	}
+	outboundWorkers, err := parseIntRange(os.Getenv("OUTBOUND_WORKERS"), 8, 1, 128)
+	if err != nil {
+		return nil, fmt.Errorf("OUTBOUND_WORKERS: %w", err)
+	}
+	outboundMaxAttempts, err := parseIntRange(os.Getenv("OUTBOUND_MAX_ATTEMPTS"), 6, 1, 20)
+	if err != nil {
+		return nil, fmt.Errorf("OUTBOUND_MAX_ATTEMPTS: %w", err)
+	}
+	geminiConcurrent, err := parseIntRange(os.Getenv("GEMINI_MAX_CONCURRENT"), 16, 1, 512)
+	if err != nil {
+		return nil, fmt.Errorf("GEMINI_MAX_CONCURRENT: %w", err)
+	}
+	geminiRPM := 0
+	if raw := strings.TrimSpace(os.Getenv("GEMINI_REQUESTS_PER_MINUTE")); raw != "" {
+		geminiRPM, err = strconv.Atoi(raw)
+		if err != nil || geminiRPM < 0 {
+			return nil, fmt.Errorf("GEMINI_REQUESTS_PER_MINUTE must be a non-negative integer")
+		}
+	}
+	geminiTPM := 0
+	if raw := strings.TrimSpace(os.Getenv("GEMINI_INPUT_TOKENS_PER_MINUTE")); raw != "" {
+		geminiTPM, err = strconv.Atoi(raw)
+		if err != nil || geminiTPM < 0 {
+			return nil, fmt.Errorf("GEMINI_INPUT_TOKENS_PER_MINUTE must be a non-negative integer")
+		}
+	}
+	waRate := 80.0
+	if raw := strings.TrimSpace(os.Getenv("WHATSAPP_RATE_PER_SECOND")); raw != "" {
+		waRate, err = strconv.ParseFloat(raw, 64)
+		if err != nil || waRate < 0 {
+			return nil, fmt.Errorf("WHATSAPP_RATE_PER_SECOND must be a non-negative number")
+		}
+	}
+	conversationCoalesce := parseDuration(os.Getenv("CONVERSATION_COALESCE_WINDOW"), 1500*time.Millisecond)
+	conversationLease := parseDuration(os.Getenv("CONVERSATION_TURN_LEASE"), 2*time.Minute)
+	conversationLeaseRenew := parseDuration(os.Getenv("AI_LEASE_RENEW_INTERVAL"), 30*time.Second)
+	geminiCooldown := parseDuration(os.Getenv("GEMINI_COOLDOWN"), 20*time.Second)
 	cfg := &Config{
 		AppName:                     GetEnv(os.Getenv("APP_NAME"), "MyApp"),
 		Environment:                 environment,
@@ -288,6 +358,21 @@ func Load() (*Config, error) {
 		LogPayloads:        strings.ToLower(strings.TrimSpace(os.Getenv("LOG_PAYLOADS"))),
 		WorkflowWorkers:    workflowWorkers,
 		CORSAllowedOrigins: corsOrigins,
+
+		ConversationWorkers:            convWorkers,
+		ConversationClaimBatch:         convClaimBatch,
+		ConversationMaxBatch:           convMaxBatch,
+		ConversationMaxAttempts:        convMaxAttempts,
+		ConversationCoalesce:           conversationCoalesce,
+		ConversationLease:              conversationLease,
+		ConversationLeaseRenewInterval: conversationLeaseRenew,
+		OutboundWorkers:                outboundWorkers,
+		OutboundMaxAttempts:            outboundMaxAttempts,
+		WhatsAppRatePerSecond:          waRate,
+		GeminiMaxConcurrent:            geminiConcurrent,
+		GeminiRequestsPerMinute:        geminiRPM,
+		GeminiInputTokensPerMinute:     geminiTPM,
+		GeminiCooldown:                 geminiCooldown,
 	}
 	if err := validateConfig(cfg); err != nil {
 		return nil, err

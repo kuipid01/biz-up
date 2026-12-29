@@ -287,17 +287,90 @@ func (r *Repository) UpdateConversation(ctx context.Context, conv *Conversation)
 	return nil
 }
 
+const (
+	// conversationTurnLease is how long a turn holds the conversation before
+	// another worker may take it over. Longer than the 45s AI turn timeout and
+	// short enough that a crashed worker recovers quickly.
+	conversationTurnLease = 2 * time.Minute
+	// conversationTurnPoll is the wait between lease acquisition attempts.
+	conversationTurnPoll = 25 * time.Millisecond
+)
+
 // WithConversationLock serializes one AI/human turn per conversation across
-// API instances. PostgreSQL transaction advisory locks are released on commit,
-// rollback, context disconnect, or process crash.
+// API instances with a time-limited lease stored on the conversation row. The
+// callback runs with no database transaction or connection held open, so a
+// long AI call uses no pool connection and scaling workers does not exhaust
+// the connection pool. A crashed worker's lease expires and another worker
+// can take over. The lease is released on return when the owner still holds
+// it, using a context that survives caller cancellation.
 func (r *Repository) WithConversationLock(ctx context.Context, businessID, conversationID uuid.UUID, fn func() error) error {
-	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		key := fmt.Sprintf("%s:%s", businessID.String(), conversationID.String())
-		if err := tx.Exec("SELECT pg_advisory_xact_lock(hashtextextended(?::text, 0))", key).Error; err != nil {
+	if conversationID == uuid.Nil {
+		return fn()
+	}
+	owner := uuid.NewString()
+	if err := r.acquireConversationLock(ctx, businessID, conversationID, owner); err != nil {
+		return err
+	}
+	defer func() {
+		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if err := r.releaseConversationLock(releaseCtx, businessID, conversationID, owner); err != nil {
+			// The lease still expires on its own, so do not fail the turn.
+			_ = err
+		}
+	}()
+	return fn()
+}
+
+func (r *Repository) acquireConversationLock(ctx context.Context, businessID, conversationID uuid.UUID, owner string) error {
+	for {
+		now := time.Now().UTC()
+		expires := now.Add(conversationTurnLease)
+		result := r.db.WithContext(ctx).Exec(
+			`UPDATE conversations
+			    SET assistant_lock_owner = ?, assistant_lock_expires_at = ?,
+			        fencing_token = fencing_token + 1
+			  WHERE id = ? AND business_id = ?
+			    AND (assistant_lock_owner = '' OR assistant_lock_owner = ?
+			         OR assistant_lock_expires_at IS NULL OR assistant_lock_expires_at < ?)
+			    AND (processing_state <> 'processing'
+			         OR (pipeline_lease_expires_at IS NOT NULL AND pipeline_lease_expires_at < ?))`,
+			owner, expires, conversationID, businessID, owner, now, now,
+		)
+		if result.Error != nil {
+			return fmt.Errorf("lock conversation: %w", result.Error)
+		}
+		if result.RowsAffected > 0 {
+			return nil
+		}
+		// If the row does not exist there is nothing to serialize; callers that
+		// need the conversation will report not found themselves.
+		var count int64
+		if err := r.db.WithContext(ctx).Model(&Conversation{}).
+			Where("id = ? AND business_id = ?", conversationID, businessID).
+			Count(&count).Error; err != nil {
 			return fmt.Errorf("lock conversation: %w", err)
 		}
-		return fn()
-	})
+		if count == 0 {
+			return nil
+		}
+		timer := time.NewTimer(conversationTurnPoll)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+func (r *Repository) releaseConversationLock(ctx context.Context, businessID, conversationID uuid.UUID, owner string) error {
+	return r.db.WithContext(ctx).Exec(
+		`UPDATE conversations
+		    SET assistant_lock_owner = '', assistant_lock_expires_at = NULL
+		  WHERE id = ? AND business_id = ? AND assistant_lock_owner = ?`,
+		conversationID, businessID, owner,
+	).Error
 }
 
 // DeleteConversation permanently removes one conversation owned by the
@@ -353,6 +426,14 @@ func (r *Repository) CreateMessage(ctx context.Context, msg *ConversationMessage
 		msg.ID = uuid.New()
 	}
 	db := dbtx.DB(ctx, r.db)
+	if msg.Sequence == 0 {
+		if err := db.Raw(`UPDATE conversations SET inbound_sequence = inbound_sequence + 1 WHERE id = ? RETURNING inbound_sequence`, msg.ConversationID).Scan(&msg.Sequence).Error; err != nil {
+			return fmt.Errorf("assign conversation message sequence: %w", err)
+		}
+	}
+	if msg.ProcessingStatus == "" {
+		msg.ProcessingStatus = "processed"
+	}
 	if err := db.Create(msg).Error; err != nil {
 		return fmt.Errorf("create conversation message: %w", err)
 	}

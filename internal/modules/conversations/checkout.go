@@ -394,26 +394,15 @@ func (s *Service) businessCurrency(ctx context.Context, businessID uuid.UUID) st
 	return strings.ToUpper(strings.TrimSpace(business.Currency))
 }
 
-// paymentReceiptEmail picks the address the card provider sends the receipt to. The
-// customer's own email wins; the store owner's account email is the fallback so
-// a WhatsApp customer without an email can still pay.
-func (s *Service) paymentReceiptEmail(ctx context.Context, conv *Conversation) string {
+// paymentReceiptEmail returns the customer's own email for card receipts.
+// The store owner's account email is never used as a fallback: a card payment
+// must always carry the payer's email, so a missing customer email is blocked
+// by ensureCustomerEmail before this is called.
+func (s *Service) paymentReceiptEmail(_ context.Context, conv *Conversation) string {
 	if conv.Customer != nil && conv.Customer.Email != nil {
-		if email := strings.TrimSpace(*conv.Customer.Email); email != "" {
-			return email
-		}
+		return strings.TrimSpace(*conv.Customer.Email)
 	}
-	ownerRepo, ok := s.repo.(interface {
-		BusinessOwnerEmail(context.Context, uuid.UUID) (string, error)
-	})
-	if !ok {
-		return ""
-	}
-	email, err := ownerRepo.BusinessOwnerEmail(ctx, conv.BusinessID)
-	if err != nil {
-		return ""
-	}
-	return email
+	return ""
 }
 
 // applyCart applies a structured cart edit. Every SKU is resolved against the

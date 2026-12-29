@@ -75,7 +75,12 @@ func (s *Sink) generateDecision(
 		"catalogue_items", len(matchedProducts),
 	)
 
-	response, err := s.provider.GenerateStructured(ctx, ai.Request{
+	var businessID uuid.UUID
+	if business != nil {
+		businessID = business.ID
+	}
+	response, err := s.callModel(ctx, ai.Request{
+		BusinessID:        businessID,
 		SystemInstruction: assistantSystemPrompt,
 		Prompt:            prompt,
 		Audio:             audio,

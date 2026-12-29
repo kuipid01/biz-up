@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -40,6 +42,11 @@ type Service struct {
 	eventObservers     []func(ctx context.Context, businessID uuid.UUID, eventType string, data map[string]any)
 	durableJobProvider func(eventType string, payload map[string]any) []BackgroundJobSpec
 	jobHandlers        map[string]BackgroundJobHandler
+	jobWorkers         map[string]int
+
+	// deadJobHook receives every background job that exhausts its attempts.
+	// Wiring uses it to emit an alert; tests use it to observe dead jobs.
+	deadJobHook func(BackgroundJob, error)
 }
 
 type BackgroundJobHandler func(context.Context, BackgroundJob) error
@@ -101,58 +108,153 @@ func (s *Service) SetWorkerCount(count int) {
 
 func (s *Service) Metrics() *Metrics { return s.metrics }
 
-// StartBackgroundWorkers claims durable jobs with PostgreSQL leases. In-process
-// handlers execute after the claim transaction commits, so crashes and
-// deployments leave unfinished work recoverable.
+const defaultBackgroundJobWorkers = 4
+
+// SetBackgroundJobWorkers sets how many concurrent workers run one job kind.
+// Each kind gets its own pool, so slow AI replies cannot block paid-order
+// confirmation, summaries or email sends. Values outside 1..64 are ignored.
+func (s *Service) SetBackgroundJobWorkers(kind string, workers int) {
+	if strings.TrimSpace(kind) == "" || workers < 1 || workers > 64 {
+		return
+	}
+	if s.jobWorkers == nil {
+		s.jobWorkers = map[string]int{}
+	}
+	s.jobWorkers[kind] = workers
+}
+
+// SetDeadJobHook installs a callback that fires once when a job becomes dead
+// (all attempts failed). It is used for alerting and in tests.
+func (s *Service) SetDeadJobHook(hook func(BackgroundJob, error)) {
+	s.deadJobHook = hook
+}
+
+func (s *Service) backgroundWorkersFor(kind string) int {
+	if s.jobWorkers != nil {
+		if n := s.jobWorkers[kind]; n > 0 {
+			return n
+		}
+	}
+	return defaultBackgroundJobWorkers
+}
+
+// StartBackgroundWorkers claims durable jobs with PostgreSQL leases. Every job
+// kind gets its own concurrent worker pool: handlers execute after the claim
+// transaction commits, so crashes and deployments leave unfinished work
+// recoverable, and one slow kind cannot starve the others.
 func (s *Service) StartBackgroundWorkers(ctx context.Context, interval time.Duration) {
 	if interval <= 0 {
 		interval = time.Second
 	}
-	go func() {
-		workerID := observability.NewID()
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
+	kinds := make([]string, 0, len(s.jobHandlers))
+	for kind := range s.jobHandlers {
+		kinds = append(kinds, kind)
+	}
+	sort.Strings(kinds)
+	for _, kind := range kinds {
+		kind := kind
+		workers := s.backgroundWorkersFor(kind)
+		for i := 0; i < workers; i++ {
+			workerID := observability.NewID() + ":" + kind + ":" + strconv.Itoa(i)
+			go s.runBackgroundWorker(ctx, workerID, kind, interval)
+		}
+	}
+}
+
+// runBackgroundWorker polls one job kind until it finds due work, then drains
+// available jobs one at a time. Several goroutines of the same kind run in
+// parallel; SKIP LOCKED keeps them on different jobs.
+func (s *Service) runBackgroundWorker(ctx context.Context, workerID, kind string, interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	log := s.logger.With("service", "workflows")
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
 		for {
-			select {
-			case <-ctx.Done():
+			jobs, err := s.repo.ClaimBackgroundJobsOfKind(ctx, workerID, kind, 10, 10*time.Minute)
+			if err != nil {
+				log.Error("Background jobs could not be claimed",
+					"event", "background_jobs.claim_failed",
+					"kind", kind,
+					errorGroup("claim_failed", err.Error(), true),
+				)
+				break
+			}
+			if len(jobs) == 0 {
+				break
+			}
+			for i := range jobs {
+				s.executeBackgroundJob(ctx, log, workerID, jobs[i])
+			}
+			if ctx.Err() != nil {
 				return
-			case <-ticker.C:
-				jobs, err := s.repo.ClaimBackgroundJobs(ctx, workerID, 20, 10*time.Minute)
-				if err != nil {
-					s.logger.With("service", "workflows").Error("Background jobs could not be claimed",
-						"event", "background_jobs.claim_failed",
-						errorGroup("claim_failed", err.Error(), true),
-					)
-					continue
-				}
-				for i := range jobs {
-					job := jobs[i]
-					handler := s.jobHandlers[job.Kind]
-					if handler == nil {
-						_ = s.repo.FailBackgroundJob(ctx, job.ID, workerID, true,
-							"unsupported background job type: "+job.Kind, 0)
-						continue
-					}
-					runCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Minute)
-					err := handler(runCtx, job)
-					cancel()
-					if err == nil {
-						if err := s.repo.CompleteBackgroundJob(ctx, job.ID, workerID); err != nil {
-							s.logger.With("service", "workflows").Error("Background job completion could not be persisted",
-								"event", "background_job.complete_failed",
-								"job_id", job.ID,
-								errorGroup("persistence_error", err.Error(), true),
-							)
-						}
-						continue
-					}
-					attemptDelay := time.Duration(1<<min(job.Attempts, 5)) * time.Second
-					jitter := time.Duration((job.ID.String()[0] & 7)) * 100 * time.Millisecond
-					_ = s.repo.FailBackgroundJob(ctx, job.ID, workerID, false, err.Error(), attemptDelay+jitter)
-				}
 			}
 		}
-	}()
+	}
+}
+
+func (s *Service) executeBackgroundJob(ctx context.Context, log *slog.Logger, workerID string, job BackgroundJob) {
+	handler := s.jobHandlers[job.Kind]
+	if handler == nil {
+		_ = s.repo.FailBackgroundJob(ctx, job.ID, workerID, true,
+			"unsupported background job type: "+job.Kind, 0)
+		s.recordDeadJob(log, job, fmt.Errorf("unsupported background job type: %s", job.Kind))
+		return
+	}
+	runCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Minute)
+	err := handler(runCtx, job)
+	cancel()
+	if err == nil {
+		if err := s.repo.CompleteBackgroundJob(ctx, job.ID, workerID); err != nil {
+			log.Error("Background job completion could not be persisted",
+				"event", "background_job.complete_failed",
+				"job_id", job.ID,
+				errorGroup("persistence_error", err.Error(), true),
+			)
+			return
+		}
+		s.metrics.BackgroundCompleted.Add(1)
+		return
+	}
+	s.metrics.BackgroundFailed.Add(1)
+	attemptDelay := time.Duration(1<<min(job.Attempts, 5)) * time.Second
+	jitter := time.Duration((job.ID.String()[0] & 7)) * 100 * time.Millisecond
+	_ = s.repo.FailBackgroundJob(ctx, job.ID, workerID, false, err.Error(), attemptDelay+jitter)
+	if job.Attempts >= job.MaxAttempts {
+		s.recordDeadJob(log, job, err)
+	}
+}
+
+// recordDeadJob emits the alert signal and metric for a job that exhausted its
+// attempts. The job stays in the database so it can be listed and replayed.
+func (s *Service) recordDeadJob(log *slog.Logger, job BackgroundJob, err error) {
+	s.metrics.BackgroundDead.Add(1)
+	log.Error("Background job exhausted its attempts and is dead",
+		"event", "background_job.dead",
+		"job_id", job.ID.String(),
+		"business_id", job.BusinessID.String(),
+		"kind", job.Kind,
+		"attempts", job.Attempts,
+		errorGroup("job_dead", err.Error(), false),
+	)
+	if s.deadJobHook != nil {
+		s.deadJobHook(job, err)
+	}
+}
+
+// ListDeadBackgroundJobs lists one business's dead jobs so an operator can
+// inspect and replay them.
+func (s *Service) ListDeadBackgroundJobs(ctx context.Context, businessID uuid.UUID, limit int) ([]BackgroundJob, error) {
+	return s.repo.ListDeadBackgroundJobs(ctx, businessID, limit)
+}
+
+// ReplayDeadBackgroundJob puts one dead job back in the pending queue.
+func (s *Service) ReplayDeadBackgroundJob(ctx context.Context, businessID, jobID uuid.UUID) (bool, error) {
+	return s.repo.ReplayBackgroundJob(ctx, businessID, jobID)
 }
 
 // ─── Workflow CRUD ───────────────────────────────────────────────────────────
@@ -418,10 +520,50 @@ func (s *Service) Cancel(ctx context.Context, businessID, executionID uuid.UUID)
 	case ExecutionCompleted, ExecutionFailed, ExecutionCancelled:
 		return nil, apperrors.Conflict(fmt.Errorf("execution has already finished"))
 	}
-	if err := s.repo.UpdateExecutionStatus(ctx, executionID, ExecutionCancelled, ""); err != nil {
+	if err := s.repo.RequestExecutionCancellation(ctx, businessID, executionID); err != nil {
 		return nil, err
 	}
 	return s.repo.GetExecution(ctx, businessID, executionID)
+}
+
+// ResumeWaitingExecution resumes a durable wait continuation at the exact
+// published workflow version and node recorded by the background job.
+func (s *Service) ResumeWaitingExecution(ctx context.Context, businessID, executionID uuid.UUID, resumeNodeID string) error {
+	exec, err := s.repo.GetExecution(ctx, businessID, executionID)
+	if err != nil {
+		return err
+	}
+	if exec.CancellationRequestedAt != nil || exec.Status == ExecutionCancelled {
+		return nil
+	}
+	if exec.Status != ExecutionWaiting {
+		return nil
+	}
+	if exec.WaitUntil != nil && exec.WaitUntil.After(time.Now().UTC()) {
+		return fmt.Errorf("workflow continuation is not due")
+	}
+	if strings.TrimSpace(resumeNodeID) == "" {
+		return fmt.Errorf("workflow continuation has no resume node")
+	}
+	version, err := s.repo.GetPublishedVersion(ctx, businessID, exec.WorkflowID, exec.WorkflowVersion)
+	if err != nil {
+		return err
+	}
+	graph, err := ParseGraph(version.Graph)
+	if err != nil {
+		return err
+	}
+	completed := map[string]bool{}
+	for _, run := range exec.NodeRuns {
+		if run.Status == NodeCompleted {
+			completed[run.NodeID] = true
+		}
+	}
+	opts := RunOptions{
+		StartAt:   resumeNodeID,
+		Completed: completed,
+	}
+	return s.runExecutionFrom(ctx, exec, graph, s.deps, "live", opts)
 }
 
 func (s *Service) ListExecutions(ctx context.Context, businessID, workflowID uuid.UUID, status string, limit, offset int) ([]Execution, int64, error) {
@@ -442,6 +584,44 @@ func (s *Service) runExecution(ctx context.Context, exec *Execution, graph Graph
 // event-processing failure.
 func (s *Service) runExecutionFrom(ctx context.Context, exec *Execution, graph Graph, deps Deps, mode string, opts RunOptions) error {
 	start := time.Now()
+
+	workerID := "exec-" + uuid.NewString()
+	fencingToken, leaseErr := s.repo.StartExecutionLease(ctx, exec.ID, workerID, 2*time.Minute)
+	if leaseErr != nil {
+		return leaseErr
+	}
+	renewCtx, stopRenew := context.WithCancel(ctx)
+	defer stopRenew()
+	go func() {
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-renewCtx.Done():
+				return
+			case <-ticker.C:
+				_ = s.repo.RenewExecutionLease(renewCtx, exec.ID, workerID, fencingToken, 2*time.Minute)
+			}
+		}
+	}()
+	executionCtx, cancelExecution := context.WithCancel(ctx)
+	defer cancelExecution()
+	go func() {
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-renewCtx.Done():
+				return
+			case <-ticker.C:
+				cancelled, err := s.repo.ExecutionCancellationRequested(context.WithoutCancel(ctx), exec.ID)
+				if err == nil && cancelled {
+					cancelExecution()
+					return
+				}
+			}
+		}
+	}()
 
 	correlation := observability.CorrelationFrom(ctx)
 	if correlation.TraceID == "" {
@@ -502,7 +682,20 @@ func (s *Service) runExecutionFrom(ctx context.Context, exec *Execution, graph G
 		),
 	)
 
-	results, runErr := RunGraphFrom(ctx, graph, execCtx, deps, opts)
+	results, runErr := RunGraphFrom(executionCtx, graph, execCtx, deps, opts)
+	if runErr == nil && execCtx["workflow_waiting"] == true {
+		waitUntil, _ := time.Parse(time.RFC3339, stringValue(execCtx["workflow_wait_until"]))
+		resumeNode, _ := execCtx["workflow_resume_node"].(string)
+		waitNode, _ := execCtx["workflow_wait_node"].(string)
+		if waitUntil.IsZero() {
+			waitUntil = time.Now().UTC().Add(time.Minute)
+		}
+		if err := s.repo.ScheduleExecutionWaitWithJob(ctx, exec.ID, exec.BusinessID, workerID, fencingToken, waitNode, resumeNode, waitUntil); err != nil {
+			return err
+		}
+		stopRenew()
+		return nil
+	}
 	completed, failed := 0, 0
 	for _, res := range results {
 		in, _ := json.Marshal(res.Input)
@@ -533,8 +726,14 @@ func (s *Service) runExecutionFrom(ctx context.Context, exec *Execution, graph G
 	status := ExecutionCompleted
 	errMsg := ""
 	if runErr != nil {
-		status = ExecutionFailed
-		errMsg = runErr.Error()
+		cancelled, cancellationErr := s.repo.ExecutionCancellationRequested(ctx, exec.ID)
+		if cancellationErr == nil && cancelled {
+			status = ExecutionCancelled
+			errMsg = ""
+		} else {
+			status = ExecutionFailed
+			errMsg = runErr.Error()
+		}
 	}
 	if raw, err := json.Marshal(execCtx); err == nil {
 		if err := s.repo.UpdateExecutionContext(ctx, exec.ID, models.JSONB(raw)); err != nil {
@@ -896,6 +1095,22 @@ func (s *Service) runBatch(
 func (s *Service) processClaimedEvent(ctx context.Context, event *Event, batchID string, worker int) (eventStatus, error) {
 	log := observability.FromContext(ctx).With("service", "workflows")
 	attempt := event.Attempts + 1
+	renewCtx, stopRenew := context.WithCancel(ctx)
+	defer stopRenew()
+	go func() {
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-renewCtx.Done():
+				return
+			case <-ticker.C:
+				if event.LockedBy != "" {
+					_ = s.repo.RenewEventLease(renewCtx, event.ID, event.LockedBy, event.FencingToken, 2*time.Minute)
+				}
+			}
+		}
+	}()
 	log.Info("Automation event processing started",
 		"event", "event.processing.started",
 		"attempt", attempt,
@@ -905,7 +1120,7 @@ func (s *Service) processClaimedEvent(ctx context.Context, event *Event, batchID
 	outcome, err := s.processEvent(ctx, event)
 	if err != nil {
 		s.metrics.EventsFailed.Add(1)
-		markErr := s.repo.MarkEventFailed(ctx, event.ID, attempt, err.Error())
+		markErr := s.repo.MarkEventFailedForWorker(ctx, event.ID, event.LockedBy, event.FencingToken, attempt, err.Error())
 		backoff := time.Duration(1<<min(attempt, 6)) * time.Second
 		retryAttrs := []any{"scheduled", markErr == nil}
 		if markErr == nil {
@@ -934,9 +1149,9 @@ func (s *Service) processClaimedEvent(ctx context.Context, event *Event, batchID
 	}
 	var markErr error
 	if len(specs) > 0 {
-		markErr = s.repo.CompleteEventWithJobs(ctx, event.ID, event.BusinessID, specs)
+		markErr = s.repo.CompleteEventWithJobsForWorker(ctx, event.ID, event.BusinessID, event.LockedBy, event.FencingToken, specs)
 	} else {
-		markErr = s.repo.MarkEventProcessed(ctx, event.ID)
+		markErr = s.repo.MarkEventProcessedForWorker(ctx, event.ID, event.LockedBy, event.FencingToken)
 	}
 	if markErr != nil {
 		s.metrics.EventsFailed.Add(1)
@@ -946,7 +1161,7 @@ func (s *Service) processClaimedEvent(ctx context.Context, event *Event, batchID
 			errorGroup("persistence_error", markErr.Error(), true),
 		)
 		// Requeue rather than leaving the row stuck in processing.
-		if retryErr := s.repo.MarkEventFailed(ctx, event.ID, attempt, "status update failed: "+markErr.Error()); retryErr != nil {
+		if retryErr := s.repo.MarkEventFailedForWorker(ctx, event.ID, event.LockedBy, event.FencingToken, attempt, "status update failed: "+markErr.Error()); retryErr != nil {
 			log.Error("Automation event could not be requeued",
 				"event", "event.requeue.failed",
 				errorGroup("persistence_error", retryErr.Error(), true),

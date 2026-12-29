@@ -311,6 +311,7 @@ func (s *Service) buildRecapNarrative(ctx context.Context, businessID uuid.UUID,
 	if s.aiProvider != nil {
 		snapJSON, _ := json.Marshal(snap)
 		resp, err := s.aiProvider.GenerateStructured(ctx, ai.Request{
+			BusinessID:        businessID,
 			SystemInstruction: "You write Bizup's monthly/quarterly/annual Business Recap narrative. Use ONLY numbers from the provided verified snapshot JSON. Never invent statistics, never call revenue profit, and keep tone warm, executive, clear, and concise.",
 			Prompt:            fmt.Sprintf("Create the Business Recap narrative for %s (%s). Verified Snapshot:\n%s", snap.BusinessName, snap.PeriodLabel, string(snapJSON)),
 			Schema:            recapNarrativeSchema(),
@@ -590,10 +591,10 @@ func (s *Service) notifyRecapReady(ctx context.Context, recap *Recap, snap Recap
 		FooterNote: "Sent automatically by Bizup Business Intelligence.",
 	})
 	if err := s.mailer.Send(ctx, email.Message{
-		To:       ownerEmail,
-		Subject:  subject,
-		HTML: htmlBody,
-		Text: bodyText,
+		To:      ownerEmail,
+		Subject: subject,
+		HTML:    htmlBody,
+		Text:    bodyText,
 	}); err == nil {
 		now := s.now().UTC()
 		recap.NotifiedAt = &now

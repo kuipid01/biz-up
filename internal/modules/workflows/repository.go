@@ -127,6 +127,57 @@ func (r *Repository) PublishWorkflow(ctx context.Context, businessID, workflowID
 	})
 }
 
+func (r *Repository) CompleteEventWithJobsForWorker(ctx context.Context, eventID uuid.UUID, businessID uuid.UUID, workerID string, fencingToken int64, specs []BackgroundJobSpec) error {
+	now := time.Now().UTC()
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var ownerCount int64
+		if err := tx.Model(&Event{}).
+			Where("id=? AND status='processing' AND locked_by=? AND fencing_token=?", eventID, workerID, fencingToken).
+			Count(&ownerCount).Error; err != nil {
+			return err
+		}
+		if ownerCount == 0 {
+			return fmt.Errorf("event lease lost")
+		}
+		for _, spec := range specs {
+			if spec.Kind == "" || spec.IdempotencyKey == "" {
+				return fmt.Errorf("background job kind and idempotency key are required")
+			}
+			maxAttempts := spec.MaxAttempts
+			if maxAttempts <= 0 {
+				maxAttempts = 5
+			}
+			runAfter := spec.RunAfter
+			if runAfter.IsZero() {
+				runAfter = now
+			}
+			sourceEventID := eventID
+			job := BackgroundJob{
+				BusinessID: businessID, SourceEventID: &sourceEventID,
+				Kind: spec.Kind, Payload: spec.Payload,
+				Status: BackgroundJobPending, IdempotencyKey: spec.IdempotencyKey,
+				MaxAttempts: maxAttempts, RunAfter: runAfter,
+			}
+			if err := tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "idempotency_key"}}, DoNothing: true}).Create(&job).Error; err != nil {
+				return err
+			}
+		}
+		result := tx.Model(&Event{}).
+			Where("id=? AND status='processing' AND locked_by=? AND fencing_token=?", eventID, workerID, fencingToken).
+			Updates(map[string]any{
+				"status": "processed", "processed_at": now, "last_error": "",
+				"locked_by": "", "locked_at": nil, "lease_expires_at": nil,
+			})
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected == 0 {
+			return fmt.Errorf("event lease lost")
+		}
+		return nil
+	})
+}
+
 func (r *Repository) SetStatus(ctx context.Context, businessID, workflowID uuid.UUID, status Status) error {
 	res := r.db.WithContext(ctx).Model(&Workflow{}).
 		Where("id = ? AND business_id = ?", workflowID, businessID).
@@ -347,22 +398,52 @@ func (r *Repository) EventByDedupeKey(ctx context.Context, dedupeKey string) (*E
 }
 
 func (r *Repository) ClaimPendingEvents(ctx context.Context, limit int) ([]Event, error) {
+	return r.ClaimPendingEventsForWorker(ctx, "event-worker-"+uuid.NewString(), limit, 2*time.Minute)
+}
+
+func (r *Repository) ClaimPendingEventsForWorker(ctx context.Context, workerID string, limit int, lease time.Duration) ([]Event, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	if lease <= 0 {
+		lease = 2 * time.Minute
+	}
+	now := time.Now().UTC()
+	leaseUntil := now.Add(lease)
 	var events []Event
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE SKIP LOCKED"}).
-			Where("status = 'pending' AND available_at <= NOW()").
-			Order("created_at ASC").Limit(limit).
-			Find(&events).Error; err != nil {
-			return err
-		}
-		if len(events) == 0 {
-			return nil
-		}
-		ids := make([]uuid.UUID, 0, len(events))
-		for _, e := range events {
-			ids = append(ids, e.ID)
-		}
-		return tx.Model(&Event{}).Where("id IN ?", ids).Update("status", "processing").Error
+		return tx.Raw(`
+			WITH candidates AS (
+			    SELECT id
+			      FROM automation_events
+			     WHERE (
+			        status='pending'
+			        AND available_at <= ?
+			        AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
+			        AND attempt_count < max_attempts
+			     ) OR (
+			        status='processing'
+			        AND lease_expires_at IS NOT NULL
+			        AND lease_expires_at < ?
+			        AND attempt_count < max_attempts
+			     )
+			     ORDER BY created_at ASC
+			     FOR UPDATE SKIP LOCKED
+			     LIMIT ?
+			)
+			UPDATE automation_events e
+			   SET status='processing',
+			       locked_by=?,
+			       locked_at=?,
+			       lease_expires_at=?,
+			       fencing_token=e.fencing_token+1,
+			       attempt_count=e.attempt_count+1,
+			       next_attempt_at=NULL
+			  FROM candidates c
+			 WHERE e.id=c.id
+			RETURNING e.*`,
+			now, now, now, limit, workerID, now, leaseUntil,
+		).Scan(&events).Error
 	})
 	if err != nil {
 		return nil, fmt.Errorf("claim events: %w", err)
@@ -374,6 +455,40 @@ func (r *Repository) MarkEventProcessed(ctx context.Context, eventID uuid.UUID) 
 	now := time.Now().UTC()
 	return r.db.WithContext(ctx).Model(&Event{}).Where("id = ?", eventID).
 		Updates(map[string]any{"status": "processed", "processed_at": now, "last_error": ""}).Error
+}
+
+func (r *Repository) RenewEventLease(ctx context.Context, eventID uuid.UUID, workerID string, fencingToken int64, lease time.Duration) error {
+	if lease <= 0 {
+		lease = 2 * time.Minute
+	}
+	now := time.Now().UTC()
+	result := r.db.WithContext(ctx).Model(&Event{}).
+		Where("id=? AND status='processing' AND locked_by=? AND fencing_token=?", eventID, workerID, fencingToken).
+		Updates(map[string]any{"lease_expires_at": now.Add(lease), "locked_at": now})
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected == 0 {
+		return fmt.Errorf("event lease lost")
+	}
+	return nil
+}
+
+func (r *Repository) MarkEventProcessedForWorker(ctx context.Context, eventID uuid.UUID, workerID string, fencingToken int64) error {
+	now := time.Now().UTC()
+	result := r.db.WithContext(ctx).Model(&Event{}).
+		Where("id=? AND status='processing' AND locked_by=? AND fencing_token=?", eventID, workerID, fencingToken).
+		Updates(map[string]any{
+			"status": "processed", "processed_at": now, "last_error": "",
+			"locked_by": "", "locked_at": nil, "lease_expires_at": nil,
+		})
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected == 0 {
+		return fmt.Errorf("event lease lost")
+	}
+	return nil
 }
 
 type BackgroundJobSpec struct {
@@ -423,6 +538,16 @@ func (r *Repository) CompleteEventWithJobs(ctx context.Context, eventID uuid.UUI
 }
 
 func (r *Repository) ClaimBackgroundJobs(ctx context.Context, workerID string, limit int, lease time.Duration) ([]BackgroundJob, error) {
+	return r.claimBackgroundJobs(ctx, workerID, "", limit, lease)
+}
+
+// ClaimBackgroundJobsOfKind claims only jobs of one kind. Separate worker pools
+// use it so a slow AI job can never block paid-order, summary or email jobs.
+func (r *Repository) ClaimBackgroundJobsOfKind(ctx context.Context, workerID, kind string, limit int, lease time.Duration) ([]BackgroundJob, error) {
+	return r.claimBackgroundJobs(ctx, workerID, kind, limit, lease)
+}
+
+func (r *Repository) claimBackgroundJobs(ctx context.Context, workerID, kind string, limit int, lease time.Duration) ([]BackgroundJob, error) {
 	if limit <= 0 {
 		limit = 20
 	}
@@ -430,10 +555,12 @@ func (r *Repository) ClaimBackgroundJobs(ctx context.Context, workerID string, l
 	leaseExpires := now.Add(lease)
 	var jobs []BackgroundJob
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).
-			Where("status = 'pending' AND run_after <= ?", now).
-			Or("status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?", now).
-			Order("run_after ASC, created_at ASC").Limit(limit).Find(&jobs).Error; err != nil {
+		q := tx.Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).
+			Where("(status = 'pending' AND run_after <= ?) OR (status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?)", now, now)
+		if kind != "" {
+			q = q.Where("kind = ?", kind)
+		}
+		if err := q.Order("run_after ASC, created_at ASC").Limit(limit).Find(&jobs).Error; err != nil {
 			return err
 		}
 		if len(jobs) == 0 {
@@ -456,6 +583,39 @@ func (r *Repository) ClaimBackgroundJobs(ctx context.Context, workerID string, l
 		return nil, fmt.Errorf("claim background jobs: %w", err)
 	}
 	return jobs, nil
+}
+
+// ListDeadBackgroundJobs returns jobs that exhausted their attempts so an
+// operator can inspect and replay them.
+func (r *Repository) ListDeadBackgroundJobs(ctx context.Context, businessID uuid.UUID, limit int) ([]BackgroundJob, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	var jobs []BackgroundJob
+	err := r.db.WithContext(ctx).
+		Where("business_id = ? AND status = ?", businessID, BackgroundJobDead).
+		Order("updated_at DESC").Limit(limit).Find(&jobs).Error
+	if err != nil {
+		return nil, fmt.Errorf("list dead background jobs: %w", err)
+	}
+	return jobs, nil
+}
+
+// ReplayBackgroundJob puts one dead job back in the pending queue with a fresh
+// attempt budget. It reports false when the job is not dead or not found.
+func (r *Repository) ReplayBackgroundJob(ctx context.Context, businessID, jobID uuid.UUID) (bool, error) {
+	now := time.Now().UTC()
+	result := r.db.WithContext(ctx).Model(&BackgroundJob{}).
+		Where("id = ? AND business_id = ? AND status = ?", jobID, businessID, BackgroundJobDead).
+		Updates(map[string]any{
+			"status": BackgroundJobPending, "attempts": 0, "run_after": now,
+			"locked_at": nil, "locked_by": "", "lease_expires_at": nil,
+			"completed_at": nil, "last_error": "", "updated_at": now,
+		})
+	if result.Error != nil {
+		return false, fmt.Errorf("replay background job: %w", result.Error)
+	}
+	return result.RowsAffected > 0, nil
 }
 
 func (r *Repository) CompleteBackgroundJob(ctx context.Context, jobID uuid.UUID, workerID string) error {
@@ -510,12 +670,57 @@ func (r *Repository) FailBackgroundJob(ctx context.Context, jobID uuid.UUID, wor
 
 func (r *Repository) MarkEventFailed(ctx context.Context, eventID uuid.UUID, attempts int, message string) error {
 	backoff := time.Duration(1<<min(attempts, 6)) * time.Second
+	now := time.Now().UTC()
+	var event Event
+	if err := r.db.WithContext(ctx).Where("id=?", eventID).Take(&event).Error; err != nil {
+		return err
+	}
+	if attempts >= event.MaxAttempts {
+		return r.db.WithContext(ctx).Model(&Event{}).Where("id=?", eventID).
+			Updates(map[string]any{
+				"status": "dead_letter", "attempts": attempts, "attempt_count": attempts,
+				"last_error": message, "dead_lettered_at": now, "locked_by": "",
+				"lease_expires_at": nil,
+			}).Error
+	}
 	return r.db.WithContext(ctx).Model(&Event{}).Where("id = ?", eventID).
 		Updates(map[string]any{
-			"status":       "pending",
-			"attempts":     attempts,
-			"last_error":   message,
-			"available_at": time.Now().UTC().Add(backoff),
+			"status": "pending", "attempts": attempts, "attempt_count": attempts,
+			"last_error": message, "available_at": now.Add(backoff),
+			"next_attempt_at": now.Add(backoff), "locked_by": "",
+			"locked_at": nil, "lease_expires_at": nil,
+		}).Error
+}
+
+func (r *Repository) MarkEventFailedForWorker(ctx context.Context, eventID uuid.UUID, workerID string, fencingToken int64, attempts int, message string) error {
+	var event Event
+	err := r.db.WithContext(ctx).
+		Where("id=? AND status='processing' AND locked_by=? AND fencing_token=?", eventID, workerID, fencingToken).
+		Take(&event).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return fmt.Errorf("event lease lost")
+	}
+	if err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	backoff := time.Duration(1<<min(attempts, 6)) * time.Second
+	if attempts >= event.MaxAttempts {
+		return r.db.WithContext(ctx).Model(&Event{}).
+			Where("id=? AND status='processing' AND locked_by=? AND fencing_token=?", eventID, workerID, fencingToken).
+			Updates(map[string]any{
+				"status": "dead_letter", "attempt_count": attempts, "attempts": attempts,
+				"last_error": message, "dead_lettered_at": now,
+				"locked_by": "", "lease_expires_at": nil,
+			}).Error
+	}
+	return r.db.WithContext(ctx).Model(&Event{}).
+		Where("id=? AND status='processing' AND locked_by=? AND fencing_token=?", eventID, workerID, fencingToken).
+		Updates(map[string]any{
+			"status": "pending", "attempt_count": attempts, "attempts": attempts,
+			"last_error": message, "available_at": now.Add(backoff),
+			"next_attempt_at": now.Add(backoff), "locked_by": "",
+			"locked_at": nil, "lease_expires_at": nil,
 		}).Error
 }
 
@@ -596,6 +801,196 @@ func (r *Repository) UpdateExecutionStatus(ctx context.Context, executionID uuid
 		updates["finished_at"] = time.Now().UTC()
 	}
 	return r.db.WithContext(ctx).Model(&Execution{}).Where("id = ?", executionID).Updates(updates).Error
+}
+
+func (r *Repository) ClaimExecution(ctx context.Context, workerID string, lease time.Duration) (*Execution, error) {
+	if lease <= 0 {
+		lease = 2 * time.Minute
+	}
+	now := time.Now().UTC()
+	var execution Execution
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		return tx.Raw(`
+			WITH candidate AS (
+			    SELECT id
+			      FROM automation_executions
+			     WHERE (
+			        status IN ('queued','running','waiting','failed')
+			        AND (
+			            status='waiting' AND wait_until <= ?
+			         OR status IN ('queued','running','failed') 
+			         OR (lease_expires_at IS NOT NULL AND lease_expires_at < ?)
+			        )
+			        AND cancellation_requested_at IS NULL
+			        AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
+			        AND attempt_count < max_attempts
+			     )
+			     ORDER BY created_at ASC
+			     FOR UPDATE SKIP LOCKED
+			     LIMIT 1
+			)
+			UPDATE automation_executions e
+			   SET status='running',
+			       locked_by=?,
+			       locked_at=?,
+			       lease_expires_at=?,
+			       fencing_token=e.fencing_token+1,
+			       attempt_count=e.attempt_count+1
+			  FROM candidate c
+			 WHERE e.id=c.id
+			RETURNING e.*`,
+			now, now, now, workerID, now, now.Add(lease),
+		).Scan(&execution).Error
+	})
+	if err != nil {
+		return nil, err
+	}
+	if execution.ID == uuid.Nil {
+		return nil, nil
+	}
+	runs, err := r.ListNodeExecutions(ctx, execution.ID)
+	if err == nil {
+		execution.NodeRuns = runs
+	}
+	return &execution, nil
+}
+
+func (r *Repository) StartExecutionLease(ctx context.Context, executionID uuid.UUID, workerID string, lease time.Duration) (int64, error) {
+	if lease <= 0 {
+		lease = 2 * time.Minute
+	}
+	now := time.Now().UTC()
+	var row struct {
+		FencingToken int64 `gorm:"column:fencing_token"`
+	}
+	result := r.db.WithContext(ctx).Raw(`
+		UPDATE automation_executions
+		   SET locked_by=?,
+		       locked_at=?,
+		       lease_expires_at=?,
+		       fencing_token=fencing_token+1,
+		       status='running',
+		       next_attempt_at=NULL
+		 WHERE id=? AND cancellation_requested_at IS NULL
+		   AND status IN ('pending','queued','waiting','failed','running')
+		RETURNING fencing_token`,
+		workerID, now, now.Add(lease), executionID,
+	).Scan(&row)
+	if result.Error != nil {
+		return 0, result.Error
+	}
+	if row.FencingToken == 0 {
+		return 0, fmt.Errorf("execution cannot be started")
+	}
+	return row.FencingToken, nil
+}
+
+func (r *Repository) RenewExecutionLease(ctx context.Context, executionID uuid.UUID, workerID string, fencingToken int64, lease time.Duration) error {
+	if lease <= 0 {
+		lease = 2 * time.Minute
+	}
+	now := time.Now().UTC()
+	result := r.db.WithContext(ctx).Model(&Execution{}).
+		Where("id=? AND locked_by=? AND fencing_token=? AND cancellation_requested_at IS NULL",
+			executionID, workerID, fencingToken).
+		Updates(map[string]any{"lease_expires_at": now.Add(lease), "locked_at": now})
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected == 0 {
+		return fmt.Errorf("execution lease lost")
+	}
+	return nil
+}
+
+func (r *Repository) ScheduleExecutionWait(ctx context.Context, executionID uuid.UUID, workerID string, fencingToken int64, waitNodeID string, resumeAt time.Time) error {
+	now := time.Now().UTC()
+	result := r.db.WithContext(ctx).Model(&Execution{}).
+		Where("id=? AND locked_by=? AND fencing_token=? AND status='running'", executionID, workerID, fencingToken).
+		Updates(map[string]any{
+			"status":           "waiting",
+			"wait_until":       resumeAt,
+			"wait_node_id":     waitNodeID,
+			"locked_by":        "",
+			"lease_expires_at": nil,
+		})
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected == 0 {
+		return fmt.Errorf("execution lease lost")
+	}
+	_ = now
+	return nil
+}
+
+func (r *Repository) RequestExecutionCancellation(ctx context.Context, businessID, executionID uuid.UUID) error {
+	now := time.Now().UTC()
+	result := r.db.WithContext(ctx).Model(&Execution{}).
+		Where("id=? AND business_id=? AND status IN ?", executionID, businessID,
+			[]ExecutionStatus{ExecutionPending, ExecutionQueued, ExecutionRunning, ExecutionWaiting, ExecutionFailed}).
+		Updates(map[string]any{
+			"cancellation_requested_at": now,
+			"status":                    ExecutionCancelled,
+			"finished_at":               now,
+			"locked_by":                 "",
+			"lease_expires_at":          nil,
+		})
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected == 0 {
+		return fmt.Errorf("execution cannot be cancelled")
+	}
+	return nil
+}
+
+func (r *Repository) ExecutionCancellationRequested(ctx context.Context, executionID uuid.UUID) (bool, error) {
+	var count int64
+	err := r.db.WithContext(ctx).Model(&Execution{}).
+		Where("id=? AND cancellation_requested_at IS NOT NULL", executionID).Count(&count).Error
+	return count > 0, err
+}
+
+func (r *Repository) ScheduleExecutionWaitWithJob(ctx context.Context, executionID uuid.UUID, businessID uuid.UUID, workerID string, fencingToken int64, waitNodeID, resumeNodeID string, resumeAt time.Time) error {
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		now := time.Now().UTC()
+		result := tx.Model(&Execution{}).
+			Where("id=? AND business_id=? AND locked_by=? AND fencing_token=? AND status='running'", executionID, businessID, workerID, fencingToken).
+			Updates(map[string]any{
+				"status":           "waiting",
+				"wait_until":       resumeAt,
+				"wait_node_id":     waitNodeID,
+				"next_attempt_at":  resumeAt,
+				"locked_by":        "",
+				"lease_expires_at": nil,
+			})
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected == 0 {
+			return fmt.Errorf("execution lease lost")
+		}
+		payload, _ := json.Marshal(map[string]any{
+			"execution_id":   executionID.String(),
+			"resume_node_id": resumeNodeID,
+			"wait_node_id":   waitNodeID,
+		})
+		job := BackgroundJob{
+			BusinessID:     businessID,
+			Kind:           "workflow.resume",
+			Payload:        models.JSONB(payload),
+			Status:         BackgroundJobPending,
+			IdempotencyKey: "workflow.resume:" + executionID.String(),
+			MaxAttempts:    10,
+			RunAfter:       resumeAt,
+		}
+		_ = now
+		if err := tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "idempotency_key"}}, DoNothing: true}).Create(&job).Error; err != nil {
+			return err
+		}
+		return nil
+	})
 }
 
 func (r *Repository) CreateNodeExecution(ctx context.Context, node *NodeExecution) error {

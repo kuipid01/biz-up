@@ -182,7 +182,7 @@ func (m *mockRepository) CreateWebhookEvent(ctx context.Context, event *models.C
 	return nil
 }
 
-func (m *mockRepository) PersistInboundRecords(ctx context.Context, event *models.ChannelWebhookEvent, delivery *models.ChannelMessageDelivery) (bool, error) {
+func (m *mockRepository) PersistInboundRecords(ctx context.Context, event *models.ChannelWebhookEvent, delivery *models.ChannelMessageDelivery, workPayload models.JSONB) (bool, error) {
 	if _, exists := m.events[event.ProviderMessageID]; exists {
 		return false, nil
 	}

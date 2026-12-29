@@ -571,6 +571,40 @@ func (h *Handler) Metrics(c fiber.Ctx) error {
 	return c.JSON(h.service.Metrics().Snapshot())
 }
 
+// ListDeadBackgroundJobs returns jobs that exhausted all attempts.
+func (h *Handler) ListDeadBackgroundJobs(c fiber.Ctx) error {
+	businessID, err := businessFrom(c)
+	if err != nil {
+		return err
+	}
+	limit, _ := strconv.Atoi(c.Query("limit"))
+	jobs, err := h.service.ListDeadBackgroundJobs(c.Context(), businessID, limit)
+	if err != nil {
+		return mapError(err)
+	}
+	return c.JSON(fiber.Map{"jobs": jobs})
+}
+
+// ReplayDeadBackgroundJob puts one dead job back in the pending queue.
+func (h *Handler) ReplayDeadBackgroundJob(c fiber.Ctx) error {
+	businessID, err := businessFrom(c)
+	if err != nil {
+		return err
+	}
+	jobID, err := uuid.Parse(c.Params("jobID"))
+	if err != nil {
+		return fiber.NewError(http.StatusBadRequest, "invalid job ID")
+	}
+	replayed, err := h.service.ReplayDeadBackgroundJob(c.Context(), businessID, jobID)
+	if err != nil {
+		return mapError(err)
+	}
+	if !replayed {
+		return fiber.NewError(http.StatusNotFound, "dead job not found")
+	}
+	return c.JSON(fiber.Map{"replayed": true, "job_id": jobID.String()})
+}
+
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
 func businessFrom(c fiber.Ctx) (uuid.UUID, error) {

@@ -20,6 +20,7 @@ import (
 	"github.com/kuipid01/bizup/internal/modules/integrations/whatsapp"
 	"github.com/kuipid01/bizup/internal/platform/dbtx"
 	apperrors "github.com/kuipid01/bizup/internal/platform/errors"
+	"github.com/kuipid01/bizup/internal/platform/observability"
 )
 
 type ConversationRepository interface {
@@ -124,9 +125,10 @@ type Service struct {
 	templateDeliveryUpdate  string
 	templatePaymentReminder string
 	templateAbandonedCart   string
-	conversationSummarizer ConversationSummarizer
-	summaryLocks          map[uuid.UUID]*sync.Mutex
-	summaryLocksMu        sync.Mutex
+	conversationSummarizer  ConversationSummarizer
+	coalesceWindow          time.Duration
+	summaryLocks            map[uuid.UUID]*sync.Mutex
+	summaryLocksMu          sync.Mutex
 }
 
 // SetEventSink enables conversation lifecycle events. Call it once at startup.
@@ -272,6 +274,7 @@ func (s *Service) SummarizeConversation(ctx context.Context, businessID, convers
 	if s == nil || s.conversationSummarizer == nil {
 		return nil
 	}
+	ctx = observability.WithCorrelation(ctx, observability.Correlation{BusinessID: businessID.String()})
 	// Concurrency safety: serialize per conversation in-process.
 	s.summaryLocksMu.Lock()
 	mu, ok := s.summaryLocks[conversationID]
@@ -373,6 +376,21 @@ func NewService(repo ConversationRepository, customerFinder CustomerFinder, what
 }
 
 // SetPublicWebURL sets the customer-facing origin used in secure chat links.
+// SetConversationCoalesceWindow sets how long a burst of inbound messages may
+// accumulate before a turn starts.
+func (s *Service) SetConversationCoalesceWindow(window time.Duration) {
+	if window > 0 {
+		s.coalesceWindow = window
+	}
+}
+
+func (s *Service) conversationCoalesceDelay() time.Duration {
+	if s.coalesceWindow > 0 {
+		return s.coalesceWindow
+	}
+	return 1500 * time.Millisecond
+}
+
 func (s *Service) SetPublicWebURL(value string) {
 	s.publicWebURL = strings.TrimRight(strings.TrimSpace(value), "/")
 }
@@ -709,6 +727,7 @@ func (s *Service) handleInboundWhatsApp(
 		MediaURL:          strings.TrimSpace(mediaURL),
 		ProviderMessageID: strings.TrimSpace(providerMessageID),
 		Status:            "delivered",
+		ProcessingStatus:  "pending",
 	}
 	if strings.TrimSpace(mediaURL) != "" {
 		msg.MessageType = MessageTypeImage
@@ -719,6 +738,13 @@ func (s *Service) handleInboundWhatsApp(
 
 	if err := s.repo.CreateMessage(ctx, msg); err != nil {
 		return nil, fmt.Errorf("save inbound message: %w", err)
+	}
+	if scheduler, ok := s.repo.(interface {
+		ScheduleConversationTurn(context.Context, uuid.UUID, uuid.UUID, time.Duration) error
+	}); ok {
+		if err := scheduler.ScheduleConversationTurn(ctx, businessID, conv.ID, s.conversationCoalesceDelay()); err != nil {
+			return nil, fmt.Errorf("schedule inbound message turn: %w", err)
+		}
 	}
 	if s.eventSink != nil {
 		messageData := map[string]any{

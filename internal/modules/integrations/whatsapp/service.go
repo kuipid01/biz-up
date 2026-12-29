@@ -30,6 +30,26 @@ const (
 
 type InboundHook func(ctx context.Context, msg *NormalizedInboundMessage) error
 
+type InboundWork struct {
+	ID                uuid.UUID
+	ConnectionID      uuid.UUID
+	BusinessID        uuid.UUID
+	ProviderMessageID string
+	Payload           models.JSONB
+	Attempts          int
+	MaxAttempts       int
+}
+
+type inboundWorkRepository interface {
+	ClaimInboundWork(ctx context.Context, workerID string, limit int, lease time.Duration) ([]InboundWork, error)
+	CompleteInboundWork(ctx context.Context, workID uuid.UUID, workerID string) error
+	RetryInboundWork(ctx context.Context, workID uuid.UUID, workerID, errMsg string, retryAfter time.Duration) error
+}
+
+type inboundWorkCompleter interface {
+	CompleteInboundWorkByProvider(ctx context.Context, connectionID uuid.UUID, providerMessageID string) error
+}
+
 // StatusHook receives every provider delivery receipt (sent, delivered, read or
 // failed) with the provider message id. It lets other modules, such as rider
 // pings, follow the message they sent.
@@ -53,7 +73,7 @@ type Repository interface {
 	UpdateCredential(ctx context.Context, credential *models.ChannelCredential) error
 	GetCredential(ctx context.Context, connectionID uuid.UUID, credentialType models.ChannelCredentialType) (*models.ChannelCredential, error)
 	CreateWebhookEvent(ctx context.Context, event *models.ChannelWebhookEvent) error
-	PersistInboundRecords(ctx context.Context, event *models.ChannelWebhookEvent, delivery *models.ChannelMessageDelivery) (bool, error)
+	PersistInboundRecords(ctx context.Context, event *models.ChannelWebhookEvent, delivery *models.ChannelMessageDelivery, workPayload models.JSONB) (bool, error)
 	UpdateWebhookEventStatus(ctx context.Context, connectionID uuid.UUID, providerMessageID string, status models.ChannelWebhookEventStatus) error
 	CreateDelivery(ctx context.Context, delivery *models.ChannelMessageDelivery) error
 	UpdateDeliveryStatusByProviderID(ctx context.Context, connectionID uuid.UUID, providerMessageID string, status models.ChannelMessageDeliveryStatus, lastError string) error
@@ -124,6 +144,101 @@ func (s *Service) SetDeliveryUsageHook(hook DeliveryUsageHook) { s.deliveryUsage
 
 func (s *Service) SetInboundHook(hook InboundHook) {
 	s.inboundHook = hook
+}
+
+// StartInboundRecovery repeatedly claims persisted provider inbox work that
+// has not reached downstream conversation processing. It provides crash
+// recovery without making webhook acknowledgement depend on AI execution.
+func (s *Service) StartInboundRecovery(ctx context.Context, interval time.Duration) {
+	if s == nil || s.inboundHook == nil || interval <= 0 {
+		return
+	}
+	repo, ok := s.repository.(inboundWorkRepository)
+	if !ok {
+		return
+	}
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		workerID := "inbound-" + uuid.NewString()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				works, err := repo.ClaimInboundWork(ctx, workerID, 25, 2*time.Minute)
+				if err != nil {
+					continue
+				}
+				for _, work := range works {
+					var payload struct {
+						ConnectionID      string `json:"connection_id"`
+						BusinessID        string `json:"business_id"`
+						ProviderMessageID string `json:"provider_message_id"`
+						ProviderMediaID   string `json:"provider_media_id"`
+						Provider          string `json:"provider"`
+						From              string `json:"from"`
+						To                string `json:"to"`
+						Text              string `json:"text"`
+						MediaType         string `json:"media_type"`
+						MediaURL          string `json:"media_url"`
+						MIMEType          string `json:"mime_type"`
+						Filename          string `json:"filename"`
+						Caption           string `json:"caption"`
+					}
+					if err := json.Unmarshal(work.Payload, &payload); err != nil {
+						_ = repo.RetryInboundWork(ctx, work.ID, workerID, err.Error(), time.Minute)
+						continue
+					}
+					businessID, err := uuid.Parse(payload.BusinessID)
+					if err != nil {
+						businessID = work.BusinessID
+					}
+					connectionID, err := uuid.Parse(payload.ConnectionID)
+					if err != nil {
+						connectionID = work.ConnectionID
+					}
+					message := &NormalizedInboundMessage{
+						ConnectionID:      connectionID,
+						BusinessID:        businessID,
+						ProviderMessageID: payload.ProviderMessageID,
+						ProviderMediaID:   payload.ProviderMediaID,
+						From:              payload.From,
+						To:                payload.To,
+						Text:              payload.Text,
+						MediaType:         payload.MediaType,
+						MediaURL:          payload.MediaURL,
+						MIMEType:          payload.MIMEType,
+						Filename:          payload.Filename,
+						Caption:           payload.Caption,
+						Direction:         "inbound",
+						ReceivedAt:        time.Now().UTC(),
+					}
+					if err := s.inboundHook(ctx, message); err != nil {
+						if work.Attempts >= work.MaxAttempts {
+							_ = repo.RetryInboundWork(ctx, work.ID, workerID, err.Error(), time.Hour)
+						} else {
+							_ = repo.RetryInboundWork(ctx, work.ID, workerID, err.Error(), retryInboundBackoff(work.Attempts))
+						}
+						continue
+					}
+					if err := repo.CompleteInboundWork(ctx, work.ID, workerID); err == nil {
+						_ = s.repository.UpdateWebhookEventStatus(ctx, work.ConnectionID, work.ProviderMessageID, models.ChannelWebhookEventStatusProcessed)
+					}
+				}
+			}
+		}
+	}()
+}
+
+func retryInboundBackoff(attempt int) time.Duration {
+	if attempt < 1 {
+		attempt = 1
+	}
+	if attempt > 5 {
+		attempt = 5
+	}
+	return time.Duration(1<<attempt) * time.Second
 }
 
 // SetStatusHook installs the receipt listener used by rider pings.
@@ -789,7 +904,20 @@ func (s *Service) ProcessTwilioWebhook(
 		ProviderMessageID: providerMessageID,
 		Status:            models.ChannelMessageDeliveryStatusDelivered,
 	}
-	inserted, err := s.repository.PersistInboundRecords(ctx, event, delivery)
+	workPayload, _ := json.Marshal(map[string]any{
+		"connection_id":       connection.ID.String(),
+		"business_id":         connection.BusinessID.String(),
+		"provider_message_id": providerMessageID,
+		"provider":            string(connection.Provider),
+		"from":                fromNum,
+		"to":                  toNum,
+		"text":                text,
+		"media_type":          canonicalMediaType,
+		"media_url":           mediaURL,
+		"mime_type":           mediaType,
+		"received_at":         s.now().UTC(),
+	})
+	inserted, err := s.repository.PersistInboundRecords(ctx, event, delivery, models.JSONB(workPayload))
 	if err != nil {
 		return nil, fmt.Errorf("persist inbound webhook: %w", err)
 	}
@@ -818,6 +946,9 @@ func (s *Service) ProcessTwilioWebhook(
 			_ = s.repository.UpdateWebhookEventStatus(ctx, connection.ID, providerMessageID, models.ChannelWebhookEventStatusFailed)
 			return nil, fmt.Errorf("process inbound webhook: %w", err)
 		}
+	}
+	if completer, ok := s.repository.(inboundWorkCompleter); ok {
+		_ = completer.CompleteInboundWorkByProvider(ctx, connection.ID, providerMessageID)
 	}
 	if err := s.repository.UpdateWebhookEventStatus(ctx, connection.ID, providerMessageID, models.ChannelWebhookEventStatusProcessed); err != nil {
 		return nil, fmt.Errorf("mark inbound webhook processed: %w", err)
@@ -987,9 +1118,12 @@ func (r *GormRepository) CreateWebhookEvent(ctx context.Context, event *models.C
 	return nil
 }
 
-func (r *GormRepository) PersistInboundRecords(ctx context.Context, event *models.ChannelWebhookEvent, delivery *models.ChannelMessageDelivery) (bool, error) {
+func (r *GormRepository) PersistInboundRecords(ctx context.Context, event *models.ChannelWebhookEvent, delivery *models.ChannelMessageDelivery, workPayload models.JSONB) (bool, error) {
 	inserted := false
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if event.ID == uuid.Nil {
+			event.ID = uuid.New()
+		}
 		result := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(event)
 		if result.Error != nil {
 			return fmt.Errorf("create inbound webhook event: %w", result.Error)
@@ -1000,6 +1134,27 @@ func (r *GormRepository) PersistInboundRecords(ctx context.Context, event *model
 		inserted = true
 		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(delivery).Error; err != nil {
 			return fmt.Errorf("create inbound delivery: %w", err)
+		}
+		if len(workPayload) == 0 {
+			workPayload = models.JSONB(`{}`)
+		}
+		work := map[string]any{
+			"id":                  uuid.New(),
+			"webhook_event_id":    event.ID,
+			"connection_id":       event.ConnectionID,
+			"business_id":         delivery.BusinessID,
+			"provider_message_id": event.ProviderMessageID,
+			"status":              "pending",
+			"payload":             workPayload,
+			"attempts":            0,
+			"max_attempts":        10,
+			"next_attempt_at":     time.Now().UTC(),
+			"locked_by":           "",
+			"created_at":          time.Now().UTC(),
+			"updated_at":          time.Now().UTC(),
+		}
+		if err := tx.Table("inbound_work_items").Create(&work).Error; err != nil {
+			return fmt.Errorf("create inbound work item: %w", err)
 		}
 		return nil
 	})
@@ -1017,6 +1172,107 @@ func (r *GormRepository) UpdateWebhookEventStatus(ctx context.Context, connectio
 		return fmt.Errorf("update webhook event status: %w", result.Error)
 	}
 	return nil
+}
+
+func (r *GormRepository) ClaimInboundWork(ctx context.Context, workerID string, limit int, lease time.Duration) ([]InboundWork, error) {
+	if limit <= 0 {
+		limit = 25
+	}
+	now := time.Now().UTC()
+	leaseUntil := now.Add(lease)
+	var works []InboundWork
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var rows []struct {
+			ID                uuid.UUID    `gorm:"column:id"`
+			ConnectionID      uuid.UUID    `gorm:"column:connection_id"`
+			BusinessID        uuid.UUID    `gorm:"column:business_id"`
+			ProviderMessageID string       `gorm:"column:provider_message_id"`
+			Payload           models.JSONB `gorm:"column:payload"`
+			Attempts          int          `gorm:"column:attempts"`
+			MaxAttempts       int          `gorm:"column:max_attempts"`
+		}
+		if err := tx.Raw(
+			`WITH candidates AS (
+			   SELECT id FROM inbound_work_items
+			    WHERE (status IN ('pending','retry_wait') AND next_attempt_at <= ?)
+			       OR (status = 'processing' AND (lease_expires_at IS NULL OR lease_expires_at < ?))
+			    ORDER BY created_at ASC
+			    FOR UPDATE SKIP LOCKED
+			    LIMIT ?
+			 )
+			 UPDATE inbound_work_items w
+			    SET status='processing', attempts=attempts+1, locked_by=?,
+			        lease_expires_at=?, updated_at=?
+			   FROM candidates c
+			  WHERE w.id=c.id
+			RETURNING w.id, w.connection_id, w.business_id, w.provider_message_id,
+			          w.payload, w.attempts, w.max_attempts`,
+			now, now, limit, workerID, leaseUntil, now,
+		).Scan(&rows).Error; err != nil {
+			return err
+		}
+		for _, row := range rows {
+			works = append(works, InboundWork{
+				ID: row.ID, ConnectionID: row.ConnectionID, BusinessID: row.BusinessID,
+				ProviderMessageID: row.ProviderMessageID, Payload: row.Payload,
+				Attempts: row.Attempts, MaxAttempts: row.MaxAttempts,
+			})
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("claim inbound work: %w", err)
+	}
+	return works, nil
+}
+
+func (r *GormRepository) CompleteInboundWork(ctx context.Context, workID uuid.UUID, workerID string) error {
+	now := time.Now().UTC()
+	result := r.db.WithContext(ctx).Exec(
+		`UPDATE inbound_work_items
+		    SET status='completed', locked_by='', lease_expires_at=NULL,
+		        processed_at=?, last_error='', updated_at=?
+		  WHERE id=? AND locked_by=? AND status='processing'`,
+		now, now, workID, workerID,
+	)
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected == 0 {
+		return fmt.Errorf("inbound work lease was lost")
+	}
+	return nil
+}
+
+func (r *GormRepository) RetryInboundWork(ctx context.Context, workID uuid.UUID, workerID, errMsg string, retryAfter time.Duration) error {
+	now := time.Now().UTC()
+	next := now.Add(retryAfter)
+	result := r.db.WithContext(ctx).Exec(
+		`UPDATE inbound_work_items
+		    SET status=CASE WHEN attempts >= max_attempts THEN 'failed' ELSE 'retry_wait' END,
+		        next_attempt_at=?, locked_by='', lease_expires_at=NULL,
+		        last_error=?, updated_at=?
+		  WHERE id=? AND locked_by=? AND status='processing'`,
+		next, errMsg, now, workID, workerID,
+	)
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected == 0 {
+		return fmt.Errorf("inbound work lease was lost")
+	}
+	return nil
+}
+
+func (r *GormRepository) CompleteInboundWorkByProvider(ctx context.Context, connectionID uuid.UUID, providerMessageID string) error {
+	now := time.Now().UTC()
+	return r.db.WithContext(ctx).Exec(
+		`UPDATE inbound_work_items
+		    SET status='completed', locked_by='', lease_expires_at=NULL,
+		        processed_at=?, last_error='', updated_at=?
+		  WHERE connection_id=? AND provider_message_id=?`,
+		now, now, connectionID, providerMessageID,
+	).Error
 }
 
 func (r *GormRepository) CreateDelivery(ctx context.Context, delivery *models.ChannelMessageDelivery) error {

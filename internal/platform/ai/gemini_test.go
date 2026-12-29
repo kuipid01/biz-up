@@ -110,7 +110,7 @@ func TestGeminiUsesLowThinkingForGemini3(t *testing.T) {
 	}
 }
 
-func TestGeminiRetriesTransientFailure(t *testing.T) {
+func TestGeminiReturnsTransientFailureWithoutLocalRetry(t *testing.T) {
 	attempts := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		attempts++
@@ -127,18 +127,15 @@ func TestGeminiRetriesTransientFailure(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewGemini() error = %v", err)
 	}
-	response, err := provider.GenerateStructured(context.Background(), Request{
+	_, err = provider.GenerateStructured(context.Background(), Request{
 		Prompt: "shirt",
 		Schema: map[string]any{"type": "OBJECT"},
 	})
-	if err != nil {
-		t.Fatalf("GenerateStructured() error = %v", err)
+	if err == nil {
+		t.Fatal("GenerateStructured() error = nil, want provider 503")
 	}
-	if attempts != 2 {
-		t.Fatalf("attempts = %d, want the 503 retried once", attempts)
-	}
-	if string(response.JSON) != `{"title":"Shirt"}` {
-		t.Fatalf("JSON = %s", response.JSON)
+	if attempts != 1 {
+		t.Fatalf("attempts = %d, want one provider call owned by the gateway", attempts)
 	}
 }
 

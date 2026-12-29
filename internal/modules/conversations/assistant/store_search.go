@@ -116,7 +116,8 @@ func (s *Sink) extractSearchIntent(
 	b.WriteString("\nLatest customer message:\n")
 	b.WriteString(latestText)
 
-	response, err := s.provider.GenerateStructured(ctx, ai.Request{
+	response, err := s.callModel(ctx, ai.Request{
+		BusinessID:        businessID,
 		SystemInstruction: `Extract the customer's shopping intent and concise product search keywords (colors, item types, brands, sizes, categories) from the latest message and chat context. Set needs_store=true whenever they ask about products, prices, availability, or recommendations.`,
 		Prompt:            b.String(),
 		Schema:            intentSchema(),

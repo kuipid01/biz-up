@@ -44,6 +44,7 @@ type MappingAttribute struct {
 // ColumnMappingInput is the provider-neutral context needed to suggest a mapping.
 type ColumnMappingInput struct {
 	CategoryID uuid.UUID
+	BusinessID uuid.UUID
 	Headers    []string
 	SampleRows []map[string]string
 	Attributes []repository.SchemaAttribute
@@ -69,17 +70,17 @@ type csvColumnTarget struct {
 }
 
 type csvMappingPayload struct {
-	TitleColumn       string            `json:"title_column"`
-	DescriptionColumn string            `json:"description_column"`
-	SKUColumn         string            `json:"sku_column"`
-	PriceColumn       string            `json:"price_column"`
-	BarcodeColumn     string            `json:"barcode_column"`
-	StockColumn       string            `json:"stock_column"`
-	LowStockThresholdColumn string      `json:"low_stock_threshold_column"`
-	GroupColumn       string            `json:"group_column"`
-	CategoryColumn    string            `json:"category_column"`
-	Attributes        []csvColumnTarget `json:"attributes"`
-	Options           []csvColumnTarget `json:"options"`
+	TitleColumn             string            `json:"title_column"`
+	DescriptionColumn       string            `json:"description_column"`
+	SKUColumn               string            `json:"sku_column"`
+	PriceColumn             string            `json:"price_column"`
+	BarcodeColumn           string            `json:"barcode_column"`
+	StockColumn             string            `json:"stock_column"`
+	LowStockThresholdColumn string            `json:"low_stock_threshold_column"`
+	GroupColumn             string            `json:"group_column"`
+	CategoryColumn          string            `json:"category_column"`
+	Attributes              []csvColumnTarget `json:"attributes"`
+	Options                 []csvColumnTarget `json:"options"`
 }
 
 // Suggest matches CSV headers to product fields without staging or writing rows.
@@ -140,6 +141,7 @@ func (mapper *ColumnMapper) Suggest(ctx context.Context, input ColumnMappingInpu
 
 func (mapper *ColumnMapper) aiMapping(ctx context.Context, input ColumnMappingInput) (Mapping, error) {
 	response, err := mapper.provider.GenerateStructured(ctx, ai.Request{
+		BusinessID:        input.BusinessID,
 		SystemInstruction: csvMappingSystemPrompt,
 		Prompt:            buildCSVMappingPrompt(input),
 		Schema:            csvMappingSchema(),
@@ -478,17 +480,17 @@ func csvMappingSchema() map[string]any {
 	return map[string]any{
 		"type": "OBJECT",
 		"properties": map[string]any{
-			"title_column":       map[string]any{"type": "STRING", "description": "Exact CSV header containing the product name."},
-			"description_column": map[string]any{"type": "STRING", "description": "Exact CSV header containing the product description, or empty."},
-			"sku_column":         map[string]any{"type": "STRING", "description": "Exact CSV header containing the variant SKU."},
-			"price_column":       map[string]any{"type": "STRING", "description": "Exact CSV header containing the price, either formatted or in minor units."},
-			"barcode_column":     map[string]any{"type": "STRING", "description": "Exact CSV header containing barcode/UPC, or empty."},
-			"stock_column":       map[string]any{"type": "STRING", "description": "Exact CSV header containing stock quantity, or empty."},
+			"title_column":               map[string]any{"type": "STRING", "description": "Exact CSV header containing the product name."},
+			"description_column":         map[string]any{"type": "STRING", "description": "Exact CSV header containing the product description, or empty."},
+			"sku_column":                 map[string]any{"type": "STRING", "description": "Exact CSV header containing the variant SKU."},
+			"price_column":               map[string]any{"type": "STRING", "description": "Exact CSV header containing the price, either formatted or in minor units."},
+			"barcode_column":             map[string]any{"type": "STRING", "description": "Exact CSV header containing barcode/UPC, or empty."},
+			"stock_column":               map[string]any{"type": "STRING", "description": "Exact CSV header containing stock quantity, or empty."},
 			"low_stock_threshold_column": map[string]any{"type": "STRING", "description": "Exact CSV header containing low-stock threshold, or empty."},
-			"group_column":       map[string]any{"type": "STRING", "description": "Exact CSV header that groups variants of one product, or empty."},
-			"category_column":    map[string]any{"type": "STRING", "description": "Exact CSV header containing the product category name, or empty."},
-			"attributes":         map[string]any{"type": "ARRAY", "description": "Mappings for the supplied schema attribute keys only.", "items": columnTarget},
-			"options":            map[string]any{"type": "ARRAY", "description": "Variant dimensions such as size or color.", "items": columnTarget},
+			"group_column":               map[string]any{"type": "STRING", "description": "Exact CSV header that groups variants of one product, or empty."},
+			"category_column":            map[string]any{"type": "STRING", "description": "Exact CSV header containing the product category name, or empty."},
+			"attributes":                 map[string]any{"type": "ARRAY", "description": "Mappings for the supplied schema attribute keys only.", "items": columnTarget},
+			"options":                    map[string]any{"type": "ARRAY", "description": "Variant dimensions such as size or color.", "items": columnTarget},
 		},
 		"required": []string{
 			"title_column", "description_column", "sku_column", "price_column",
@@ -540,6 +542,7 @@ func (service *Service) SuggestMapping(
 	}
 	suggestion, err := service.mapper.Suggest(ctx, ColumnMappingInput{
 		CategoryID: categoryID,
+		BusinessID: businessID,
 		Headers:    headers,
 		SampleRows: samples,
 		Attributes: schema,

@@ -6,6 +6,8 @@ import (
 	stderrors "errors"
 	"net/http"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 // ErrNotConfigured is returned when no AI provider credentials are available.
@@ -30,6 +32,7 @@ type Request struct {
 	SystemInstruction string
 	Prompt            string
 	PromptCacheKey    string
+	BusinessID        uuid.UUID
 	// Images are attached to the user message. Adapters that cannot read
 	// images may ignore them, but must still answer the prompt.
 	Images []Image

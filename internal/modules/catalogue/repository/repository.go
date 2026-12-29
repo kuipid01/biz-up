@@ -14,6 +14,7 @@ import (
 	"gorm.io/gorm/clause"
 
 	"github.com/kuipid01/bizup/internal/database/models"
+	"github.com/kuipid01/bizup/internal/platform/dbtx"
 	apperrors "github.com/kuipid01/bizup/internal/platform/errors"
 )
 
@@ -446,7 +447,11 @@ func (repository *Repository) AdjustStockBatch(
 		return nil, nil
 	}
 	changes := make([]StockChange, 0, len(ids))
-	err := repository.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	db := dbtx.DB(ctx, repository.db)
+	if db == nil {
+		return nil, fmt.Errorf("catalogue database is not configured")
+	}
+	err := db.Transaction(func(tx *gorm.DB) error {
 		var rows []struct {
 			ID                uuid.UUID
 			ProductID         uuid.UUID
@@ -539,7 +544,7 @@ func (repository *Repository) VariantStockLevels(
 		StockQuantity     *int
 		LowStockThreshold int
 	}
-	if err := repository.db.WithContext(ctx).Table("product_variants AS pv").
+	if err := dbtx.DB(ctx, repository.db).Table("product_variants AS pv").
 		Select("pv.id, pv.product_id, p.title AS product_title, pv.sku, pv.stock_quantity, pv.low_stock_threshold").
 		Joins("JOIN products AS p ON p.id = pv.product_id AND p.deleted_at IS NULL").
 		Where("pv.business_id = ? AND pv.id IN ? AND pv.deleted_at IS NULL", businessID, variantIDs).
@@ -601,7 +606,7 @@ func (repository *Repository) LowStockVariants(
 		return nil, 0, fmt.Errorf("count low-stock variants: %w", err)
 	}
 	var items []LowStockVariant
-	if err := repository.db.WithContext(ctx).Table("product_variants AS pv").
+	if err := dbtx.DB(ctx, repository.db).Table("product_variants AS pv").
 		Select("pv.business_id, pv.product_id, p.title AS product_title, pv.id AS variant_id, pv.sku, pv.stock_quantity, pv.low_stock_threshold").
 		Joins("JOIN products AS p ON p.id = pv.product_id AND p.deleted_at IS NULL").
 		Where("pv.business_id = ? AND pv.deleted_at IS NULL AND pv.stock_quantity IS NOT NULL AND pv.stock_quantity <= pv.low_stock_threshold", businessID).
@@ -622,7 +627,7 @@ func (repository *Repository) AllLowStockVariants(ctx context.Context, limit int
 		limit = 500
 	}
 	var items []LowStockVariant
-	if err := repository.db.WithContext(ctx).Table("product_variants AS pv").
+	if err := dbtx.DB(ctx, repository.db).Table("product_variants AS pv").
 		Select("pv.business_id, pv.product_id, p.title AS product_title, pv.id AS variant_id, pv.sku, pv.stock_quantity, pv.low_stock_threshold").
 		Joins("JOIN products AS p ON p.id = pv.product_id AND p.deleted_at IS NULL").
 		Joins("JOIN businesses AS b ON b.id = pv.business_id AND b.deleted_at IS NULL").

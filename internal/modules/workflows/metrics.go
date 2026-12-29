@@ -19,8 +19,11 @@ type Metrics struct {
 	ExecutionsFailed atomic.Int64
 	NodeFailures     atomic.Int64
 	NodeRetries      atomic.Int64
-	ValidationFailed atomic.Int64
-	ProviderFailures atomic.Int64
+	ValidationFailed    atomic.Int64
+	ProviderFailures    atomic.Int64
+	BackgroundCompleted atomic.Int64
+	BackgroundFailed    atomic.Int64
+	BackgroundDead      atomic.Int64
 
 	mu              sync.Mutex
 	executionNanos  int64
@@ -62,6 +65,9 @@ type MetricsSnapshot struct {
 	NodeRetries              int64            `json:"node_retries_total"`
 	ValidationFailures       int64            `json:"workflow_validation_failures_total"`
 	ProviderFailures         int64            `json:"provider_failures_total"`
+	BackgroundCompleted      int64            `json:"background_jobs_completed_total"`
+	BackgroundFailed         int64            `json:"background_jobs_failed_total"`
+	BackgroundDead           int64            `json:"background_jobs_dead_total"`
 	ExecutionDurationSeconds float64          `json:"workflow_execution_duration_seconds_avg"`
 	NodeFailuresByType       map[string]int64 `json:"node_failures_by_type"`
 }
@@ -89,6 +95,9 @@ func (m *Metrics) Snapshot() MetricsSnapshot {
 		NodeRetries:              m.NodeRetries.Load(),
 		ValidationFailures:       m.ValidationFailed.Load(),
 		ProviderFailures:         m.ProviderFailures.Load(),
+		BackgroundCompleted:      m.BackgroundCompleted.Load(),
+		BackgroundFailed:         m.BackgroundFailed.Load(),
+		BackgroundDead:           m.BackgroundDead.Load(),
 		ExecutionDurationSeconds: avg,
 		NodeFailuresByType:       byType,
 	}

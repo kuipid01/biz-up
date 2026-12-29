@@ -207,30 +207,29 @@ func (s *Service) CreateOrder(ctx context.Context, businessID uuid.UUID, dto Cre
 		Items:             items,
 	}
 
-	if s.stock != nil {
-		lines := stockLines(order.Items)
-		if len(lines) > 0 {
-			if err := s.stock.ValidateOrderStock(ctx, businessID, lines); err != nil {
-				return nil, err
-			}
-			if err := s.stock.DeductForOrder(ctx, businessID, order.ID, lines); err != nil {
-				return nil, err
-			}
-			order.StockDeducted = true
-		}
-	}
+	// Stock validation, deduction, the order insert and the created event run in
+	// one transaction. A crash or failure can no longer leave stock deducted
+	// with no order: the transaction rolls back both together.
 	err = dbtx.Transaction(ctx, s.repo.db, func(txCtx context.Context) error {
+		if s.stock != nil {
+			lines := stockLines(order.Items)
+			if len(lines) > 0 {
+				if err := s.stock.ValidateOrderStock(txCtx, businessID, lines); err != nil {
+					return err
+				}
+				if err := s.stock.DeductForOrder(txCtx, businessID, order.ID, lines); err != nil {
+					return err
+				}
+				order.StockDeducted = true
+			}
+		}
 		if err := s.repo.CreateOrder(txCtx, order); err != nil {
 			return err
 		}
 		return s.emit(txCtx, businessID, "order.created", order)
 	})
 	if err != nil {
-		if order.StockDeducted && s.stock != nil {
-			if restoreErr := s.stock.RestoreForOrder(ctx, businessID, order.ID, stockLines(order.Items), "order_create_failed"); restoreErr != nil {
-				s.logStockError("ordered stock could not be restored after create failure", businessID, order.ID, restoreErr)
-			}
-		}
+		order.StockDeducted = false
 		return nil, err
 	}
 	return order, nil
@@ -381,30 +380,24 @@ func (s *Service) UpdatePendingOrderItems(ctx context.Context, businessID, order
 		if err := s.repo.ReplaceOrderItems(txCtx, loaded); err != nil {
 			return err
 		}
+		if s.stock != nil && loaded.StockDeducted {
+			if err := s.stock.ReplaceOrderStock(
+				txCtx,
+				businessID,
+				loaded.ID,
+				stockLines(previousItems),
+				stockLines(loaded.Items),
+			); err != nil {
+				return err
+			}
+		}
 		order = loaded
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	s.syncPendingOrderStock(ctx, businessID, order, previousItems)
 	return order, nil
-}
-
-// syncPendingOrderStock applies the net difference between the old and new
-// items of an unpaid order to tracked stock.
-func (s *Service) syncPendingOrderStock(ctx context.Context, businessID uuid.UUID, order *Order, previous []OrderItem) {
-	if s.stock == nil || order == nil || !order.StockDeducted {
-		return
-	}
-	previousLines := stockLines(previous)
-	nextLines := stockLines(order.Items)
-	if len(previousLines) == 0 && len(nextLines) == 0 {
-		return
-	}
-	if err := s.stock.ReplaceOrderStock(ctx, businessID, order.ID, previousLines, nextLines); err != nil {
-		s.logStockError("pending order stock could not be adjusted", businessID, order.ID, err)
-	}
 }
 
 func buildOrderItems(items []CreateOrderItemDTO) ([]OrderItem, int64, error) {
@@ -764,6 +757,23 @@ func (s *Service) markPaidByReferenceAmountCurrency(ctx context.Context, busines
 		return nil, err
 	}
 	return order, nil
+}
+
+// syncPendingOrderStock is retained as a focused testable helper. Production
+// pending-order updates call ReplaceOrderStock inside their transaction instead
+// of invoking this outside-the-transaction helper.
+func (s *Service) syncPendingOrderStock(ctx context.Context, businessID uuid.UUID, order *Order, previous []OrderItem) {
+	if s.stock == nil || order == nil || !order.StockDeducted {
+		return
+	}
+	previousLines := stockLines(previous)
+	nextLines := stockLines(order.Items)
+	if len(previousLines) == 0 && len(nextLines) == 0 {
+		return
+	}
+	if err := s.stock.ReplaceOrderStock(ctx, businessID, order.ID, previousLines, nextLines); err != nil {
+		s.logStockError("pending order stock could not be adjusted", businessID, order.ID, err)
+	}
 }
 
 func generateOrderNumber() string {

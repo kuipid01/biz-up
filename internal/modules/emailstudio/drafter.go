@@ -85,6 +85,7 @@ func (d *ImportDrafter) Repair(ctx context.Context, req ImportDraftRequest, prev
 
 func (d *ImportDrafter) generate(ctx context.Context, req ImportDraftRequest, extra string) (ImportDraft, error) {
 	response, err := d.provider.GenerateStructured(ctx, ai.Request{
+		BusinessID:        req.BusinessID,
 		SystemInstruction: importSystemPrompt,
 		Prompt:            ImportPrompt(req.EmailType, req.Facts, req.Prompt) + extra,
 		Images:            req.Images,

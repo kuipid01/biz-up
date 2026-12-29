@@ -249,6 +249,12 @@ func (a *assistantStoreAdapter) sendAssistantReplyLocked(ctx context.Context, re
 	if conv.Status != ConversationStatusAssistant {
 		return &assistant.ReplyResult{}, nil
 	}
+	// A durable turn worker must still own the conversation lease with the
+	// expected fencing token before it may persist a reply.
+	if err := a.validateTurnLease(ctx, conv); err != nil {
+		return nil, err
+	}
+	turnMode := assistant.TurnLeaseFromContext(ctx) != nil
 
 	// Idempotency guard: if this inbound message was already answered, return
 	// the existing record instead of sending a duplicate WhatsApp reply.
@@ -257,7 +263,7 @@ func (a *assistantStoreAdapter) sendAssistantReplyLocked(ctx context.Context, re
 	// than treating the first, failed attempt as done.
 	if strings.TrimSpace(req.ClientID) != "" {
 		if existing, err := a.svc.repo.FindMessageByClientID(ctx, conv.ID, req.ClientID); err == nil && existing != nil {
-			if strings.EqualFold(strings.TrimSpace(existing.Status), "failed") {
+			if strings.EqualFold(strings.TrimSpace(existing.Status), "failed") && !turnMode {
 				return a.resendAssistantReply(ctx, conv, existing)
 			}
 			return &assistant.ReplyResult{
@@ -271,7 +277,15 @@ func (a *assistantStoreAdapter) sendAssistantReplyLocked(ctx context.Context, re
 	if replyText == "" {
 		return nil, fmt.Errorf("assistant reply text is empty")
 	}
+	if turnMode {
+		return a.stageAssistantReply(ctx, conv, req, replyText)
+	}
 
+	useOutbox := a.hasOutbox()
+	initialStatus := "sent"
+	if useOutbox {
+		initialStatus = "pending"
+	}
 	msg := &ConversationMessage{
 		ConversationID: conv.ID,
 		BusinessID:     conv.BusinessID,
@@ -281,7 +295,7 @@ func (a *assistantStoreAdapter) sendAssistantReplyLocked(ctx context.Context, re
 		MessageType:    MessageTypeText,
 		Metadata:       models.JSONB(`{}`),
 		ClientID:       strings.TrimSpace(req.ClientID),
-		Status:         "sent",
+		Status:         initialStatus,
 	}
 	// Keep the template choice on the row. A retry after a provider failure
 	// must fall back to the same approved template, not lose it.
@@ -292,18 +306,27 @@ func (a *assistantStoreAdapter) sendAssistantReplyLocked(ctx context.Context, re
 		return nil, fmt.Errorf("save assistant reply: %w", err)
 	}
 
-	// Dispatch the text reply over WhatsApp when the conversation is bound to a
-	// connected WhatsApp channel and customer phone. A provider failure marks
-	// the row failed (and returns the error) so the caller's retry re-sends
-	// the same row instead of stopping at the idempotency guard.
-	if err := a.sendWhatsAppTextWithTemplate(ctx, conv, msg, replyText, req.TemplateName, req.TemplateParams); err != nil {
-		msg.Status = "failed"
-		msg.Text = replyText
-		_ = a.updateMessage(ctx, msg)
-		return nil, fmt.Errorf("send whatsapp reply: %w", err)
-	}
-	if err := a.updateMessage(ctx, msg); err != nil {
-		return nil, fmt.Errorf("record whatsapp reply result: %w", err)
+	if useOutbox {
+		// Persist the reply for the outbound delivery pipeline. No WhatsApp
+		// call happens here, so the generated text survives provider outages
+		// and delivery retries never regenerate the AI response.
+		if err := a.createOutbound(ctx, conv, msg, replyText); err != nil {
+			return nil, fmt.Errorf("persist outbound reply: %w", err)
+		}
+	} else {
+		// Dispatch the text reply over WhatsApp when the conversation is bound to a
+		// connected WhatsApp channel and customer phone. A provider failure marks
+		// the row failed (and returns the error) so the caller's retry re-sends
+		// the same row instead of stopping at the idempotency guard.
+		if err := a.sendWhatsAppTextWithTemplate(ctx, conv, msg, replyText, req.TemplateName, req.TemplateParams); err != nil {
+			msg.Status = "failed"
+			msg.Text = replyText
+			_ = a.updateMessage(ctx, msg)
+			return nil, fmt.Errorf("send whatsapp reply: %w", err)
+		}
+		if err := a.updateMessage(ctx, msg); err != nil {
+			return nil, fmt.Errorf("record whatsapp reply result: %w", err)
+		}
 	}
 
 	// Persist recommended product cards in the inbox and deliver their links on
@@ -365,6 +388,63 @@ func (a *assistantStoreAdapter) sendAssistantReplyLocked(ctx context.Context, re
 	}, nil
 }
 
+// stageAssistantReply records the reply in the turn collector without touching
+// the database. CompleteTurn persists the message and its outbound row in one
+// transaction with the turn completion and inbound status update.
+func (a *assistantStoreAdapter) stageAssistantReply(ctx context.Context, conv *Conversation, req assistant.ReplyRequest, replyText string) (*assistant.ReplyResult, error) {
+	outbound := a.hasOutbox()
+	meta := map[string]any{}
+	if name := strings.TrimSpace(req.TemplateName); name != "" {
+		meta["template_name"] = name
+		if len(req.TemplateParams) > 0 {
+			meta["template_params"] = req.TemplateParams
+		}
+	}
+	reply := assistant.TurnReplyMessage{
+		ClientID:    strings.TrimSpace(req.ClientID),
+		Text:        replyText,
+		MessageType: string(MessageTypeText),
+		Metadata:    meta,
+		Outbound:    outbound,
+	}
+	cards, err := a.stageProductCards(ctx, conv, req.ProductIDs, strings.TrimSpace(req.ClientID), outbound)
+	if err != nil {
+		return nil, err
+	}
+	if !assistant.StageTurnResult(ctx, assistant.TurnResult{Reply: &reply, Cards: cards}) {
+		return nil, fmt.Errorf("turn reply collector is not available")
+	}
+	return &assistant.ReplyResult{ProductCardsSent: len(cards)}, nil
+}
+
+func (a *assistantStoreAdapter) stageProductCards(ctx context.Context, conv *Conversation, productIDs []uuid.UUID, clientID string, outbound bool) ([]assistant.TurnReplyMessage, error) {
+	cards := make([]assistant.TurnReplyMessage, 0, len(productIDs))
+	for index, productID := range productIDs {
+		card, err := a.svc.repo.ProductCard(ctx, conv.BusinessID, productID)
+		if err != nil || card == nil {
+			continue
+		}
+		card["url"] = a.svc.productURL(conv.BusinessID, productID)
+		title, _ := card["title"].(string)
+		cardText := strings.TrimSpace(title)
+		if cardText == "" {
+			cardText = "Recommended product"
+		}
+		cardClientID := ""
+		if clientID != "" {
+			cardClientID = fmt.Sprintf("%s:card:%d", clientID, index)
+		}
+		cards = append(cards, assistant.TurnReplyMessage{
+			ClientID:    cardClientID,
+			Text:        cardText,
+			MessageType: string(MessageTypeProduct),
+			Metadata:    card,
+			Outbound:    outbound,
+		})
+	}
+	return cards, nil
+}
+
 // resendAssistantReply re-sends one already-saved assistant message whose
 // first provider attempt failed. The text is taken from the saved row, so
 // the retry can never change the words. On success the row keeps its id
@@ -418,12 +498,23 @@ func (a *assistantStoreAdapter) handoverToHumanLocked(ctx context.Context, req a
 	if conv == nil {
 		return nil, fmt.Errorf("conversation not found")
 	}
+	if err := a.validateTurnLease(ctx, conv); err != nil {
+		return nil, err
+	}
 
 	replyText := strings.TrimSpace(req.ReplyText)
 	if replyText == "" {
 		replyText = "Let me connect you with someone from our team. A human agent will reply shortly."
 	}
+	if assistant.TurnLeaseFromContext(ctx) != nil {
+		return a.stageHandover(ctx, req, replyText)
+	}
 
+	useOutbox := a.hasOutbox()
+	initialStatus := "sent"
+	if useOutbox {
+		initialStatus = "pending"
+	}
 	msg := &ConversationMessage{
 		ConversationID: conv.ID,
 		BusinessID:     conv.BusinessID,
@@ -433,12 +524,18 @@ func (a *assistantStoreAdapter) handoverToHumanLocked(ctx context.Context, req a
 		MessageType:    MessageTypeText,
 		Metadata:       models.JSONB(`{}`),
 		ClientID:       strings.TrimSpace(req.ClientID),
-		Status:         "sent",
+		Status:         initialStatus,
 	}
 	if err := a.svc.repo.CreateMessage(ctx, msg); err != nil {
 		return nil, fmt.Errorf("save handover message: %w", err)
 	}
-	a.sendWhatsAppText(ctx, conv, msg, replyText)
+	if useOutbox {
+		if err := a.createOutbound(ctx, conv, msg, replyText); err != nil {
+			return nil, fmt.Errorf("persist outbound handover message: %w", err)
+		}
+	} else {
+		a.sendWhatsAppText(ctx, conv, msg, replyText)
+	}
 
 	conv.Status = ConversationStatusNeedsHuman
 	conv.HandoverReason = strings.TrimSpace(req.Reason)
@@ -459,6 +556,27 @@ func (a *assistantStoreAdapter) handoverToHumanLocked(ctx context.Context, req a
 		MessageID:         msg.ID,
 		ProviderMessageID: msg.ProviderMessageID,
 	}, nil
+}
+
+// stageHandover records the handover reply and status change for the atomic
+// turn commit instead of writing them separately.
+func (a *assistantStoreAdapter) stageHandover(ctx context.Context, req assistant.HandoverRequest, replyText string) (*assistant.ReplyResult, error) {
+	reply := assistant.TurnReplyMessage{
+		ClientID:    strings.TrimSpace(req.ClientID),
+		Text:        replyText,
+		MessageType: string(MessageTypeText),
+		Metadata:    map[string]any{},
+		Outbound:    a.hasOutbox(),
+	}
+	result := assistant.TurnResult{
+		Reply:          &reply,
+		Handover:       true,
+		HandoverReason: strings.TrimSpace(req.Reason),
+	}
+	if !assistant.StageTurnResult(ctx, result) {
+		return nil, fmt.Errorf("turn result collector is not available")
+	}
+	return &assistant.ReplyResult{}, nil
 }
 
 func (a *assistantStoreAdapter) sendWhatsAppText(ctx context.Context, conv *Conversation, msg *ConversationMessage, text string) error {
