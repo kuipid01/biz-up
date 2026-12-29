@@ -90,6 +90,7 @@ func (d *Drafter) DraftForBusiness(ctx context.Context, businessID uuid.UUID, in
 	categories := normalizeCategories(input.Categories)
 
 	response, err := d.provider.GenerateStructured(ctx, ai.Request{
+		BusinessID:        businessID,
 		SystemInstruction: productDraftSystemPrompt,
 		Prompt:            buildProductDraftPrompt(prompt, categories, currency),
 		Schema:            productDraftSchema(),

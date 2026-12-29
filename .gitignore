@@ -14,3 +14,6 @@ var/
 *.log
 *.exe
 *.test
+
+# Deploy build output (built files sent to the server, never committed)
+deploy/bin/

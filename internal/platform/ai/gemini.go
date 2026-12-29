@@ -135,6 +135,9 @@ func (g *Gemini) GenerateStructured(ctx context.Context, req Request) (Response,
 	for _, image := range req.Images {
 		parts = append(parts, geminiPart{InlineData: &geminiInlineData{MIMEType: image.MIME, Data: image.Data}})
 	}
+	for _, audio := range req.Audio {
+		parts = append(parts, geminiPart{InlineData: &geminiInlineData{MIMEType: audio.MIME, Data: audio.Data}})
+	}
 	schema, _ := normalizeSchemaTypes(req.Schema, strings.ToUpper).(map[string]any)
 	if len(schema) == 0 {
 		schema = req.Schema
@@ -161,28 +164,22 @@ func (g *Gemini) GenerateStructured(ctx context.Context, req Request) (Response,
 		httpResponse *http.Response
 		data         []byte
 	)
-	for attempt := 1; ; attempt++ {
-		httpRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
-		if err != nil {
-			return Response{}, fmt.Errorf("build Gemini request: %w", err)
-		}
-		httpRequest.Header.Set("Content-Type", "application/json")
-		httpRequest.Header.Set("Accept", "application/json")
-		httpRequest.Header.Set("x-goog-api-key", g.apiKey)
+	httpRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return Response{}, fmt.Errorf("build Gemini request: %w", err)
+	}
+	httpRequest.Header.Set("Content-Type", "application/json")
+	httpRequest.Header.Set("Accept", "application/json")
+	httpRequest.Header.Set("x-goog-api-key", g.apiKey)
 
-		httpResponse, err = g.client.Do(httpRequest)
-		if err != nil {
-			return Response{}, fmt.Errorf("call Gemini: %w", err)
-		}
-		data, err = io.ReadAll(io.LimitReader(httpResponse.Body, maxGeminiResponse+1))
-		httpResponse.Body.Close()
-		if err != nil {
-			return Response{}, fmt.Errorf("read Gemini response: %w", err)
-		}
-		if !retryableStatus(httpResponse.StatusCode) || attempt == aiMaxAttempts {
-			break
-		}
-		time.Sleep(retryDelay(attempt))
+	httpResponse, err = g.client.Do(httpRequest)
+	if err != nil {
+		return Response{}, fmt.Errorf("call Gemini: %w", err)
+	}
+	data, err = io.ReadAll(io.LimitReader(httpResponse.Body, maxGeminiResponse+1))
+	httpResponse.Body.Close()
+	if err != nil {
+		return Response{}, fmt.Errorf("read Gemini response: %w", err)
 	}
 	if len(data) > maxGeminiResponse {
 		return Response{}, fmt.Errorf("Gemini response exceeded the size limit")

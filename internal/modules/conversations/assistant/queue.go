@@ -27,19 +27,74 @@ type replyJob struct {
 	mediaType         string
 	mediaURL          string
 	enqueuedAt        time.Time
+	providerMediaID   string
+	mimeType          string
+	connectionID      uuid.UUID
+	turnID            uuid.UUID
+	clientIDOverride  string
 }
 
 // Sink consumes "message.received" outbox events asynchronously so AI store
 // scanning and model calls never block the workflow dispatcher or webhooks.
 type Sink struct {
-	store    Store
-	provider ai.Provider
-	meter    UsageMeter
-	logger   *slog.Logger
-	cfg      Config
-	queue    chan replyJob
-	inflight atomic.Int64
-	now      func() time.Time
+	store             Store
+	provider          ai.Provider
+	meter             UsageMeter
+	logger            *slog.Logger
+	cfg               Config
+	queue             chan replyJob
+	inflight          atomic.Int64
+	now               func() time.Time
+	conversationLocks sync.Map
+	mediaResolver     func(context.Context, uuid.UUID, uuid.UUID, uuid.UUID, string, string, string, string, string) (*ResolvedMedia, error)
+	gate              *ProviderGate
+	metrics           *PipelineMetrics
+}
+
+// SetProviderGate installs the shared Gemini rate-limit and concurrency gate.
+func (s *Sink) SetProviderGate(gate *ProviderGate) {
+	s.gate = gate
+}
+
+// callModel runs one provider call through the shared gate.
+func (s *Sink) callModel(ctx context.Context, req ai.Request) (ai.Response, error) {
+	reservation := uuid.Nil
+	if s.gate != nil {
+		estimated := int64(len(req.Prompt)/4) + 1
+		for _, image := range req.Images {
+			estimated += int64(len(image.Data)) / 4
+		}
+		for _, audio := range req.Audio {
+			estimated += int64(len(audio.Data)) / 4
+		}
+		reservation, err := s.gate.AcquireReservation(ctx, estimated)
+		if err != nil {
+			return ai.Response{}, err
+		}
+		defer s.gate.ReleaseReservation(reservation)
+	}
+	response, err := s.provider.GenerateStructured(ctx, req)
+	if s.gate != nil {
+		if s.gate.db != nil {
+			s.gate.ReconcileReservation(context.WithoutCancel(ctx), reservation, int64(response.Usage.InputTokens))
+		}
+		err = s.gate.ObserveResult(err)
+	}
+	return response, err
+}
+
+// ResolvedMedia is provider-neutral audio/image bytes ready for Gemini.
+// It carries no provider credentials or provider-specific URLs.
+type ResolvedMedia struct {
+	MIME string
+	Data []byte
+	URL  string
+}
+
+// SetMediaResolver installs the integration-layer media resolver. The assistant
+// never learns WhatsApp or Twilio credential or download details.
+func (s *Sink) SetMediaResolver(resolver func(context.Context, uuid.UUID, uuid.UUID, uuid.UUID, string, string, string, string, string) (*ResolvedMedia, error)) {
+	s.mediaResolver = resolver
 }
 
 // NewSink builds an AI assistant sink. A nil provider defaults to
@@ -63,6 +118,7 @@ func NewSink(store Store, provider ai.Provider, meter UsageMeter, logger *slog.L
 		cfg:      resolved,
 		queue:    make(chan replyJob, resolved.QueueDepth),
 		now:      func() time.Time { return time.Now().UTC() },
+		metrics:  &PipelineMetrics{},
 	}
 }
 
@@ -257,6 +313,52 @@ func (s *Sink) enqueuePaidOrder(ctx context.Context, businessID uuid.UUID, paylo
 			"order_id", orderID.String(),
 		)
 	}
+}
+
+// HandleBackgroundJob executes an assistant operation from a durable
+// PostgreSQL job. It intentionally bypasses the in-memory queue.
+func (s *Sink) HandleBackgroundJob(ctx context.Context, businessID uuid.UUID, payload map[string]any) error {
+	eventType, _ := payload["_background_event_type"].(string)
+	if eventType == "order.paid" {
+		orderMap, _ := payload["order"].(map[string]any)
+		orderID, err := uuid.Parse(stringValue(orderMap["id"]))
+		if err != nil || orderID == uuid.Nil {
+			return fmt.Errorf("durable paid-order job missing order id")
+		}
+		s.processPaidOrder(ctx, 0, replyJob{
+			ctx: ctx, businessID: businessID, orderID: orderID, enqueuedAt: s.now(),
+		})
+		return nil
+	}
+	if eventType != "message.received" {
+		return nil
+	}
+	if matched, ok := intValue(payload["workflows_matched"]); ok && matched > 0 {
+		return nil
+	}
+	msgMap, _ := payload["message"].(map[string]any)
+	if msgMap == nil {
+		return fmt.Errorf("durable assistant job missing message payload")
+	}
+	conversationID, err := uuid.Parse(stringValue(msgMap["conversation_id"]))
+	if err != nil || conversationID == uuid.Nil {
+		return fmt.Errorf("durable assistant job missing conversation id")
+	}
+	connectionID, _ := uuid.Parse(stringValue(msgMap["connection_id"]))
+	s.processJob(ctx, 0, replyJob{
+		ctx: ctx, businessID: businessID, conversationID: conversationID,
+		connectionID:      connectionID,
+		eventID:           stringValue(payload["event_id"]),
+		providerMessageID: stringValue(msgMap["provider_message_id"]),
+		providerMediaID:   stringValue(msgMap["provider_media_id"]),
+		from:              stringValue(msgMap["from"]),
+		text:              stringValue(msgMap["text"]),
+		mediaType:         stringValue(msgMap["media_type"]),
+		mediaURL:          stringValue(msgMap["media_url"]),
+		mimeType:          stringValue(msgMap["mime_type"]),
+		enqueuedAt:        s.now(),
+	})
+	return nil
 }
 
 // Drain waits until all queued and in-flight jobs finish (useful in tests).

@@ -119,3 +119,60 @@ func TestLocalizedUsageDebitsWalletCurrency(t *testing.T) {
 		t.Fatalf("wallet balance %d, want %d", wallet.BalanceMinor, 100_000-event.SettlementAmountMinor)
 	}
 }
+
+func TestLocalizedPlansCoverSupportedMarketsAndSeededNGNPrices(t *testing.T) {
+	db := testBillingDB(t)
+	service := New(NewRepository(db), wallets.NewRepository(db), Config{Currency: "NGN"})
+	ctx := context.Background()
+
+	noCountry, err := service.LocalizedPlans(ctx, "")
+	if err != nil {
+		t.Fatalf("pricing without country: %v", err)
+	}
+	if !noCountry.RequiresCountry || len(noCountry.Plans) != 0 || noCountry.Currency != "" {
+		t.Fatalf("no-country response = %+v, want requires_country with no currency or plans", noCountry)
+	}
+
+	markets := map[string]string{
+		"NG": "NGN", "KE": "KES", "GH": "GHS", "ZA": "ZAR",
+		"TZ": "TZS", "UG": "UGX", "RW": "RWF", "ZM": "ZMW",
+		"BW": "BWP", "MU": "MUR",
+	}
+	for country, currency := range markets {
+		pricing, err := service.LocalizedPlans(ctx, country)
+		if err != nil {
+			t.Fatalf("pricing %s: %v", country, err)
+		}
+		if pricing.Currency != currency || pricing.CurrencySymbol == "" || pricing.IsFallback || !pricing.Detected || pricing.RequiresCountry {
+			t.Fatalf("pricing %s = currency %s symbol %q fallback %v detected %v requires_country %v",
+				country, pricing.Currency, pricing.CurrencySymbol, pricing.IsFallback, pricing.Detected, pricing.RequiresCountry)
+		}
+		if len(pricing.Plans) != 3 {
+			t.Fatalf("pricing %s plans = %d, want 3", country, len(pricing.Plans))
+		}
+		for _, plan := range pricing.Plans {
+			if plan.Currency != currency || plan.CurrencySymbol != pricing.CurrencySymbol || plan.PriceMinor <= 0 || len(plan.Features) == 0 {
+				t.Fatalf("plan %s for %s invalid: %+v", plan.Slug, country, plan)
+			}
+		}
+	}
+
+	ng, err := service.LocalizedPlans(ctx, "NG")
+	if err != nil {
+		t.Fatal(err)
+	}
+	seeded := map[string]int64{"starter": 350000, "growth": 950000, "business": 2000000}
+	for _, plan := range ng.Plans {
+		if want, ok := seeded[plan.Slug]; ok && plan.PriceMinor != want {
+			t.Fatalf("NGN %s price = %d, want seeded %d", plan.Slug, plan.PriceMinor, want)
+		}
+	}
+
+	fallback, err := service.LocalizedPlans(ctx, "BR")
+	if err != nil {
+		t.Fatalf("fallback pricing: %v", err)
+	}
+	if !fallback.IsFallback || fallback.Currency != "USD" || fallback.CurrencySymbol != "$" || fallback.Detected {
+		t.Fatalf("unsupported country response = %+v, want labelled USD fallback", fallback)
+	}
+}

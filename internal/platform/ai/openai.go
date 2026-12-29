@@ -71,6 +71,7 @@ type openAIRequest struct {
 	Model          string               `json:"model"`
 	Messages       []openAIMessage      `json:"messages"`
 	Temperature    float64              `json:"temperature,omitempty"`
+	PromptCacheKey string               `json:"prompt_cache_key,omitempty"`
 	ResponseFormat openAIResponseFormat `json:"response_format"`
 }
 
@@ -146,6 +147,7 @@ func (o *OpenAI) GenerateStructured(ctx context.Context, req Request) (Response,
 	}
 	payload := openAIRequest{
 		Model: o.model, Messages: messages, Temperature: req.Temperature,
+		PromptCacheKey: req.PromptCacheKey,
 		ResponseFormat: openAIResponseFormat{Type: "json_schema", JSONSchema: map[string]any{
 			"name": "structured_response", "strict": false, "schema": schema,
 		}},
@@ -158,27 +160,21 @@ func (o *OpenAI) GenerateStructured(ctx context.Context, req Request) (Response,
 		httpResponse *http.Response
 		data         []byte
 	)
-	for attempt := 1; ; attempt++ {
-		httpRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, o.baseURL+"/chat/completions", bytes.NewReader(body))
-		if err != nil {
-			return Response{}, fmt.Errorf("build OpenAI request: %w", err)
-		}
-		httpRequest.Header.Set("Content-Type", "application/json")
-		httpRequest.Header.Set("Accept", "application/json")
-		httpRequest.Header.Set("Authorization", "Bearer "+o.apiKey)
-		httpResponse, err = o.client.Do(httpRequest)
-		if err != nil {
-			return Response{}, fmt.Errorf("call OpenAI: %w", err)
-		}
-		data, err = io.ReadAll(io.LimitReader(httpResponse.Body, maxOpenAIResponse+1))
-		httpResponse.Body.Close()
-		if err != nil {
-			return Response{}, fmt.Errorf("read OpenAI response: %w", err)
-		}
-		if !retryableStatus(httpResponse.StatusCode) || attempt == aiMaxAttempts {
-			break
-		}
-		time.Sleep(retryDelay(attempt))
+	httpRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, o.baseURL+"/chat/completions", bytes.NewReader(body))
+	if err != nil {
+		return Response{}, fmt.Errorf("build OpenAI request: %w", err)
+	}
+	httpRequest.Header.Set("Content-Type", "application/json")
+	httpRequest.Header.Set("Accept", "application/json")
+	httpRequest.Header.Set("Authorization", "Bearer "+o.apiKey)
+	httpResponse, err = o.client.Do(httpRequest)
+	if err != nil {
+		return Response{}, fmt.Errorf("call OpenAI: %w", err)
+	}
+	data, err = io.ReadAll(io.LimitReader(httpResponse.Body, maxOpenAIResponse+1))
+	httpResponse.Body.Close()
+	if err != nil {
+		return Response{}, fmt.Errorf("read OpenAI response: %w", err)
 	}
 	if len(data) > maxOpenAIResponse {
 		return Response{}, fmt.Errorf("OpenAI response exceeded the size limit")

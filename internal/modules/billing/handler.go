@@ -57,6 +57,8 @@ func RegisterMerchantRoutes(router fiber.Router, h *Handler) {
 }
 
 func RegisterAdminRoutes(api fiber.Router, h *Handler, authenticate fiber.Handler, admin fiber.Handler) {
+	api.Get("/admin/session", authenticate, admin, middleware.RateLimit(120, time.Minute), h.AdminSession)
+
 	g := api.Group("/admin/billing", authenticate, admin, middleware.RateLimit(120, time.Minute))
 	g.Get("/overview", h.AdminOverview)
 	g.Get("/profitability", h.AdminProfitability)
@@ -81,6 +83,10 @@ func RegisterAdminRoutes(api fiber.Router, h *Handler, authenticate fiber.Handle
 	p.Post("/plans", middleware.RateLimit(30, time.Minute), h.AdminCreatePlan)
 	p.Patch("/plans/:planID", middleware.RateLimit(30, time.Minute), h.AdminUpdatePlan)
 	p.Get("/services", h.AdminServices)
+}
+
+func (h *Handler) AdminSession(c fiber.Ctx) error {
+	return c.JSON(fiber.Map{"is_platform_admin": true})
 }
 
 func (h *Handler) Overview(c fiber.Ctx) error {

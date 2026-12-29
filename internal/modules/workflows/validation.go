@@ -232,6 +232,14 @@ func validateNodeConfig(n GraphNode, spec NodeSpec, res *ValidationResult) {
 			res.Errors = append(res.Errors, issue("INVALID_NODE_CONFIG", n.ID, "minutes", "error",
 				"Wait duration must be zero or more minutes.", Resolution{Type: "configure_node", Message: "Enter a valid duration."}))
 		}
+		for _, key := range []string{"hours","days","duration"} {
+			if raw, exists := n.Config[key]; exists {
+				if value, ok := toFloat(raw); !ok || value < 0 {
+					res.Errors = append(res.Errors, issue("INVALID_NODE_CONFIG", n.ID, key, "error",
+						fmt.Sprintf("Wait %s must be zero or more.", key), Resolution{Type:"configure_node", Message:"Enter a valid duration."}))
+				}
+			}
+		}
 	}
 }
 

@@ -168,16 +168,21 @@ func (s *Service) ProcessPaystackWebhook(ctx context.Context, businessID uuid.UU
 	if event.Event != "charge.success" || !strings.EqualFold(strings.TrimSpace(event.Data.Status), "success") || reference == "" {
 		return nil
 	}
+	if event.Data.Amount <= 0 {
+		return apperrors.Invalid(fmt.Errorf("Paystack payment amount must be greater than zero"))
+	}
+	if strings.TrimSpace(event.Data.Currency) == "" {
+		return apperrors.Invalid(fmt.Errorf("Paystack payment currency is required"))
+	}
 	if s.orderPaidHook != nil {
-		if err := s.orderPaidHook(ctx, businessID, reference, event.Data.Amount); err != nil {
-			// The charge is real, so keep the log and answer Paystack with 200;
-			// a failed order update is handled by the dashboard, not a retry.
+		if err := s.orderPaidHook(ctx, businessID, reference, event.Data.Amount, event.Data.Currency); err != nil {
 			_ = s.repo.CreateAutomationLog(ctx, AutomationLog{
 				BusinessID:  businessID,
 				TriggerData: models.JSONB(payload),
 				Status:      "failed",
 				ErrorMsg:    err.Error(),
 			})
+			return err
 		}
 	}
 	return nil

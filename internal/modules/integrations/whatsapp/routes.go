@@ -35,8 +35,21 @@ func RegisterPublicRoutes(router fiber.Router, handler *Handler) {
 	router.Get("/webhook/meta", handler.MetaWebhookVerify)
 	router.Post("/webhook/meta", handler.MetaWebhook)
 
+	// Meta data deletion callback (signed_request) and its public status
+	// lookup. New integrations use /api/v1/integrations/meta/data-deletion;
+	// the /whatsapp path stays as a compatibility alias.
+	router.Post("/data-deletion", handler.MetaDataDeletion)
+	router.Get("/data-deletion/status", handler.MetaDataDeletionStatus)
+
 	router.Post("/webhook/:connectionId", handler.Webhook)
 	router.Post("/webhook", handler.Webhook)
+}
+
+// RegisterMetaDeletionRoutes registers the canonical Meta data deletion
+// callback and its public status lookup under /api/v1/integrations/meta.
+func RegisterMetaDeletionRoutes(router fiber.Router, handler *Handler) {
+	router.Post("/data-deletion", handler.MetaDataDeletion)
+	router.Get("/data-deletion/status", handler.MetaDataDeletionStatus)
 }
 
 // RegisterRoutes is a compatibility helper.

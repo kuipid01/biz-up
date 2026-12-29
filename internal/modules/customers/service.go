@@ -8,20 +8,62 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"strings"
 
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 
+	"github.com/kuipid01/bizup/internal/platform/dbtx"
 	apperrors "github.com/kuipid01/bizup/internal/platform/errors"
 )
 
+// EventSink writes a customer lifecycle event to the shared outbox. The
+// workflow service implements it, so new-customer automations fire without
+// coupling this module to workflows.
+type EventSink interface {
+	EmitEvent(ctx context.Context, businessID uuid.UUID, eventType string, data map[string]any, dedupeKey string) error
+}
+
 type Service struct {
 	repo *Repository
+	sink EventSink
 }
 
 func NewCustomerService(repo *Repository) *Service {
 	return &Service{repo: repo}
+}
+
+// SetEventSink enables customer lifecycle events. Call it once at startup.
+func (s *Service) SetEventSink(sink EventSink) {
+	s.sink = sink
+}
+
+func (s *Service) emitCustomerCreated(ctx context.Context, businessID uuid.UUID, customer *Customer) error {
+	if s == nil || s.sink == nil || customer == nil || businessID == uuid.Nil {
+		return nil
+	}
+	email := ""
+	if customer.Email != nil {
+		email = strings.TrimSpace(*customer.Email)
+	}
+	phone := ""
+	if customer.Phone != nil {
+		phone = strings.TrimSpace(*customer.Phone)
+	}
+	data := map[string]any{
+		"customer": map[string]any{
+			"id": customer.ID.String(), "first_name": customer.FirstName,
+			"last_name": customer.LastName, "email": email, "phone": phone,
+		},
+	}
+	key := fmt.Sprintf("%s:customer:%s", businessID, customer.ID.String())
+	if err := s.sink.EmitEvent(ctx, businessID, "customer.created", data, key); err != nil {
+		slog.Default().Warn("customer created event could not be emitted",
+			"customer_id", customer.ID.String(), "business_id", businessID.String(), "error", err)
+		return err
+	}
+	return nil
 }
 
 // --- Customer CRUD ---
@@ -50,7 +92,13 @@ func (s *Service) CreateCustomer(ctx context.Context, businessID uuid.UUID, dto 
 		Status:     status,
 	}
 
-	if err := s.repo.CreateCustomer(ctx, customer); err != nil {
+	err := dbtx.Transaction(ctx, s.repo.db, func(txCtx context.Context) error {
+		if err := s.repo.CreateCustomer(txCtx, customer); err != nil {
+			return err
+		}
+		return s.emitCustomerCreated(txCtx, businessID, customer)
+	})
+	if err != nil {
 		return nil, err
 	}
 	return customer, nil
@@ -111,11 +159,14 @@ func (s *Service) UpdateCustomer(ctx context.Context, businessID, customerID uui
 	return customer, nil
 }
 
-func (s *Service) DeleteCustomer(ctx context.Context, businessID, customerID uuid.UUID) error {
+// DeleteCustomer removes the customer's personal data and conversations,
+// redacts delivery recipient details and keeps financial order records with
+// customer links removed. External media objects are queued for cleanup.
+func (s *Service) DeleteCustomer(ctx context.Context, businessID, customerID, actorID uuid.UUID) error {
 	if businessID == uuid.Nil || customerID == uuid.Nil {
 		return apperrors.Invalid(fmt.Errorf("business_id and customer_id are required"))
 	}
-	err := s.repo.DeleteCustomer(ctx, businessID, customerID)
+	_, err := s.repo.DeleteCustomerData(ctx, businessID, customerID, actorID)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return apperrors.NotFound(fmt.Errorf("customer not found"))
@@ -459,7 +510,9 @@ func (s *Service) CommitImport(ctx context.Context, businessID, importID uuid.UU
 			Notes:      notes,
 			Status:     "active",
 		}
-		_ = s.repo.CreateCustomer(ctx, cust)
+		if err := s.repo.CreateCustomer(ctx, cust); err == nil {
+			s.emitCustomerCreated(ctx, businessID, cust)
+		}
 	}
 
 	if imp.ErrorCount > 0 {

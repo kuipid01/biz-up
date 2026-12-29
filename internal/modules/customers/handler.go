@@ -128,7 +128,8 @@ func (h *Handler) DeleteCustomer(c fiber.Ctx) error {
 		return apperrors.NotFound(fmt.Errorf("invalid customer_id"))
 	}
 
-	if err := h.service.DeleteCustomer(c.Context(), businessID, customerID); err != nil {
+	actorID, _ := c.Locals("user_id").(uuid.UUID)
+	if err := h.service.DeleteCustomer(c.Context(), businessID, customerID, actorID); err != nil {
 		return err
 	}
 	return c.SendStatus(fiber.StatusNoContent)

@@ -23,7 +23,10 @@ func TestDeliveryBookingRequiresAndChargesWallet(t *testing.T) {
 		db.Exec("DELETE FROM wallet_transactions WHERE business_id = ?", businessID)
 		db.Exec("DELETE FROM business_wallets WHERE business_id = ?", businessID)
 		db.Exec("DELETE FROM automation_providers WHERE business_id = ?", businessID)
+		db.Exec("DELETE FROM shipments WHERE business_id = ?", businessID)
+		db.Exec("DELETE FROM businesses WHERE id = ?", businessID)
 	})
+	seedActiveBusiness(t, db, businessID)
 
 	config, _ := json.Marshal(map[string]any{
 		"api_token": "sb_test", "sender_address_code": 1, "receiver_address_code": 2, "category_id": 3,

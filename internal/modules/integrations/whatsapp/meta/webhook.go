@@ -77,6 +77,28 @@ type MediaBody struct {
 	Filename string `json:"filename"`
 }
 
+// MediaMetadata returns canonical provider media fields for webhook ingestion.
+// The assistant receives this metadata without depending on Meta payload types.
+func (m Message) MediaMetadata() (mediaID, kind, mimeType, filename, caption string, ok bool) {
+	mediaBody, mediaKind := m.media()
+	if mediaBody == nil || strings.TrimSpace(mediaBody.ID) == "" {
+		return "", "", "", "", "", false
+	}
+	return strings.TrimSpace(mediaBody.ID), normalizeMetaMediaKind(mediaKind), strings.TrimSpace(mediaBody.MimeType),
+		strings.TrimSpace(mediaBody.Filename), strings.TrimSpace(mediaBody.Caption), true
+}
+
+// canonicalKind maps provider-specific names into the assistant's canonical
+// message kinds while preserving stickers as a distinct attachment type.
+func normalizeMetaMediaKind(kind string) string {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "image", "audio", "video", "document", "sticker":
+		return strings.ToLower(strings.TrimSpace(kind))
+	default:
+		return ""
+	}
+}
+
 type ButtonBody struct {
 	Text    string `json:"text"`
 	Payload string `json:"payload"`

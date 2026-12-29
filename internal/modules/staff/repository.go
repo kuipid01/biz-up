@@ -91,16 +91,13 @@ func (r *Repository) OwnedWorkspaceIDs(ctx context.Context, businessID uuid.UUID
 	return ids, nil
 }
 
-// CountDistinctStaff counts unique people across every workspace owned by the
-// same account. The owner is not a paid seat; a person added to two workspaces
-// still consumes one seat.
-func (r *Repository) CountDistinctStaff(ctx context.Context, workspaceIDs []uuid.UUID) (int64, error) {
-	if len(workspaceIDs) == 0 {
-		return 0, nil
-	}
+// CountDistinctStaff counts the people who hold a staff seat in one business.
+// The owner is not a paid seat. Seats are counted per business so each
+// business enforces the allowance of its own plan.
+func (r *Repository) CountDistinctStaff(ctx context.Context, businessID uuid.UUID) (int64, error) {
 	var count int64
 	err := r.db.WithContext(ctx).Model(&models.BusinessMember{}).
-		Where("business_id IN ? AND role <> ? AND status IN ?", workspaceIDs, models.BusinessRoleOwner,
+		Where("business_id = ? AND role <> ? AND status IN ?", businessID, models.BusinessRoleOwner,
 			[]models.MembershipStatus{models.MembershipStatusActive, models.MembershipStatusSuspended}).
 		Distinct("user_id").Count(&count).Error
 	if err != nil {
@@ -109,13 +106,10 @@ func (r *Repository) CountDistinctStaff(ctx context.Context, workspaceIDs []uuid
 	return count, nil
 }
 
-func (r *Repository) CountPendingInvitations(ctx context.Context, workspaceIDs []uuid.UUID) (int64, error) {
-	if len(workspaceIDs) == 0 {
-		return 0, nil
-	}
+func (r *Repository) CountPendingInvitations(ctx context.Context, businessID uuid.UUID) (int64, error) {
 	var count int64
 	err := r.db.WithContext(ctx).Model(&models.BusinessInvitation{}).
-		Where("business_id IN ? AND status = ? AND expires_at > ?", workspaceIDs, InvitationPending, time.Now().UTC()).
+		Where("business_id = ? AND status = ? AND expires_at > ?", businessID, InvitationPending, time.Now().UTC()).
 		Distinct("user_id").Count(&count).Error
 	if err != nil {
 		return 0, fmt.Errorf("count pending staff invitations: %w", err)
@@ -293,14 +287,14 @@ func (r *Repository) InvitedMembership(ctx context.Context, businessID, userID, 
 	err = r.db.WithContext(ctx).Clauses(clause.OnConflict{
 		Columns: []clause.Column{{Name: "business_id"}, {Name: "user_id"}},
 		DoUpdates: clause.Assignments(map[string]any{
-			"role":         role,
-			"status":       models.MembershipStatusInvited,
-			"permissions":  models.JSONB(encoded),
-			"job_title":    jobTitle,
-			"department":   department,
-			"invited_by":   actorID,
-			"joined_at":    nil,
-			"updated_at":   now,
+			"role":        role,
+			"status":      models.MembershipStatusInvited,
+			"permissions": models.JSONB(encoded),
+			"job_title":   jobTitle,
+			"department":  department,
+			"invited_by":  actorID,
+			"joined_at":   nil,
+			"updated_at":  now,
 		}),
 	}).Create(&member).Error
 	if err != nil {
@@ -312,7 +306,11 @@ func (r *Repository) InvitedMembership(ctx context.Context, businessID, userID, 
 func (r *Repository) CreateInvitation(ctx context.Context, invitation *models.BusinessInvitation) error {
 	if err := r.db.WithContext(ctx).Create(invitation).Error; err != nil {
 		if errors.Is(err, gorm.ErrDuplicatedKey) {
-			return apperrors.Conflict(fmt.Errorf("this person already has a pending invitation"))
+			return apperrors.WithCode(
+				apperrors.Conflict(fmt.Errorf("this person already has a pending invitation")),
+				"staff_invitation_pending",
+				"This person already has a pending invitation. Resend it instead.",
+			)
 		}
 		return fmt.Errorf("create staff invitation: %w", err)
 	}

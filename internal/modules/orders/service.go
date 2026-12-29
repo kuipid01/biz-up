@@ -12,6 +12,8 @@ import (
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 
+	catalogueservice "github.com/kuipid01/bizup/internal/modules/catalogue/service"
+	"github.com/kuipid01/bizup/internal/platform/dbtx"
 	apperrors "github.com/kuipid01/bizup/internal/platform/errors"
 	"github.com/kuipid01/bizup/internal/platform/observability"
 )
@@ -20,7 +22,7 @@ import (
 // automation workflow service; keeping it as an interface avoids a package
 // cycle and lets the orders module be tested without automations.
 type EventSink interface {
-	EmitOrderEvent(ctx context.Context, businessID uuid.UUID, eventType string, data map[string]any)
+	EmitOrderEvent(ctx context.Context, businessID uuid.UUID, eventType string, data map[string]any) error
 }
 
 // DeliveryCanceller is implemented by the deliveries service. Cancelling an
@@ -44,9 +46,26 @@ type ProgressNotifier interface {
 	NotifyProgressMedia(ctx context.Context, businessID, orderID, mediaID uuid.UUID, kind, caption string) error
 }
 
+// StockDeductor removes, returns and adjusts tracked catalogue stock for an
+// order. The catalogue service implements it; keeping it as an interface
+// avoids a hard dependency in tests that construct an order service without a
+// catalogue.
+type StockDeductor interface {
+	ValidateOrderStock(ctx context.Context, businessID uuid.UUID, lines []catalogueservice.StockLine) error
+	ValidateReplaceOrderStock(ctx context.Context, businessID uuid.UUID, previous, next []catalogueservice.StockLine) error
+	DeductForOrder(ctx context.Context, businessID, orderID uuid.UUID, lines []catalogueservice.StockLine) error
+	RestoreForOrder(ctx context.Context, businessID, orderID uuid.UUID, lines []catalogueservice.StockLine, reason string) error
+	ReplaceOrderStock(ctx context.Context, businessID, orderID uuid.UUID, previous, next []catalogueservice.StockLine) error
+}
+
+// StockReservationTTL is how long an unpaid order keeps its stock reserved
+// before the background sweeper cancels it and releases the units.
+const StockReservationTTL = 24 * time.Hour
+
 type Service struct {
 	repo               *Repository
 	sink               EventSink
+	stock              StockDeductor
 	deliveryCanceller  DeliveryCanceller
 	deliveryFeeUpdater DeliveryFeeUpdater
 	progressNotifier   ProgressNotifier
@@ -68,6 +87,10 @@ func (s *Service) SetEventSink(sink EventSink) {
 	s.sink = sink
 }
 
+func (s *Service) SetStockDeductor(stock StockDeductor) {
+	s.stock = stock
+}
+
 func (s *Service) SetDeliveryCanceller(canceller DeliveryCanceller) {
 	s.deliveryCanceller = canceller
 }
@@ -82,9 +105,9 @@ func (s *Service) SetProgressNotifier(notifier ProgressNotifier) {
 	s.progressNotifier = notifier
 }
 
-func (s *Service) emit(ctx context.Context, businessID uuid.UUID, eventType string, order *Order) {
+func (s *Service) emit(ctx context.Context, businessID uuid.UUID, eventType string, order *Order) error {
 	if s.sink == nil || order == nil {
-		return
+		return nil
 	}
 	log := s.logger
 	if log == nil {
@@ -104,7 +127,7 @@ func (s *Service) emit(ctx context.Context, businessID uuid.UUID, eventType stri
 		"order_status", string(order.OrderStatus),
 	)
 	data := map[string]any{"order": orderEventData(order)}
-	s.sink.EmitOrderEvent(ctx, businessID, eventType, data)
+	return s.sink.EmitOrderEvent(ctx, businessID, eventType, data)
 }
 
 func orderEventData(order *Order) map[string]any {
@@ -165,6 +188,7 @@ func (s *Service) CreateOrder(ctx context.Context, businessID uuid.UUID, dto Cre
 	}
 
 	order := &Order{
+		ID:                uuid.New(),
 		BusinessID:        businessID,
 		CustomerID:        dto.CustomerID,
 		OrderNumber:       orderNumber,
@@ -183,12 +207,122 @@ func (s *Service) CreateOrder(ctx context.Context, businessID uuid.UUID, dto Cre
 		Items:             items,
 	}
 
-	if err := s.repo.CreateOrder(ctx, order); err != nil {
+	// Stock validation, deduction, the order insert and the created event run in
+	// one transaction. A crash or failure can no longer leave stock deducted
+	// with no order: the transaction rolls back both together.
+	err = dbtx.Transaction(ctx, s.repo.db, func(txCtx context.Context) error {
+		if s.stock != nil {
+			lines := stockLines(order.Items)
+			if len(lines) > 0 {
+				if err := s.stock.ValidateOrderStock(txCtx, businessID, lines); err != nil {
+					return err
+				}
+				if err := s.stock.DeductForOrder(txCtx, businessID, order.ID, lines); err != nil {
+					return err
+				}
+				order.StockDeducted = true
+			}
+		}
+		if err := s.repo.CreateOrder(txCtx, order); err != nil {
+			return err
+		}
+		return s.emit(txCtx, businessID, "order.created", order)
+	})
+	if err != nil {
+		order.StockDeducted = false
 		return nil, err
 	}
-	// Emitted only after the order transaction has committed.
-	s.emit(ctx, businessID, "order.created", order)
 	return order, nil
+}
+
+// stockLines turns order items into stock lines, skipping items that have no
+// catalogue variant.
+func stockLines(items []OrderItem) []catalogueservice.StockLine {
+	lines := make([]catalogueservice.StockLine, 0, len(items))
+	for _, item := range items {
+		if item.VariantID == nil || *item.VariantID == uuid.Nil || item.Quantity <= 0 {
+			continue
+		}
+		lines = append(lines, catalogueservice.StockLine{VariantID: *item.VariantID, Quantity: item.Quantity})
+	}
+	return lines
+}
+
+func (s *Service) logStockError(message string, businessID, orderID uuid.UUID, err error) {
+	log := s.logger
+	if log == nil {
+		log = slog.Default()
+	}
+	log.Warn(message, "module", "orders", "business_id", businessID,
+		"order_id", orderID, "error", err)
+}
+
+// deductStock removes ordered quantities from tracked variants. A failure is
+// logged but never undoes a saved order; the order remains the customer's
+// record and the next stock change still applies to the stored quantity.
+func (s *Service) deductStock(ctx context.Context, businessID uuid.UUID, order *Order) {
+	if s.stock == nil || order == nil || order.StockDeducted {
+		return
+	}
+	lines := stockLines(order.Items)
+	if len(lines) == 0 {
+		return
+	}
+	if err := s.stock.DeductForOrder(ctx, businessID, order.ID, lines); err != nil {
+		s.logStockError("ordered stock could not be deducted", businessID, order.ID, err)
+		return
+	}
+	order.StockDeducted = true
+	if s.repo != nil {
+		if err := s.repo.SetStockDeducted(ctx, businessID, order.ID, true); err != nil {
+			s.logStockError("order stock flag could not be saved", businessID, order.ID, err)
+		}
+	}
+}
+
+// restoreStock returns tracked stock when an order is cancelled or refunded.
+// The saved flag makes the restore happen once, even when both statuses are
+// set or an update repeats.
+func (s *Service) restoreStock(ctx context.Context, businessID uuid.UUID, order *Order) {
+	if s.stock == nil || order == nil || !order.StockDeducted {
+		return
+	}
+	lines := stockLines(order.Items)
+	reason := "order_cancelled"
+	if order.PaymentStatus == PaymentStatusRefunded {
+		reason = "order_refunded"
+	}
+	if len(lines) > 0 {
+		if err := s.stock.RestoreForOrder(ctx, businessID, order.ID, lines, reason); err != nil {
+			s.logStockError("ordered stock could not be restored", businessID, order.ID, err)
+			return
+		}
+	}
+	order.StockDeducted = false
+	if s.repo != nil {
+		if err := s.repo.SetStockDeducted(ctx, businessID, order.ID, false); err != nil {
+			s.logStockError("order stock flag could not be cleared", businessID, order.ID, err)
+		}
+	}
+}
+
+// ReleaseExpiredStockReservations cancels unpaid orders older than olderThan
+// so their deducted stock is returned to the catalogue.
+func (s *Service) ReleaseExpiredStockReservations(ctx context.Context, olderThan time.Time) (int, error) {
+	orders, err := s.repo.ListExpiredUnpaidOrders(ctx, olderThan, 50)
+	if err != nil {
+		return 0, err
+	}
+	released := 0
+	for index := range orders {
+		order := &orders[index]
+		if _, err := s.CancelOrder(ctx, order.BusinessID, order.ID); err != nil {
+			s.logStockError("expired unpaid order could not be cancelled", order.BusinessID, order.ID, err)
+			continue
+		}
+		released++
+	}
+	return released, nil
 }
 
 // UpdatePendingOrderItems replaces the items of an unpaid order and recomputes
@@ -200,36 +334,67 @@ func (s *Service) UpdatePendingOrderItems(ctx context.Context, businessID, order
 	if len(items) == 0 {
 		return nil, apperrors.Invalid(fmt.Errorf("order must have at least one item"))
 	}
-	order, err := s.GetOrder(ctx, businessID, orderID)
-	if err != nil {
-		return nil, err
-	}
-	if order.PaymentStatus != PaymentStatusPending {
-		return nil, apperrors.Invalid(fmt.Errorf("only unpaid orders can be updated"))
-	}
-	if order.OrderStatus == OrderStatusCancelled {
-		return nil, apperrors.Invalid(fmt.Errorf("cancelled orders cannot be updated"))
-	}
-
 	built, subtotal, err := buildOrderItems(items)
 	if err != nil {
 		return nil, err
 	}
-	order.Items = built
-	order.Subtotal = subtotal
-	order.Discount = discount
-	order.DeliveryFee = deliveryFee
-	order.Tax = tax
-	total := subtotal - discount + deliveryFee + tax
-	if total < 0 {
-		total = 0
-	}
-	order.Total = total
-	if method := strings.ToLower(strings.TrimSpace(paymentMethod)); method != "" {
-		order.PaymentMethod = method
-	}
 
-	if err := s.repo.ReplaceOrderItems(ctx, order); err != nil {
+	// Lock the order row for the whole read-modify-write so two concurrent
+	// updates (web checkout vs assistant turn) cannot lose items or totals.
+	var order *Order
+	var previousItems []OrderItem
+	err = dbtx.Transaction(ctx, s.repo.db, func(txCtx context.Context) error {
+		loaded, err := s.repo.GetOrderByIDForUpdate(txCtx, businessID, orderID)
+		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return apperrors.NotFound(fmt.Errorf("order not found"))
+			}
+			return err
+		}
+		if loaded.PaymentStatus != PaymentStatusPending {
+			return apperrors.Invalid(fmt.Errorf("only unpaid orders can be updated"))
+		}
+		if loaded.OrderStatus == OrderStatusCancelled {
+			return apperrors.Invalid(fmt.Errorf("cancelled orders cannot be updated"))
+		}
+
+		previousItems = append([]OrderItem(nil), loaded.Items...)
+		if s.stock != nil && loaded.StockDeducted {
+			if err := s.stock.ValidateReplaceOrderStock(txCtx, businessID, stockLines(previousItems), stockLines(built)); err != nil {
+				return err
+			}
+		}
+		loaded.Items = built
+		loaded.Subtotal = subtotal
+		loaded.Discount = discount
+		loaded.DeliveryFee = deliveryFee
+		loaded.Tax = tax
+		total := subtotal - discount + deliveryFee + tax
+		if total < 0 {
+			total = 0
+		}
+		loaded.Total = total
+		if method := strings.ToLower(strings.TrimSpace(paymentMethod)); method != "" {
+			loaded.PaymentMethod = method
+		}
+		if err := s.repo.ReplaceOrderItems(txCtx, loaded); err != nil {
+			return err
+		}
+		if s.stock != nil && loaded.StockDeducted {
+			if err := s.stock.ReplaceOrderStock(
+				txCtx,
+				businessID,
+				loaded.ID,
+				stockLines(previousItems),
+				stockLines(loaded.Items),
+			); err != nil {
+				return err
+			}
+		}
+		order = loaded
+		return nil
+	})
+	if err != nil {
 		return nil, err
 	}
 	return order, nil
@@ -299,50 +464,86 @@ func (s *Service) SyncDeliveryFee(ctx context.Context, businessID, orderID uuid.
 }
 
 func (s *Service) UpdateOrder(ctx context.Context, businessID, orderID uuid.UUID, dto UpdateOrderDTO) (*Order, error) {
-	order, err := s.GetOrder(ctx, businessID, orderID)
+	// Lock the order row for the whole read-modify-write so a fee sync, status
+	// change or item edit cannot overwrite a concurrent update.
+	var order *Order
+	err := dbtx.Transaction(ctx, s.repo.db, func(txCtx context.Context) error {
+		loaded, err := s.repo.GetOrderByIDForUpdate(txCtx, businessID, orderID)
+		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return apperrors.NotFound(fmt.Errorf("order not found"))
+			}
+			return err
+		}
+		recalculate := false
+		if dto.CustomerID != nil {
+			loaded.CustomerID = dto.CustomerID
+		}
+		now := time.Now().UTC()
+		if dto.OrderStatus != nil {
+			loaded.OrderStatus = *dto.OrderStatus
+			if *dto.OrderStatus == OrderStatusCancelled && loaded.CancelledAt == nil {
+				loaded.CancelledAt = &now
+			}
+			if *dto.OrderStatus == OrderStatusCompleted && loaded.CompletedAt == nil {
+				loaded.CompletedAt = &now
+			}
+		}
+		if dto.PaymentStatus != nil {
+			loaded.PaymentStatus = *dto.PaymentStatus
+			if *dto.PaymentStatus == PaymentStatusPaid && loaded.PaidAt == nil {
+				loaded.PaidAt = &now
+			}
+			if *dto.PaymentStatus == PaymentStatusRefunded {
+				if loaded.RefundedAt == nil {
+					loaded.RefundedAt = &now
+				}
+				if loaded.RefundedAmountMinor == 0 {
+					loaded.RefundedAmountMinor = loaded.Total
+				}
+			}
+		}
+		if dto.FulfillmentStatus != nil {
+			loaded.FulfillmentStatus = *dto.FulfillmentStatus
+			if *dto.FulfillmentStatus == FulfillmentStatusFulfilled && loaded.FulfilledAt == nil {
+				loaded.FulfilledAt = &now
+			}
+		}
+		if dto.DeliveryFee != nil {
+			loaded.DeliveryFee = *dto.DeliveryFee
+			recalculate = true
+		}
+		if dto.Discount != nil {
+			loaded.Discount = *dto.Discount
+			recalculate = true
+		}
+		if dto.Tax != nil {
+			loaded.Tax = *dto.Tax
+			recalculate = true
+		}
+
+		if recalculate {
+			total := loaded.Subtotal - loaded.Discount + loaded.DeliveryFee + loaded.Tax
+			if total < 0 {
+				total = 0
+			}
+			loaded.Total = total
+		}
+		if dto.OrderStatus != nil && *dto.OrderStatus == OrderStatusCancelled {
+			if err := s.cancelDelivery(txCtx, businessID, orderID); err != nil {
+				return err
+			}
+		}
+		if err := s.repo.UpdateOrder(txCtx, loaded); err != nil {
+			return err
+		}
+		if err := s.emitStatusEvents(txCtx, businessID, loaded); err != nil {
+			return err
+		}
+		order = loaded
+		return nil
+	})
 	if err != nil {
-		return nil, err
-	}
-	recalculate := false
-	if dto.CustomerID != nil {
-		order.CustomerID = dto.CustomerID
-	}
-	if dto.OrderStatus != nil {
-		order.OrderStatus = *dto.OrderStatus
-	}
-	if dto.PaymentStatus != nil {
-		order.PaymentStatus = *dto.PaymentStatus
-	}
-	if dto.FulfillmentStatus != nil {
-		order.FulfillmentStatus = *dto.FulfillmentStatus
-	}
-	if dto.DeliveryFee != nil {
-		order.DeliveryFee = *dto.DeliveryFee
-		recalculate = true
-	}
-	if dto.Discount != nil {
-		order.Discount = *dto.Discount
-		recalculate = true
-	}
-	if dto.Tax != nil {
-		order.Tax = *dto.Tax
-		recalculate = true
-	}
-
-	if recalculate {
-		total := order.Subtotal - order.Discount + order.DeliveryFee + order.Tax
-		if total < 0 {
-			total = 0
-		}
-		order.Total = total
-	}
-	if dto.OrderStatus != nil && *dto.OrderStatus == OrderStatusCancelled {
-		if err := s.cancelDelivery(ctx, businessID, orderID); err != nil {
-			return nil, err
-		}
-	}
-
-	if err := s.repo.UpdateOrder(ctx, order); err != nil {
 		return nil, err
 	}
 	if dto.DeliveryFee != nil && s.deliveryFeeUpdater != nil {
@@ -350,28 +551,46 @@ func (s *Service) UpdateOrder(ctx context.Context, businessID, orderID uuid.UUID
 			return nil, fmt.Errorf("update delivery fee: %w", err)
 		}
 	}
-	s.emitStatusEvents(ctx, businessID, order)
 	return order, nil
 }
 
-func (s *Service) emitStatusEvents(ctx context.Context, businessID uuid.UUID, order *Order) {
+func (s *Service) emitStatusEvents(ctx context.Context, businessID uuid.UUID, order *Order) error {
+	if order.OrderStatus == OrderStatusCancelled || order.PaymentStatus == PaymentStatusRefunded {
+		s.restoreStock(ctx, businessID, order)
+	}
 	if order.PaymentStatus == PaymentStatusPaid {
 		// One payment fact, one event. The workflow engine also accepts the
 		// legacy payment.successful alias, but emitting both produced two runs.
-		s.emit(ctx, businessID, "order.paid", order)
+		if err := s.emit(ctx, businessID, "order.paid", order); err != nil {
+			return err
+		}
 	}
 	if order.PaymentStatus == PaymentStatusFailed {
-		s.emit(ctx, businessID, "payment.failed", order)
+		if err := s.emit(ctx, businessID, "payment.failed", order); err != nil {
+			return err
+		}
+	}
+	if order.PaymentStatus == PaymentStatusRefunded {
+		if err := s.emit(ctx, businessID, "order.refunded", order); err != nil {
+			return err
+		}
 	}
 	if order.OrderStatus == OrderStatusCancelled {
-		s.emit(ctx, businessID, "order.cancelled", order)
+		if err := s.emit(ctx, businessID, "order.cancelled", order); err != nil {
+			return err
+		}
 	}
 	if order.OrderStatus == OrderStatusCompleted {
-		s.emit(ctx, businessID, "order.delivered", order)
+		if err := s.emit(ctx, businessID, "order.delivered", order); err != nil {
+			return err
+		}
 	}
 	if order.FulfillmentStatus == FulfillmentStatusFulfilled {
-		s.emit(ctx, businessID, "order.shipped", order)
+		if err := s.emit(ctx, businessID, "order.shipped", order); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 func (s *Service) CancelOrder(ctx context.Context, businessID, orderID uuid.UUID) (*Order, error) {
@@ -385,11 +604,20 @@ func (s *Service) CancelOrder(ctx context.Context, businessID, orderID uuid.UUID
 	if order.OrderStatus == OrderStatusCancelled {
 		return order, nil
 	}
+	now := time.Now().UTC()
 	order.OrderStatus = OrderStatusCancelled
-	if err := s.repo.UpdateOrder(ctx, order); err != nil {
+	if order.CancelledAt == nil {
+		order.CancelledAt = &now
+	}
+	err = dbtx.Transaction(ctx, s.repo.db, func(txCtx context.Context) error {
+		if err := s.repo.UpdateOrder(txCtx, order); err != nil {
+			return err
+		}
+		return s.emitStatusEvents(txCtx, businessID, order)
+	})
+	if err != nil {
 		return nil, err
 	}
-	s.emitStatusEvents(ctx, businessID, order)
 	return order, nil
 }
 
@@ -434,26 +662,57 @@ func (s *Service) VerifyOrderPayment(ctx context.Context, businessID, orderID uu
 	if err != nil {
 		return nil, err
 	}
+	if order.PaymentStatus == PaymentStatusPaid {
+		return order, nil
+	}
+	now := time.Now().UTC()
 	order.PaymentStatus = PaymentStatusPaid
+	order.PaidAt = &now
 	if order.OrderStatus == OrderStatusPending {
 		order.OrderStatus = OrderStatusProcessing
 	}
-	if err := s.repo.UpdateOrder(ctx, order); err != nil {
+	err = dbtx.Transaction(ctx, s.repo.db, func(txCtx context.Context) error {
+		claimed, err := s.repo.ClaimOrderPaid(txCtx, order.ID, businessID, now)
+		if err != nil {
+			return err
+		}
+		if !claimed {
+			return nil
+		}
+		return s.emitStatusEvents(txCtx, businessID, order)
+	})
+	if err != nil {
 		return nil, err
 	}
-	s.emitStatusEvents(ctx, businessID, order)
-	return order, nil
+	return s.GetOrder(ctx, businessID, orderID)
 }
 
 // MarkPaidByReference marks the order as paid using its order number or external reference.
 func (s *Service) MarkPaidByReference(ctx context.Context, businessID uuid.UUID, reference string) (*Order, error) {
-	return s.MarkPaidByReferenceAmount(ctx, businessID, reference, 0)
+	order, err := s.repo.GetOrderByReferenceOrNumber(ctx, businessID, strings.TrimSpace(reference))
+	if err != nil {
+		return nil, err
+	}
+	if order.PaymentStatus == PaymentStatusPaid {
+		return order, nil
+	}
+	return s.MarkPaidByReferenceAmountCurrency(ctx, businessID, reference, order.Total, order.Currency)
 }
 
 // MarkPaidByReferenceAmount settles an order only when the paid amount matches
 // the order total. A duplicate event returns the paid order without emitting a
 // second event.
 func (s *Service) MarkPaidByReferenceAmount(ctx context.Context, businessID uuid.UUID, reference string, amountMinor int64) (*Order, error) {
+	return s.markPaidByReferenceAmountCurrency(ctx, businessID, reference, amountMinor, "", false)
+}
+
+// MarkPaidByReferenceAmountCurrency settles an order only after both the
+// minor-unit amount and currency match the order.
+func (s *Service) MarkPaidByReferenceAmountCurrency(ctx context.Context, businessID uuid.UUID, reference string, amountMinor int64, currency string) (*Order, error) {
+	return s.markPaidByReferenceAmountCurrency(ctx, businessID, reference, amountMinor, currency, true)
+}
+
+func (s *Service) markPaidByReferenceAmountCurrency(ctx context.Context, businessID uuid.UUID, reference string, amountMinor int64, currency string, requireCurrency bool) (*Order, error) {
 	if businessID == uuid.Nil || strings.TrimSpace(reference) == "" {
 		return nil, apperrors.Invalid(fmt.Errorf("business_id and reference are required"))
 	}
@@ -464,18 +723,57 @@ func (s *Service) MarkPaidByReferenceAmount(ctx context.Context, businessID uuid
 	if order.PaymentStatus == PaymentStatusPaid {
 		return order, nil
 	}
-	if amountMinor > 0 && amountMinor != order.Total {
+	if amountMinor <= 0 {
+		return nil, apperrors.Invalid(fmt.Errorf("paid amount must be greater than zero"))
+	}
+	if amountMinor != order.Total {
 		return nil, apperrors.Invalid(fmt.Errorf("paid amount %d does not match order total %d", amountMinor, order.Total))
 	}
+	expectedCurrency := strings.ToUpper(strings.TrimSpace(order.Currency))
+	paymentCurrency := strings.ToUpper(strings.TrimSpace(currency))
+	if requireCurrency && paymentCurrency == "" {
+		return nil, apperrors.Invalid(fmt.Errorf("paid currency is required"))
+	}
+	if paymentCurrency != "" && (expectedCurrency == "" || paymentCurrency != expectedCurrency) {
+		return nil, apperrors.Invalid(fmt.Errorf("paid currency %s does not match order currency %s", paymentCurrency, expectedCurrency))
+	}
+	now := time.Now().UTC()
 	order.PaymentStatus = PaymentStatusPaid
+	order.PaidAt = &now
 	if order.OrderStatus == OrderStatusPending {
 		order.OrderStatus = OrderStatusProcessing
 	}
-	if err := s.repo.UpdateOrder(ctx, order); err != nil {
+	err = dbtx.Transaction(ctx, s.repo.db, func(txCtx context.Context) error {
+		claimed, err := s.repo.ClaimOrderPaid(txCtx, order.ID, businessID, now)
+		if err != nil {
+			return err
+		}
+		if !claimed {
+			return nil
+		}
+		return s.emitStatusEvents(txCtx, businessID, order)
+	})
+	if err != nil {
 		return nil, err
 	}
-	s.emitStatusEvents(ctx, businessID, order)
 	return order, nil
+}
+
+// syncPendingOrderStock is retained as a focused testable helper. Production
+// pending-order updates call ReplaceOrderStock inside their transaction instead
+// of invoking this outside-the-transaction helper.
+func (s *Service) syncPendingOrderStock(ctx context.Context, businessID uuid.UUID, order *Order, previous []OrderItem) {
+	if s.stock == nil || order == nil || !order.StockDeducted {
+		return
+	}
+	previousLines := stockLines(previous)
+	nextLines := stockLines(order.Items)
+	if len(previousLines) == 0 && len(nextLines) == 0 {
+		return
+	}
+	if err := s.stock.ReplaceOrderStock(ctx, businessID, order.ID, previousLines, nextLines); err != nil {
+		s.logStockError("pending order stock could not be adjusted", businessID, order.ID, err)
+	}
 }
 
 func generateOrderNumber() string {

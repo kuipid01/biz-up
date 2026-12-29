@@ -388,6 +388,32 @@ func TestLoginUsesGenericCredentialsError(t *testing.T) {
 	}
 }
 
+func TestLoginExplainsEmailVerificationRequirement(t *testing.T) {
+	users := newFakeUsers()
+	hash, err := bcrypt.GenerateFromPassword([]byte("CorrectPassword123"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hashString := string(hash)
+	user := &models.User{
+		ID: uuid.New(), Email: "jane@example.com", PasswordHash: &hashString,
+	}
+	users.byEmail[user.Email] = user
+	users.byID[user.ID] = user
+	service := newTestService(t, users, newFakeSessions())
+
+	_, _, err = service.Login(context.Background(), user.Email, "CorrectPassword123")
+	if status, ok := apperrors.HTTPStatus(err); !ok || status != 403 {
+		t.Fatalf("unverified account status = (%d, %v), want 403", status, ok)
+	}
+	if code := apperrors.ErrorCode(err); code != "email_verification_required" {
+		t.Fatalf("unverified account code = %q, want email_verification_required", code)
+	}
+	if message := apperrors.ErrorPublicMessage(err); message != "Please verify your email address before signing in." {
+		t.Fatalf("unverified account message = %q", message)
+	}
+}
+
 func TestPasswordResetAndChangeRevokeSessions(t *testing.T) {
 	ctx := context.Background()
 	users := newFakeUsers()

@@ -3,6 +3,7 @@ package conversations
 import (
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/gofiber/fiber/v3"
@@ -105,6 +106,33 @@ func (h *Handler) Get(c fiber.Ctx) error {
 		return err
 	}
 	return c.JSON(conv)
+}
+
+// Delete permanently removes one conversation and its messages, attachments,
+// links, sessions and audit events. Linked orders stay and keep their own data.
+func (h *Handler) Delete(c fiber.Ctx) error {
+	businessID, err := parseBusinessID(c)
+	if err != nil {
+		return err
+	}
+	convID, err := uuid.Parse(c.Params("conversationId"))
+	if err != nil {
+		return apperrors.NotFound(fmt.Errorf("invalid conversation_id"))
+	}
+	attachmentURLs, err := h.service.DeleteConversation(c.Context(), businessID, convID)
+	if err != nil {
+		return err
+	}
+	if deleter, ok := h.media.(media.Deleter); ok {
+		for _, attachmentURL := range attachmentURLs {
+			url := strings.TrimSpace(attachmentURL)
+			if url == "" || !strings.Contains(url, "/businesses/"+businessID.String()+"/") {
+				continue
+			}
+			_ = deleter.Delete(c.Context(), url)
+		}
+	}
+	return c.SendStatus(fiber.StatusNoContent)
 }
 
 // Reply sends a message from the merchant to the customer.

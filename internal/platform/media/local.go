@@ -50,3 +50,21 @@ func (s *LocalStore) Upload(_ context.Context, _ uuid.UUID, _ Kind, data []byte,
 	}
 	return s.baseURL + "/" + name, nil
 }
+
+// Delete removes one locally stored media file by its public URL. URLs that
+// do not belong to this store are refused.
+func (s *LocalStore) Delete(_ context.Context, publicURL string) error {
+	prefix := strings.TrimRight(s.baseURL, "/") + "/"
+	trimmed := strings.TrimSpace(publicURL)
+	if !strings.HasPrefix(trimmed, prefix) {
+		return fmt.Errorf("media URL is outside this local store")
+	}
+	name := strings.TrimPrefix(trimmed, prefix)
+	if name == "" || name != filepath.Base(name) || strings.ContainsAny(name, "/\\") || strings.HasPrefix(name, ".") {
+		return fmt.Errorf("invalid local media name")
+	}
+	if err := os.Remove(filepath.Join(s.dir, name)); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("delete local media: %w", err)
+	}
+	return nil
+}

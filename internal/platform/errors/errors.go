@@ -91,6 +91,15 @@ func WithCode(err error, code, message string) error {
 	return &clone
 }
 
+// KindOf returns the kind of an application error, or 0 for plain errors.
+func KindOf(err error) Kind {
+	var appErr *Error
+	if !stderrors.As(err, &appErr) {
+		return 0
+	}
+	return appErr.Kind
+}
+
 func ErrorCode(err error) string {
 	var appErr *Error
 	if !stderrors.As(err, &appErr) {

@@ -65,6 +65,8 @@ var catalogue = []NodeSpec{
 	{Type: "trigger_customer_created", Label: "Customer created", Category: "trigger", Description: "Runs when a new customer is added.", Testable: true},
 	{Type: "trigger_low_stock", Label: "Low stock", Category: "trigger", Description: "Runs when inventory drops below a threshold.", Testable: true},
 	{Type: "trigger_message_received", Label: "WhatsApp message received", Category: "trigger", Description: "Runs when a customer sends a WhatsApp message. Combine with a message condition to answer a specific reply.", Testable: true},
+	{Type: "trigger_cart_abandoned", Label: "Cart abandoned", Category: "trigger", Description: "Runs after a cart remains inactive for the configured abandonment period.", Testable: true},
+	{Type: "trigger_payment_failed", Label: "Payment failed", Category: "trigger", Description: "Runs when a payment provider reports a failed or declined payment.", Testable: true},
 
 	{
 		Type: "condition_payment_status", Label: "Payment status", Category: "condition",
@@ -250,6 +252,8 @@ var catalogue = []NodeSpec{
 		Description: "Pause before the next step.", RequiredConfig: []string{"minutes"}, Testable: true,
 		ConfigSchema: []ConfigField{
 			{Key: "minutes", Label: "Wait (minutes)", Type: "number", Required: true, Default: 5, Placeholder: "5"},
+			{Key: "hours", Label: "Wait (hours)", Type: "number", Default: 0, Placeholder: "0"},
+			{Key: "days", Label: "Wait (days)", Type: "number", Default: 0, Placeholder: "0"},
 		},
 	},
 	{Type: "flow_branch", Label: "Branch", Category: "flow", Description: "Split into named branches.", Branches: []string{"yes", "no"}, Testable: true},

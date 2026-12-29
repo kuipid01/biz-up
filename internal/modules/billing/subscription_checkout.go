@@ -62,7 +62,7 @@ func (s *Service) StartSubscriptionCheckout(ctx context.Context, businessID, pla
 	}
 	now := time.Now().UTC()
 	if subscriptionStillLive(current, now) {
-		return nil, apperrors.Conflict(fmt.Errorf("this account already has an active subscription"))
+		return nil, apperrors.Conflict(fmt.Errorf("this business already has an active subscription"))
 	}
 
 	localized, err := s.localizedPlanForBusiness(ctx, businessID, plan.ID)
@@ -202,6 +202,7 @@ func (s *Service) VerifySubscriptionCheckout(ctx context.Context, businessID uui
 	if err != nil {
 		return nil, err
 	}
+	s.invalidateSubscription(ctx, businessID)
 	_ = s.repo.CreateAuditLog(ctx, &AuditLog{
 		BusinessID: &businessID, Action: "subscription.checkout_paid",
 		EntityType: "business_subscription", EntityID: activated.ID.String(),

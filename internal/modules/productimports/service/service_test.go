@@ -456,6 +456,10 @@ type testImportRepository struct {
 	committed    []*models.Product
 }
 
+func (repository *testImportRepository) DefaultLowStockThreshold(_ context.Context, _ uuid.UUID) (int, error) {
+	return 0, nil
+}
+
 func (repository *testImportRepository) BusinessCurrency(_ context.Context, _ uuid.UUID) (string, error) {
 	if repository.currency == "" {
 		return "NGN", nil

@@ -100,18 +100,24 @@ func (r *Repository) CollectCash(ctx context.Context, businessID, deliveryID uui
 		if order.PaymentMethod != cashOnDeliveryMethod {
 			return errNotCashOnDelivery
 		}
-		if order.PaymentStatus == "paid" {
-			return errOrderAlreadyPaid
-		}
-		if d.CashCollectedAt != nil {
-			return errCashAlreadyRecorded
-		}
 		collect := amountMinor
 		if collect == 0 {
 			collect = order.Total
 		}
 		if collect != order.Total {
 			return errCashAmountMismatch
+		}
+		// A previous attempt may have recorded cash before the order settlement
+		// failed. Return the existing record so the service retries settlement
+		// instead of making the collection irrecoverable.
+		if d.CashCollectedAt != nil {
+			if d.CashCollectedMinor != collect {
+				return errCashAmountMismatch
+			}
+			return nil
+		}
+		if order.PaymentStatus == "paid" {
+			return errOrderAlreadyPaid
 		}
 		now := time.Now().UTC()
 		if err := tx.Model(&Delivery{}).Where("id=?", d.ID).Updates(map[string]any{

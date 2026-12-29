@@ -22,6 +22,7 @@ type DeliveryStore interface {
 	MarkSendFailed(ctx context.Context, sendID uuid.UUID, status, reason string) error
 	GetSend(ctx context.Context, businessID, sendID uuid.UUID) (*Send, error)
 	BusinessName(ctx context.Context, businessID uuid.UUID) (string, error)
+	MerchantEmail(ctx context.Context, businessID uuid.UUID) (string, error)
 }
 
 type deliveryJob struct {
@@ -97,6 +98,13 @@ func (s *Service) HandleEvent(ctx context.Context, businessID uuid.UUID, eventTy
 		s.logger.Error("email event dropped: delivery queue is full",
 			"module", "emailstudio", "event_type", eventType, "business_id", businessID)
 	}
+}
+
+// HandleBackgroundJob executes an email automation from a durable PostgreSQL
+// job instead of the in-memory delivery queue.
+func (s *Service) HandleBackgroundJob(ctx context.Context, businessID uuid.UUID, eventType string, payload map[string]any) error {
+	s.processEvent(ctx, businessID, eventType, payload)
+	return nil
 }
 
 // Drain waits until the queue is empty and no worker is mid-send, for tests and

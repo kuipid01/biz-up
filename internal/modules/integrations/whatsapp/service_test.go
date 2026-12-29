@@ -3,10 +3,15 @@ package whatsapp
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha1"
+	"encoding/base64"
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -17,6 +22,23 @@ import (
 	"github.com/kuipid01/bizup/internal/modules/integrations/whatsapp/twilio"
 	"github.com/kuipid01/bizup/internal/platform/crypto"
 )
+
+func testTwilioSignature(fullURL string, formData map[string]string, secret string) string {
+	keys := make([]string, 0, len(formData))
+	for key := range formData {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	var builder strings.Builder
+	builder.WriteString(fullURL)
+	for _, key := range keys {
+		builder.WriteString(key)
+		builder.WriteString(formData[key])
+	}
+	mac := hmac.New(sha1.New, []byte(secret))
+	_, _ = mac.Write([]byte(builder.String()))
+	return base64.StdEncoding.EncodeToString(mac.Sum(nil))
+}
 
 // testCredentialKey is a fixed 32-byte AES key used only by tests.
 const testCredentialKey = "a42f8d96a4d69243140b9449ffa3a7e692c3e51daad88ace12a685306fd5bd1c"
@@ -44,18 +66,21 @@ func (fn roundTripperFunc) RoundTrip(req *http.Request) (*http.Response, error) 
 }
 
 type mockRepository struct {
-	connections map[uuid.UUID]*models.ChannelConnection
-	credentials map[uuid.UUID]*models.ChannelCredential
-	events      map[string]*models.ChannelWebhookEvent
-	deliveries  []*models.ChannelMessageDelivery
+	metaMu               sync.Mutex
+	connections          map[uuid.UUID]*models.ChannelConnection
+	credentials          map[uuid.UUID]*models.ChannelCredential
+	events               map[string]*models.ChannelWebhookEvent
+	deliveries           []*models.ChannelMessageDelivery
+	metaDeletionRequests map[string]*models.MetaDataDeletionRequest
 }
 
 func newMockRepository() *mockRepository {
 	return &mockRepository{
-		connections: make(map[uuid.UUID]*models.ChannelConnection),
-		credentials: make(map[uuid.UUID]*models.ChannelCredential),
-		events:      make(map[string]*models.ChannelWebhookEvent),
-		deliveries:  make([]*models.ChannelMessageDelivery, 0),
+		connections:          make(map[uuid.UUID]*models.ChannelConnection),
+		credentials:          make(map[uuid.UUID]*models.ChannelCredential),
+		events:               make(map[string]*models.ChannelWebhookEvent),
+		deliveries:           make([]*models.ChannelMessageDelivery, 0),
+		metaDeletionRequests: make(map[string]*models.MetaDataDeletionRequest),
 	}
 }
 
@@ -154,6 +179,22 @@ func (m *mockRepository) GetCredential(ctx context.Context, connectionID uuid.UU
 
 func (m *mockRepository) CreateWebhookEvent(ctx context.Context, event *models.ChannelWebhookEvent) error {
 	m.events[event.ProviderMessageID] = event
+	return nil
+}
+
+func (m *mockRepository) PersistInboundRecords(ctx context.Context, event *models.ChannelWebhookEvent, delivery *models.ChannelMessageDelivery, workPayload models.JSONB) (bool, error) {
+	if _, exists := m.events[event.ProviderMessageID]; exists {
+		return false, nil
+	}
+	m.events[event.ProviderMessageID] = event
+	m.deliveries = append(m.deliveries, delivery)
+	return true, nil
+}
+
+func (m *mockRepository) UpdateWebhookEventStatus(ctx context.Context, connectionID uuid.UUID, providerMessageID string, status models.ChannelWebhookEventStatus) error {
+	if event := m.events[providerMessageID]; event != nil {
+		event.Status = status
+	}
 	return nil
 }
 
@@ -286,7 +327,8 @@ func TestProcessTwilioWebhook(t *testing.T) {
 		"Body":       "Hello Biztika!",
 	}
 
-	msg, err := svc.ProcessTwilioWebhook(context.Background(), connResp.ConnectionID, "https://api.biztika.app/webhook", formData, "")
+	signature := testTwilioSignature("https://api.biztika.app/webhook", formData, "secret")
+	msg, err := svc.ProcessTwilioWebhook(context.Background(), connResp.ConnectionID, "https://api.biztika.app/webhook", formData, signature)
 	if err != nil {
 		t.Fatalf("unexpected webhook process error: %v", err)
 	}
@@ -302,7 +344,7 @@ func TestProcessTwilioWebhook(t *testing.T) {
 	}
 
 	// Verify deduplication
-	secondMsg, err := svc.ProcessTwilioWebhook(context.Background(), connResp.ConnectionID, "https://api.biztika.app/webhook", formData, "")
+	secondMsg, err := svc.ProcessTwilioWebhook(context.Background(), connResp.ConnectionID, "https://api.biztika.app/webhook", formData, signature)
 	if err != nil {
 		t.Fatalf("duplicate webhook should not error: %v", err)
 	}
@@ -379,7 +421,8 @@ func TestProcessTwilioWebhookInboundHook(t *testing.T) {
 	}
 
 	// Incoming via unauthenticated webhook routed by connection ID
-	msg, err := svc.ProcessTwilioWebhook(context.Background(), connResp.ConnectionID, "https://api.biztika.app/webhook", formData, "")
+	signature := testTwilioSignature("https://api.biztika.app/webhook", formData, "secret")
+	msg, err := svc.ProcessTwilioWebhook(context.Background(), connResp.ConnectionID, "https://api.biztika.app/webhook", formData, signature)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -402,6 +445,7 @@ func TestProcessTwilioWebhook_RefRouting(t *testing.T) {
 	repo := newMockRepository()
 	client := newMockTwilioClient()
 	svc := newTestTwilioService(repo, client)
+	svc.SetManagedConfig("AC_MASTER", "SECRET_MASTER", "+2348123456789")
 
 	// Business A and Business B share the same master number
 	bizA := uuid.New()
@@ -424,7 +468,8 @@ func TestProcessTwilioWebhook_RefRouting(t *testing.T) {
 	}
 
 	// Incoming on shared webhook URL (connectionID is uuid.Nil)
-	msg, err := svc.ProcessTwilioWebhook(context.Background(), uuid.Nil, "https://api.biztika.app/webhook", formData, "")
+	signature := testTwilioSignature("https://api.biztika.app/webhook", formData, "SECRET_MASTER")
+	msg, err := svc.ProcessTwilioWebhook(context.Background(), uuid.Nil, "https://api.biztika.app/webhook", formData, signature)
 	if err != nil {
 		t.Fatalf("webhook error: %v", err)
 	}

@@ -11,6 +11,8 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/kuipid01/bizup/internal/modules/wallets"
+	"github.com/kuipid01/bizup/internal/platform/access"
+	"github.com/kuipid01/bizup/internal/platform/cache"
 	apperrors "github.com/kuipid01/bizup/internal/platform/errors"
 )
 
@@ -213,62 +215,156 @@ func (s *Service) CurrentSubscription(ctx context.Context, businessID uuid.UUID)
 	return sub, err
 }
 
-func entitlementLimit(sub *BusinessSubscription, key string, fallback int) int {
-	if sub.Plan == nil {
-		return fallback
+// Entitlements returns the subscription entitlements of one business. Results
+// are cached under business:subscription:{businessId}; a live subscription is
+// never cached past the end of its billing period, so an expired plan cannot
+// be served from a stale cache entry.
+func (s *Service) Entitlements(ctx context.Context, businessID uuid.UUID) (*access.BusinessEntitlements, error) {
+	if businessID == uuid.Nil {
+		return nil, apperrors.Invalid(fmt.Errorf("business id is required"))
 	}
-	for _, entitlement := range sub.Plan.Entitlements {
-		if entitlement.EntitlementKey != key {
-			continue
+	load := func(ctx context.Context) (*access.BusinessEntitlements, bool, error) {
+		sub, err := s.repo.CurrentSubscription(ctx, businessID)
+		if err != nil {
+			if err == gorm.ErrRecordNotFound {
+				return entitlementSnapshot(businessID, nil, time.Now().UTC()), true, nil
+			}
+			return nil, false, err
 		}
-		var value struct {
-			Limit int `json:"limit"`
-		}
-		if json.Unmarshal(entitlement.EntitlementValue, &value) == nil && value.Limit > 0 {
-			return value.Limit
-		}
+		return entitlementSnapshot(businessID, sub, time.Now().UTC()), true, nil
 	}
-	return fallback
+	if s.cache == nil {
+		entitlements, _, err := load(ctx)
+		return entitlements, err
+	}
+	return cache.Load(ctx, s.cache, cache.SubscriptionKey(businessID), func(entitlements *access.BusinessEntitlements) time.Duration {
+		return subscriptionCacheTTL(entitlements, time.Now().UTC())
+	}, load)
 }
 
-// WorkspaceAllowance reports the workspace capacity of the account that owns
-// the business. A plan is shared by every workspace owned by that account.
-func (s *Service) WorkspaceAllowance(ctx context.Context, userID uuid.UUID) (limit int, planName string, subscribed bool, err error) {
-	sub, err := s.repo.CurrentUserSubscription(ctx, userID)
-	if err == gorm.ErrRecordNotFound {
-		return 0, "", false, nil
-	}
-	if err != nil {
-		return 0, "", false, err
-	}
-	if sub.Plan == nil {
-		plan, planErr := s.repo.PlanByID(ctx, sub.PlanID)
-		if planErr != nil {
-			return 0, "", false, planErr
-		}
-		sub.Plan = plan
-	}
-	return entitlementLimit(sub, "workspaces", 1), sub.Plan.Name, subscriptionStillLive(sub, time.Now().UTC()), nil
-}
-
-// StaffAllowance returns the account-wide staff seat allowance. Staff added to
-// any workspace owned by the same account share this allowance.
-func (s *Service) StaffAllowance(ctx context.Context, businessID uuid.UUID) (limit int, planName string, subscribed bool, err error) {
-	sub, err := s.CurrentSubscription(ctx, businessID)
-	if err != nil {
-		return 0, "", false, err
+func entitlementSnapshot(businessID uuid.UUID, sub *BusinessSubscription, now time.Time) *access.BusinessEntitlements {
+	snapshot := &access.BusinessEntitlements{
+		BusinessID: businessID,
+		Limits:     map[string]int{},
+		Features:   map[string]bool{},
 	}
 	if sub == nil {
+		return snapshot
+	}
+	snapshot.Subscribed = subscriptionStillLive(sub, now)
+	snapshot.Status = sub.Status
+	snapshot.PlanID = sub.PlanID.String()
+	periodEnd := sub.CurrentPeriodEnd
+	snapshot.CurrentPeriodEnd = &periodEnd
+	snapshot.TrialEndsAt = sub.TrialEndsAt
+	snapshot.CancelledAt = sub.CancelledAt
+	if sub.Plan != nil {
+		snapshot.PlanName = sub.Plan.Name
+		snapshot.PlanSlug = sub.Plan.Slug
+		for _, entitlement := range sub.Plan.Entitlements {
+			var value struct {
+				Limit   int   `json:"limit"`
+				Enabled *bool `json:"enabled"`
+			}
+			if json.Unmarshal(entitlement.EntitlementValue, &value) == nil {
+				if value.Limit > 0 {
+					snapshot.Limits[entitlement.EntitlementKey] = value.Limit
+				}
+				if value.Enabled != nil {
+					snapshot.Features[entitlement.EntitlementKey] = *value.Enabled
+				}
+			}
+		}
+	}
+	return snapshot
+}
+
+func subscriptionCacheTTL(entitlements *access.BusinessEntitlements, now time.Time) time.Duration {
+	if entitlements == nil {
+		return 0
+	}
+	if !entitlements.Subscribed {
+		return cache.InactiveSubscriptionTTL
+	}
+	ttl := cache.SubscriptionTTL
+	end := time.Time{}
+	if entitlements.CurrentPeriodEnd != nil {
+		end = *entitlements.CurrentPeriodEnd
+	}
+	if entitlements.Status == SubscriptionTrialing && entitlements.TrialEndsAt != nil &&
+		(end.IsZero() || entitlements.TrialEndsAt.Before(end)) {
+		end = *entitlements.TrialEndsAt
+	}
+	if !end.IsZero() {
+		if remaining := end.Sub(now) - time.Second; remaining < ttl {
+			ttl = remaining
+		}
+	}
+	if ttl < time.Second {
+		return 0
+	}
+	return ttl
+}
+
+func (s *Service) invalidateSubscription(ctx context.Context, businessIDs ...uuid.UUID) {
+	if s.cache == nil {
+		return
+	}
+	keys := make([]string, 0, len(businessIDs))
+	for _, businessID := range businessIDs {
+		if businessID != uuid.Nil {
+			keys = append(keys, cache.SubscriptionKey(businessID))
+		}
+	}
+	s.cache.Delete(ctx, keys...)
+}
+
+// WorkspaceAllowance reports the workspace capacity for creating another
+// business. It reads the live subscriptions of the businesses the user already
+// owns. A plan of one business never unlocks features of another business.
+func (s *Service) WorkspaceAllowance(ctx context.Context, userID uuid.UUID) (limit int, planName string, subscribed bool, err error) {
+	ids, err := s.repo.OwnedBusinessIDs(ctx, userID)
+	if err != nil {
+		return 0, "", false, err
+	}
+	for _, businessID := range ids {
+		entitlements, err := s.Entitlements(ctx, businessID)
+		if err != nil {
+			return 0, "", false, err
+		}
+		if entitlements == nil || !entitlements.Subscribed {
+			continue
+		}
+		subscribed = true
+		workspaceLimit := entitlements.Limits["workspaces"]
+		if workspaceLimit <= 0 {
+			workspaceLimit = 1
+		}
+		if workspaceLimit > limit || planName == "" {
+			limit = workspaceLimit
+			planName = entitlements.PlanName
+		}
+	}
+	if !subscribed {
 		return 0, "", false, nil
 	}
-	if sub.Plan == nil {
-		plan, planErr := s.repo.PlanByID(ctx, sub.PlanID)
-		if planErr != nil {
-			return 0, "", false, planErr
-		}
-		sub.Plan = plan
+	return limit, planName, true, nil
+}
+
+// StaffAllowance returns the staff seat allowance of this business's own plan.
+func (s *Service) StaffAllowance(ctx context.Context, businessID uuid.UUID) (limit int, planName string, subscribed bool, err error) {
+	entitlements, err := s.Entitlements(ctx, businessID)
+	if err != nil {
+		return 0, "", false, err
 	}
-	return entitlementLimit(sub, "staff_seats", 2), sub.Plan.Name, subscriptionStillLive(sub, time.Now().UTC()), nil
+	if entitlements == nil || entitlements.PlanName == "" {
+		return 0, "", false, nil
+	}
+	limit = entitlements.Limits["staff_seats"]
+	if limit <= 0 {
+		limit = 2
+	}
+	return limit, entitlements.PlanName, entitlements.Subscribed, nil
 }
 
 type ChangePlanInput struct {
@@ -276,9 +372,9 @@ type ChangePlanInput struct {
 	IdempotencyKey string
 }
 
-// StartTrial starts one three-day trial for the account that owns the
-// workspace. The plan is shared by every workspace the account owns; after the
-// trial ends the renewal pass attempts to charge from the billing workspace.
+// StartTrial starts one three-day trial for this business. Each business has
+// its own subscription and its own trial; the owner's other businesses do not
+// share or consume it. Renewal charges are taken from the workspace wallet.
 func (s *Service) StartTrial(ctx context.Context, actorID, businessID, planID uuid.UUID) (*BusinessSubscription, error) {
 	plan, err := s.repo.PlanByID(ctx, planID)
 	if err != nil {
@@ -296,11 +392,11 @@ func (s *Service) StartTrial(ctx context.Context, actorID, businessID, planID uu
 	}
 	var existing int64
 	if err := s.repo.DB().WithContext(ctx).Model(&BusinessSubscription{}).
-		Where("user_id = ?", ownerID).Count(&existing).Error; err != nil {
+		Where("business_id = ?", businessID).Count(&existing).Error; err != nil {
 		return nil, err
 	}
 	if existing > 0 {
-		return nil, apperrors.Conflict(fmt.Errorf("this account has already used its subscription trial"))
+		return nil, apperrors.Conflict(fmt.Errorf("this business has already used its subscription trial"))
 	}
 	price, currency, country, base, err := s.subscriptionPrice(ctx, businessID, plan)
 	if err != nil {
@@ -317,6 +413,7 @@ func (s *Service) StartTrial(ctx context.Context, actorID, businessID, planID uu
 	if err := s.repo.CreateSubscription(ctx, sub); err != nil {
 		return nil, err
 	}
+	s.invalidateSubscription(ctx, businessID)
 	created, err := s.repo.CurrentSubscription(ctx, businessID)
 	if err != nil {
 		return nil, err
@@ -387,6 +484,7 @@ func (s *Service) ChangePlan(ctx context.Context, actorID, businessID uuid.UUID,
 	if err := s.repo.CreateSubscription(ctx, sub); err != nil {
 		return nil, err
 	}
+	s.invalidateSubscription(ctx, businessID)
 	created, err := s.repo.CurrentSubscription(ctx, businessID)
 	if err != nil {
 		return nil, err
@@ -414,6 +512,7 @@ func (s *Service) CancelSubscription(ctx context.Context, actorID, businessID uu
 	if err != nil {
 		return nil, err
 	}
+	s.invalidateSubscription(ctx, businessID)
 	_ = s.repo.CreateAuditLog(ctx, &AuditLog{
 		ActorUserID: &actorID, BusinessID: &businessID, Action: "subscription.cancel",
 		EntityType: "business_subscription", EntityID: sub.ID.String(), Before: jsonb(map[string]any{"status": sub.Status}),
@@ -453,6 +552,7 @@ func (s *Service) RunRenewalPass(ctx context.Context, limit int) (charged, faile
 			if _, _, _, err := s.walletRepo.Debit(ctx, sub.BusinessID, price, reference, subscriptionChargeKind,
 				fmt.Sprintf("%s plan renewal", sub.Plan.Name), map[string]any{"subscription_id": sub.ID.String(), "currency": sub.Currency}); err != nil {
 				_, _ = s.repo.UpdateSubscription(ctx, sub.ID, map[string]any{"status": SubscriptionPastDue})
+				s.invalidateSubscription(ctx, sub.BusinessID)
 				failed++
 				continue
 			}
@@ -461,9 +561,35 @@ func (s *Service) RunRenewalPass(ctx context.Context, limit int) (charged, faile
 			"status": SubscriptionActive, "current_period_start": periodStart, "current_period_end": periodEnd,
 			"next_billing_date": periodEnd,
 		})
+		s.invalidateSubscription(ctx, sub.BusinessID)
 		charged++
 	}
 	return charged, failed
+}
+
+// ExpireSubscriptions marks ended active or trialing businesses as expired and
+// clears their cached entitlements. Past-due rows stay past due so the owner
+// can see the failed renewal and fix the wallet.
+func (s *Service) ExpireSubscriptions(ctx context.Context, limit int) (int, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	now := time.Now().UTC()
+	var subs []BusinessSubscription
+	if err := s.repo.DB().WithContext(ctx).
+		Where("status IN ? AND current_period_end <= ?", []string{SubscriptionTrialing, SubscriptionActive}, now).
+		Limit(limit).Find(&subs).Error; err != nil {
+		return 0, fmt.Errorf("list expired subscriptions: %w", err)
+	}
+	expired := 0
+	for _, sub := range subs {
+		if _, err := s.repo.UpdateSubscription(ctx, sub.ID, map[string]any{"status": SubscriptionExpired}); err != nil {
+			continue
+		}
+		s.invalidateSubscription(ctx, sub.BusinessID)
+		expired++
+	}
+	return expired, nil
 }
 
 func (s *Service) Wallet(ctx context.Context, businessID uuid.UUID) (*wallets.Wallet, []WalletReservation, error) {

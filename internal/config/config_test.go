@@ -91,6 +91,36 @@ func TestDbConfigURLUsesTCPAndEscapesCredentials(t *testing.T) {
 	}
 }
 
+func TestWalletCallbackURL(t *testing.T) {
+	tests := []struct {
+		name      string
+		explicit  string
+		publicWeb string
+		want      string
+	}{
+		{name: "explicit wins", explicit: "https://app.example.com/return", publicWeb: "https://app.example.com", want: "https://app.example.com/return"},
+		{name: "built from public web address", publicWeb: "https://app.example.com/", want: "https://app.example.com/wallet"},
+		{name: "no address anywhere", want: ""},
+		{name: "invalid public web address", publicWeb: "/relative", want: ""},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := walletCallbackURL(tt.explicit, tt.publicWeb); got != tt.want {
+				t.Fatalf("walletCallbackURL(%q, %q) = %q, want %q", tt.explicit, tt.publicWeb, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestSubscriptionCallbackURLFallsBackToWalletOrigin(t *testing.T) {
+	got := subscriptionCallbackURL("", "https://app.example.com/wallet")
+	want := "https://app.example.com/billing/subscription"
+	if got != want {
+		t.Fatalf("subscriptionCallbackURL() = %q, want %q", got, want)
+	}
+}
+
 func TestParseCORSOrigins(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -100,7 +130,7 @@ func TestParseCORSOrigins(t *testing.T) {
 	}{
 		{
 			name: "development defaults",
-			want: []string{"http://localhost:3000", "http://localhost:5173"},
+			want: []string{"http://localhost:3000", "http://localhost:3001", "http://localhost:5173"},
 		},
 		{
 			name:  "configured origins",

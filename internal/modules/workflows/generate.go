@@ -66,6 +66,10 @@ func buildGeneratedGraph(prompt string) Graph {
 		triggerType = "trigger_customer_created"
 	case hasAny(lower, "low stock", "inventory", "out of stock"):
 		triggerType = "trigger_low_stock"
+	case hasAny(lower, "abandoned cart", "cart abandoned", "left in cart"):
+		triggerType = "trigger_cart_abandoned"
+	case hasAny(lower, "payment failed", "payment declined", "declined payment"):
+		triggerType = "trigger_payment_failed"
 	}
 
 	conditions := generatedConditions(lower, triggerType)

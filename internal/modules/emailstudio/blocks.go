@@ -183,8 +183,12 @@ func DefaultBlocks(emailType string) []Block {
 			Block{ID: "cta", Type: "button", Props: map[string]any{"label": "View your order", "href": "{{links.order_url}}", "align": "left"}},
 		)
 	}
+	signoff := "Thank you for shopping with {{store.name}}."
+	if emailType == "low_stock" {
+		signoff = "Open your catalogue to update the stock for this item."
+	}
 	blocks = append(blocks,
-		Block{ID: "signoff", Type: "text", Props: map[string]any{"text": "Thank you for shopping with {{store.name}}.", "align": "left"}},
+		Block{ID: "signoff", Type: "text", Props: map[string]any{"text": signoff, "align": "left"}},
 		Block{ID: "footer", Type: "footer", Props: map[string]any{"address": "{{store.address}}"}},
 	)
 	return blocks
@@ -212,6 +216,8 @@ func defaultHeading(emailType string) string {
 		return "Your order was cancelled"
 	case "welcome":
 		return "Welcome to {{store.name}}"
+	case "low_stock":
+		return "Low stock: {{inventory.product_title}}"
 	}
 	return "A message from {{store.name}}"
 }
@@ -228,6 +234,8 @@ func defaultBody(emailType string) string {
 		return "Hi {{customer.first_name}}, order {{order.number}} has been delivered. We hope you love it."
 	case "order_cancelled":
 		return "Hi {{customer.first_name}}, order {{order.number}} has been cancelled. Contact us if you have any questions."
+	case "low_stock":
+		return "{{inventory.product_title}} ({{inventory.sku}}) has {{inventory.stock_quantity}} left. Your low-stock threshold is {{inventory.low_stock_threshold}}."
 	}
 	return "Hi {{customer.first_name}}, thanks for being with us."
 }

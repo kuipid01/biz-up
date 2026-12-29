@@ -41,6 +41,7 @@ type Repository interface {
 	MarkRowsFailed(context.Context, uuid.UUID, uuid.UUID, []uuid.UUID, models.JSONB) error
 	CompleteImport(context.Context, uuid.UUID, uuid.UUID) error
 	BusinessCurrency(context.Context, uuid.UUID) (string, error)
+	DefaultLowStockThreshold(context.Context, uuid.UUID) (int, error)
 }
 
 // SchemaProvider resolves schemas for import validation and revalidates the
@@ -94,10 +95,14 @@ type Mapping struct {
 	SKUColumn         string            `json:"sku_column"`
 	PriceColumn       string            `json:"price_column"`
 	BarcodeColumn     string            `json:"barcode_column"`
+	StockColumn       string            `json:"stock_column"`
+	LowStockThresholdColumn string      `json:"low_stock_threshold_column"`
 	GroupColumn       string            `json:"group_column"`
 	CategoryColumn    string            `json:"category_column"`
 	AttributeColumns  map[string]string `json:"attribute_columns"`
 	OptionColumns     map[string]string `json:"option_columns"`
+	Upsert            bool              `json:"upsert"`
+	Mode              string            `json:"mode,omitempty"`
 }
 
 // StageInput contains the original CSV and the merchant's chosen source and
@@ -125,25 +130,39 @@ func (service *Service) StageCSV(ctx context.Context, input StageInput) (*models
 	default:
 		return nil, apperrors.Invalid(fmt.Errorf("unsupported source_platform"))
 	}
-	if input.Mapping.CategoryID == uuid.Nil {
-		return nil, apperrors.Invalid(fmt.Errorf("mapping category_id is required"))
+	input.Mapping.CategoryColumn = strings.TrimSpace(input.Mapping.CategoryColumn)
+	if input.Mapping.CategoryID == uuid.Nil && input.Mapping.CategoryColumn == "" {
+		return nil, apperrors.Invalid(fmt.Errorf("choose a default category or map the category column from your CSV"))
 	}
 	currency, err := service.repository.BusinessCurrency(ctx, input.BusinessID)
 	if err != nil {
 		return nil, err
 	}
 	priceExponent := currencyMinorUnitExponent(currency)
-	schemaVersionID, schema, err := service.schemas.AttributeSchema(ctx, input.BusinessID, input.Mapping.CategoryID)
-	if err != nil {
-		return nil, err
+	// The default category is optional when the CSV has its own category
+	// column. Without it, each row's category comes from that column and no
+	// category schema is pinned for the whole import.
+	var (
+		schemaVersionID      uuid.UUID
+		schema               []repository.SchemaAttribute
+		defaultCategory      productCategory
+		firstSchemaVersionID uuid.UUID
+	)
+	if input.Mapping.CategoryID != uuid.Nil {
+		schemaVersionID, schema, err = service.schemas.AttributeSchema(ctx, input.BusinessID, input.Mapping.CategoryID)
+		if err != nil {
+			return nil, err
+		}
+		firstSchemaVersionID = schemaVersionID
+		defaultCategory = productCategory{
+			ID:              input.Mapping.CategoryID,
+			SchemaVersionID: schemaVersionID,
+			Schema:          schema,
+		}
 	}
-	defaultCategory := productCategory{
-		ID:              input.Mapping.CategoryID,
-		SchemaVersionID: schemaVersionID,
-		Schema:          schema,
-	}
-	categories := map[string]productCategory{
-		strings.ToLower(strings.TrimSpace(input.Mapping.CategoryColumn)): defaultCategory,
+	categories := map[string]productCategory{}
+	if defaultCategory.ID != uuid.Nil {
+		categories[strings.ToLower(strings.TrimSpace(input.Mapping.CategoryColumn))] = defaultCategory
 	}
 	resolver, canResolveCategories := service.schemas.(CategoryResolver)
 	if input.Mapping.CategoryColumn != "" && !canResolveCategories {
@@ -152,6 +171,9 @@ func (service *Service) StageCSV(ctx context.Context, input StageInput) (*models
 	resolveCategory := func(name string) (productCategory, error) {
 		name = strings.TrimSpace(name)
 		if name == "" {
+			if defaultCategory.ID == uuid.Nil {
+				return productCategory{}, apperrors.Invalid(fmt.Errorf("this row has no category; fill the category column or choose a default category"))
+			}
 			return defaultCategory, nil
 		}
 		key := strings.ToLower(name)
@@ -168,6 +190,9 @@ func (service *Service) StageCSV(ctx context.Context, input StageInput) (*models
 		}
 		category := productCategory{ID: categoryID, SchemaVersionID: versionID, Schema: attributes}
 		categories[key] = category
+		if firstSchemaVersionID == uuid.Nil {
+			firstSchemaVersionID = versionID
+		}
 		return category, nil
 	}
 	reader := csv.NewReader(bytes.NewReader(input.CSV))
@@ -228,7 +253,7 @@ func (service *Service) StageCSV(ctx context.Context, input StageInput) (*models
 		if input.Mapping.CategoryColumn != "" {
 			category, err = resolveCategory(raw[input.Mapping.CategoryColumn])
 			if err != nil {
-				return nil, err
+				return nil, apperrors.Invalid(fmt.Errorf("CSV row %d: %w", total+1, err))
 			}
 		}
 		candidate, group, sku, validationErr := mapCandidate(input.Mapping, raw, category, total+1, priceExponent)
@@ -288,6 +313,11 @@ func (service *Service) StageCSV(ctx context.Context, input StageInput) (*models
 		if _, exists := existingSKUs[sku]; !exists {
 			continue
 		}
+		if input.Mapping.Upsert || strings.EqualFold(strings.TrimSpace(input.Mapping.Mode), "upsert") || strings.EqualFold(strings.TrimSpace(input.Mapping.Mode), "update") {
+			// Explicit upsert/update mode keeps existing-SKU rows valid so the
+			// commit step can update the matching catalogue records.
+			continue
+		}
 		for _, rowIndex := range rowIndexes {
 			rows[rowIndex].Status = "invalid"
 			rows[rowIndex].DuplicateMatches, _ = json.Marshal([]string{"existing_catalogue_sku"})
@@ -329,9 +359,12 @@ func (service *Service) StageCSV(ctx context.Context, input StageInput) (*models
 	if err != nil {
 		return nil, fmt.Errorf("encode import mapping: %w", err)
 	}
+	if firstSchemaVersionID == uuid.Nil {
+		return nil, apperrors.Invalid(fmt.Errorf("no category schema version was found for this import"))
+	}
 	mappingModel := &models.ProductImportMapping{
 		Version:               1,
-		TargetSchemaVersionID: schemaVersionID,
+		TargetSchemaVersionID: firstSchemaVersionID,
 		MappingConfig:         mappingJSON,
 		Status:                "approved",
 		CreatedByUserID:       input.CreatedByUserID,
@@ -415,6 +448,7 @@ func (service *Service) CommitApprovedRows(
 	if job.Status != "approved" {
 		return nil, apperrors.Conflict(fmt.Errorf("import must have approved rows before commit"))
 	}
+	defaultThreshold, _ := service.repository.DefaultLowStockThreshold(ctx, businessID)
 	// Each row retains the exact mapping version used during preview.
 	mapping, err := service.repository.MappingForImport(ctx, businessID, importID)
 	if err != nil {
@@ -458,6 +492,13 @@ func (service *Service) CommitApprovedRows(
 			schemaCache[schemaVersionID] = schema
 		}
 		product, rowIDs, buildErr := buildProductFromRows(businessID, categoryID, schemaVersionID, groupRows, schema)
+		if buildErr == nil && defaultThreshold > 0 {
+			for variantIndex := range product.Variants {
+				if product.Variants[variantIndex].LowStockThreshold == 0 {
+					product.Variants[variantIndex].LowStockThreshold = defaultThreshold
+				}
+			}
+		}
 		if buildErr != nil {
 			if err := service.repository.MarkRowsFailed(ctx, businessID, importID, rowIDsFor(groupRows), jsonMessage(buildErr.Error())); err != nil {
 				return nil, err
@@ -504,6 +545,8 @@ func resolveMappingHeaders(mapping Mapping, headers []string) Mapping {
 	mapping.SKUColumn = resolve(mapping.SKUColumn)
 	mapping.PriceColumn = resolve(mapping.PriceColumn)
 	mapping.BarcodeColumn = resolve(mapping.BarcodeColumn)
+	mapping.StockColumn = resolve(mapping.StockColumn)
+	mapping.LowStockThresholdColumn = resolve(mapping.LowStockThresholdColumn)
 	mapping.GroupColumn = resolve(mapping.GroupColumn)
 	mapping.CategoryColumn = resolve(mapping.CategoryColumn)
 	if mapping.AttributeColumns != nil {
@@ -555,7 +598,7 @@ func validateMappingHeaders(mapping Mapping, headers map[string]struct{}, schema
 			return fmt.Errorf("mapped CSV column %q does not exist", header)
 		}
 	}
-	for _, header := range []string{mapping.DescriptionColumn, mapping.BarcodeColumn, mapping.GroupColumn, mapping.CategoryColumn} {
+	for _, header := range []string{mapping.DescriptionColumn, mapping.BarcodeColumn, mapping.StockColumn, mapping.LowStockThresholdColumn, mapping.GroupColumn, mapping.CategoryColumn} {
 		if header != "" {
 			if _, exists := headers[header]; !exists {
 				return fmt.Errorf("mapped CSV column %q does not exist", header)
@@ -565,6 +608,9 @@ func validateMappingHeaders(mapping Mapping, headers map[string]struct{}, schema
 	defined := make(map[string]struct{}, len(schema))
 	for _, attribute := range schema {
 		defined[attribute.Key] = struct{}{}
+	}
+	if len(mapping.AttributeColumns) > 0 && len(schema) == 0 {
+		return fmt.Errorf("choose a default category to map category-specific fields")
 	}
 	for key, header := range mapping.AttributeColumns {
 		if strings.TrimSpace(key) == "" || strings.TrimSpace(header) == "" {
@@ -710,6 +756,26 @@ func mapCandidate(
 		"category_id":        category.ID.String(),
 		"schema_version_id":  category.SchemaVersionID.String(),
 	}
+	if mapping.StockColumn != "" {
+		value := strings.TrimSpace(raw[mapping.StockColumn])
+		if value != "" {
+			stock, parseErr := strconv.Atoi(value)
+			if parseErr != nil || stock < 0 {
+				return nil, "", sku, fmt.Errorf("row %d stock quantity %q must be a whole number of zero or greater", rowNumber, value)
+			}
+			candidate["stock_quantity"] = stock
+		}
+	}
+	if mapping.LowStockThresholdColumn != "" {
+		value := strings.TrimSpace(raw[mapping.LowStockThresholdColumn])
+		if value != "" {
+			threshold, parseErr := strconv.Atoi(value)
+			if parseErr != nil || threshold < 0 {
+				return nil, "", sku, fmt.Errorf("row %d low stock threshold %q must be a whole number of zero or greater", rowNumber, value)
+			}
+			candidate["low_stock_threshold"] = threshold
+		}
+	}
 	return candidate, group, sku, nil
 }
 
@@ -717,7 +783,8 @@ func mappedColumnSet(mapping Mapping) map[string]struct{} {
 	used := make(map[string]struct{})
 	for _, header := range []string{
 		mapping.TitleColumn, mapping.DescriptionColumn, mapping.SKUColumn,
-		mapping.PriceColumn, mapping.BarcodeColumn, mapping.GroupColumn,
+		mapping.PriceColumn, mapping.BarcodeColumn, mapping.StockColumn,
+		mapping.LowStockThresholdColumn, mapping.GroupColumn,
 		mapping.CategoryColumn,
 	} {
 		if strings.TrimSpace(header) != "" {
@@ -853,13 +920,32 @@ func buildProductFromRows(
 			return nil, rowIDs, fmt.Errorf("row %d has invalid staged price", row.RowNumber)
 		}
 		sku, _ := candidate["sku"].(string)
+		var stockQuantity *int
+		if rawStock, ok := candidate["stock_quantity"].(json.Number); ok {
+			parsed, stockErr := rawStock.Int64()
+			if stockErr != nil || parsed < 0 {
+				return nil, rowIDs, fmt.Errorf("row %d has invalid staged stock quantity", row.RowNumber)
+			}
+			value := int(parsed)
+			stockQuantity = &value
+		}
+		lowStockThreshold := 0
+		if rawThreshold, ok := candidate["low_stock_threshold"].(json.Number); ok {
+			parsed, thresholdErr := rawThreshold.Int64()
+			if thresholdErr != nil || parsed < 0 {
+				return nil, rowIDs, fmt.Errorf("row %d has invalid staged low stock threshold", row.RowNumber)
+			}
+			lowStockThreshold = int(parsed)
+		}
 		options, _ := json.Marshal(candidate["options"])
 		extra, _ := json.Marshal(currentExtra)
 		variants = append(variants, models.ProductVariant{
-			SKU:              sku,
-			Barcode:          stringValue(candidate["barcode"]),
-			NormalPriceMinor: price,
-			Status:           models.ProductStatusDraft,
+			SKU:               sku,
+			Barcode:           stringValue(candidate["barcode"]),
+			NormalPriceMinor:  price,
+			StockQuantity:     stockQuantity,
+			LowStockThreshold: lowStockThreshold,
+			Status:            models.ProductStatusDraft,
 			Options:          options,
 			Attributes:       models.JSONB(`{}`),
 			ExtraData:        extra,

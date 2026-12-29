@@ -87,10 +87,21 @@ func (r *Repository) OwnerUserID(ctx context.Context, businessID uuid.UUID) (uui
 	return member.UserID, nil
 }
 
-func (r *Repository) CurrentUserSubscription(ctx context.Context, userID uuid.UUID) (*BusinessSubscription, error) {
+// currentSubscriptionStatuses includes every stored state so the merchant
+// subscription endpoint can show an expired or cancelled plan instead of
+// pretending the business never subscribed.
+var currentSubscriptionStatuses = []string{
+	SubscriptionTrialing, SubscriptionActive, SubscriptionPastDue,
+	SubscriptionSuspended, SubscriptionCancelled, SubscriptionExpired,
+}
+
+// CurrentSubscription reads the latest subscription of THIS business. It does
+// not follow the owner's user ID: the owner's other businesses have their own
+// subscriptions and must not decide this business's entitlements.
+func (r *Repository) CurrentSubscription(ctx context.Context, businessID uuid.UUID) (*BusinessSubscription, error) {
 	var sub BusinessSubscription
 	err := r.db.WithContext(ctx).Preload("Plan.Entitlements").
-		Where("user_id = ? AND status IN ?", userID, []string{SubscriptionTrialing, SubscriptionActive, SubscriptionPastDue, SubscriptionSuspended}).
+		Where("business_id = ? AND status IN ?", businessID, currentSubscriptionStatuses).
 		Order("created_at DESC").First(&sub).Error
 	if err != nil {
 		return nil, err
@@ -98,17 +109,58 @@ func (r *Repository) CurrentUserSubscription(ctx context.Context, userID uuid.UU
 	return &sub, nil
 }
 
-func (r *Repository) CurrentSubscription(ctx context.Context, businessID uuid.UUID) (*BusinessSubscription, error) {
-	ownerID, err := r.OwnerUserID(ctx, businessID)
-	if err != nil {
-		return nil, err
+// CurrentSubscriptionsForBusinesses reads the independent subscriptions of the
+// given businesses (used only for the workspace-count allowance of an owner).
+func (r *Repository) CurrentSubscriptionsForBusinesses(ctx context.Context, businessIDs []uuid.UUID) ([]BusinessSubscription, error) {
+	if len(businessIDs) == 0 {
+		return nil, nil
 	}
-	return r.CurrentUserSubscription(ctx, ownerID)
+	var subs []BusinessSubscription
+	err := r.db.WithContext(ctx).Preload("Plan.Entitlements").
+		Where("business_id IN ? AND status IN ?", businessIDs, currentSubscriptionStatuses).
+		Order("created_at DESC").Find(&subs).Error
+	if err != nil {
+		return nil, fmt.Errorf("load business subscriptions: %w", err)
+	}
+	return subs, nil
 }
 
-func closeLiveSubscriptionsTx(tx *gorm.DB, userID uuid.UUID) error {
+// OwnedBusinessIDs lists the active businesses where the user is an active
+// owner. It is used to count workspace capacity, never to resolve one
+// business's subscription for access to another business.
+func (r *Repository) OwnedBusinessIDs(ctx context.Context, userID uuid.UUID) ([]uuid.UUID, error) {
+	var ids []uuid.UUID
+	err := r.db.WithContext(ctx).
+		Table("business_members").
+		Joins("JOIN businesses ON businesses.id = business_members.business_id AND businesses.deleted_at IS NULL").
+		Where("business_members.user_id = ? AND business_members.role = ? AND business_members.status = ? AND business_members.joined_at IS NOT NULL AND businesses.status = ?",
+			userID, models.BusinessRoleOwner, models.MembershipStatusActive, models.BusinessStatusActive).
+		Pluck("business_members.business_id", &ids).Error
+	if err != nil {
+		return nil, fmt.Errorf("list owned businesses: %w", err)
+	}
+	return ids, nil
+}
+
+// BusinessIDsForPlan returns the businesses that currently hold a plan so a
+// plan change can clear their cached entitlements.
+func (r *Repository) BusinessIDsForPlan(ctx context.Context, planID uuid.UUID) ([]uuid.UUID, error) {
+	var ids []uuid.UUID
+	err := r.db.WithContext(ctx).
+		Model(&BusinessSubscription{}).
+		Where("plan_id = ? AND status IN ?", planID, []string{SubscriptionTrialing, SubscriptionActive, SubscriptionPastDue, SubscriptionSuspended, SubscriptionCancelled}).
+		Distinct("business_id").Pluck("business_id", &ids).Error
+	if err != nil {
+		return nil, fmt.Errorf("list businesses for plan: %w", err)
+	}
+	return ids, nil
+}
+
+// closeLiveSubscriptionsTx closes the live subscription of one business only.
+// A user who owns other businesses keeps their other subscriptions.
+func closeLiveSubscriptionsTx(tx *gorm.DB, businessID uuid.UUID) error {
 	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
-		Where("user_id = ? AND status IN ?", userID, []string{SubscriptionTrialing, SubscriptionActive, SubscriptionPastDue, SubscriptionSuspended}).
+		Where("business_id = ? AND status IN ?", businessID, []string{SubscriptionTrialing, SubscriptionActive, SubscriptionPastDue, SubscriptionSuspended}).
 		Model(&BusinessSubscription{}).
 		Updates(map[string]any{"status": SubscriptionCancelled, "cancelled_at": time.Now().UTC()}).Error; err != nil {
 		return fmt.Errorf("close previous subscription: %w", err)
@@ -117,11 +169,11 @@ func closeLiveSubscriptionsTx(tx *gorm.DB, userID uuid.UUID) error {
 }
 
 func (r *Repository) CreateSubscription(ctx context.Context, sub *BusinessSubscription) error {
-	if sub.UserID == nil || *sub.UserID == uuid.Nil {
-		return fmt.Errorf("subscription owner account is required")
+	if sub.BusinessID == uuid.Nil {
+		return fmt.Errorf("subscription business is required")
 	}
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := closeLiveSubscriptionsTx(tx, *sub.UserID); err != nil {
+		if err := closeLiveSubscriptionsTx(tx, sub.BusinessID); err != nil {
 			return err
 		}
 		if err := tx.Create(sub).Error; err != nil {
@@ -191,10 +243,10 @@ func (r *Repository) CompleteSubscriptionCheckout(ctx context.Context, businessI
 		if checkout.Status != CheckoutPending {
 			return apperrors.Conflict(fmt.Errorf("subscription checkout is %s", checkout.Status))
 		}
-		if sub.UserID == nil || *sub.UserID == uuid.Nil {
-			return fmt.Errorf("subscription owner account is required")
+		if sub.BusinessID == uuid.Nil {
+			return fmt.Errorf("subscription business is required")
 		}
-		if err := closeLiveSubscriptionsTx(tx, *sub.UserID); err != nil {
+		if err := closeLiveSubscriptionsTx(tx, sub.BusinessID); err != nil {
 			return err
 		}
 		if err := tx.Create(sub).Error; err != nil {

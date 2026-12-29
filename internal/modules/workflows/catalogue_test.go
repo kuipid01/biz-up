@@ -74,8 +74,17 @@ func TestCatalogueEndpointExposesPaletteMetadata(t *testing.T) {
 
 func TestCatalogueSchemasMatchEngineKeys(t *testing.T) {
 	flowWait, ok := SpecFor("flow_wait")
-	if !ok || len(flowWait.ConfigSchema) != 1 || flowWait.ConfigSchema[0].Key != "minutes" {
-		t.Fatalf("expected flow_wait to configure minutes, got %+v", flowWait.ConfigSchema)
+	if !ok {
+		t.Fatal("expected flow_wait")
+	}
+	waitKeys := map[string]bool{}
+	for _, field := range flowWait.ConfigSchema {
+		waitKeys[field.Key] = true
+	}
+	for _, key := range []string{"minutes", "hours", "days"} {
+		if !waitKeys[key] {
+			t.Errorf("flow_wait is missing the %q field", key)
+		}
 	}
 	amount, ok := SpecFor("condition_order_amount")
 	if !ok {

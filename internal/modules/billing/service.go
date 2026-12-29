@@ -13,6 +13,7 @@ import (
 
 	"github.com/kuipid01/bizup/internal/database/models"
 	"github.com/kuipid01/bizup/internal/modules/wallets"
+	"github.com/kuipid01/bizup/internal/platform/cache"
 	apperrors "github.com/kuipid01/bizup/internal/platform/errors"
 )
 
@@ -38,6 +39,7 @@ type Service struct {
 	cfg                  Config
 	checkoutRouter       *wallets.GatewayRouter
 	subscriptionCallback string
+	cache                *cache.Client
 }
 
 func New(repo *Repository, walletRepo *wallets.Repository, cfg Config) *Service {
@@ -51,6 +53,12 @@ func New(repo *Repository, walletRepo *wallets.Repository, cfg Config) *Service 
 }
 
 func (s *Service) Repository() *Repository { return s.repo }
+
+// SetCache wires the shared cache for business subscription entitlements. A
+// nil client keeps the direct database path used by unit tests.
+func (s *Service) SetCache(client *cache.Client) {
+	s.cache = client
+}
 
 // ConfigureSubscriptionCheckout wires the country-aware payment router used by
 // direct plan purchases. Wallet funding and subscription checkout share the
@@ -88,6 +96,7 @@ func (s *Service) StartMaintenance(ctx context.Context, interval time.Duration) 
 				}
 				if time.Since(lastRenewal) >= time.Hour {
 					s.RunRenewalPass(ctx, 100)
+					_, _ = s.ExpireSubscriptions(ctx, 200)
 					lastRenewal = time.Now().UTC()
 				}
 			}

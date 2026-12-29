@@ -1,6 +1,6 @@
 # Runtime image for the Biztika API.
 #
-# The linux/amd64 binaries are compiled outside the image (see README.md) and
+# The linux/amd64 binaries are compiled outside the image (see scripts/deploy-backend.sh) and
 # copied into ./bin, so the production host never has to build the full Go
 # dependency tree inside Docker.
 FROM alpine:3.20
@@ -18,4 +18,4 @@ COPY --chown=biztika:biztika bin/migrate /app/bin/migrate
 USER biztika
 EXPOSE 8080
 
-ENTRYPOINT ["/app/bin/api"]
+CMD ["/app/bin/api"]

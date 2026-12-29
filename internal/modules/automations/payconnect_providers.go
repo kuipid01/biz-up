@@ -37,6 +37,41 @@ type payconnectAPIError struct {
 	Message string
 }
 
+type payConnectVerifiedPayment struct {
+	ID        json.RawMessage `json:"id"`
+	Reference string          `json:"reference"`
+	Status    string          `json:"status"`
+	Amount    int64           `json:"amount"`
+	Currency  string          `json:"currency"`
+}
+
+func (p *payConnectVerifiedPayment) verify(expectedReference, expectedCurrency string) error {
+	status := strings.ToLower(strings.TrimSpace(p.Status))
+	if status != "succeeded" && status != "success" && status != "paid" {
+		return apperrors.Invalid(fmt.Errorf("PayConnect payment is not successful"))
+	}
+	if p.Amount <= 0 {
+		return apperrors.Invalid(fmt.Errorf("PayConnect payment amount must be greater than zero"))
+	}
+
+	reference := strings.TrimSpace(p.Reference)
+	if reference == "" {
+		return apperrors.Invalid(fmt.Errorf("PayConnect payment reference is missing"))
+	}
+	if reference != strings.TrimSpace(expectedReference) {
+		return apperrors.Invalid(fmt.Errorf("PayConnect payment reference mismatch"))
+	}
+
+	currency := strings.ToUpper(strings.TrimSpace(p.Currency))
+	expectedCurrency = strings.ToUpper(strings.TrimSpace(expectedCurrency))
+	if currency == "" || expectedCurrency == "" || currency != expectedCurrency {
+		return apperrors.Invalid(fmt.Errorf("PayConnect payment currency mismatch"))
+	}
+	p.Currency = currency
+	p.Reference = reference
+	return nil
+}
+
 func (e *payconnectAPIError) Error() string {
 	return fmt.Sprintf("payconnect: %s (HTTP %d)", e.Message, e.Status)
 }

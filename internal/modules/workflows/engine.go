@@ -237,6 +237,22 @@ func RunGraphFrom(ctx context.Context, graph Graph, execCtx map[string]any, deps
 			Input: nodeConfigMap(node), Output: out,
 			Branch: branch, StartedAt: started, FinishedAt: finished,
 		}
+		if node.Type == "flow_wait" {
+			res.Status = NodeWaiting
+			results = append(results, res)
+			resumeNode := ""
+			for _, edge := range adjacency[node.ID] {
+				if next, ok := graph.Node(edge.Target); ok {
+					resumeNode = next.ID
+					break
+				}
+			}
+			execCtx["workflow_waiting"] = true
+			execCtx["workflow_wait_node"] = node.ID
+			execCtx["workflow_resume_node"] = resumeNode
+			execCtx["workflow_wait_until"] = out["resume_at"]
+			return results, nil
+		}
 		if err != nil {
 			code, retryable := actionFailure(err)
 			if log != nil {
@@ -327,6 +343,8 @@ func triggerMatches(nodeType, eventType string) bool {
 		"order_delivered":  "order_delivered",
 		"customer_created": "customer_created",
 		"low_stock":        "inventory_low",
+		"cart_abandoned":   "cart_abandoned",
+		"payment_failed":   "payment_failed",
 	}
 	if aliases[want] == got {
 		return true
@@ -379,8 +397,27 @@ func executeNode(ctx context.Context, node GraphNode, execCtx map[string]any, de
 
 	case node.Type == "flow_wait":
 		minutes := int(numberValue(node.Config["minutes"]))
+		if hours := numberValue(node.Config["hours"]); hours > 0 {
+			minutes += int(hours * 60)
+		}
+		if days := numberValue(node.Config["days"]); days > 0 {
+			minutes += int(days * 24 * 60)
+		}
+		if duration := numberValue(node.Config["duration"]); duration > 0 {
+			switch strings.ToLower(stringValue(node.Config["unit"])) {
+			case "hour", "hours":
+				minutes += int(duration * 60)
+			case "day", "days":
+				minutes += int(duration * 24 * 60)
+			default:
+				minutes += int(duration)
+			}
+		}
+		resumeAt := time.Now().UTC().Add(time.Duration(minutes) * time.Minute)
 		out["waited_minutes"] = minutes
-		out["note"] = "Wait is recorded; scheduling is handled by the queue."
+		out["resume_at"] = resumeAt.Format(time.RFC3339)
+		out["workflow_wait"] = true
+		out["note"] = "Execution is durably scheduled to resume."
 		if log != nil {
 			log.Info("Wait node recorded",
 				"event", "workflow.wait.recorded",

@@ -213,6 +213,24 @@ func (h *Handler) SendRiderInvite(c fiber.Ctx) error {
 	return c.JSON(rider)
 }
 
+// AcceptRiderManually verifies one rider by hand, with no WhatsApp message.
+// The store owner uses it when the rider agreed directly.
+func (h *Handler) AcceptRiderManually(c fiber.Ctx) error {
+	b, err := businessID(c)
+	if err != nil {
+		return err
+	}
+	riderID, err := paramID(c, "riderID")
+	if err != nil {
+		return err
+	}
+	rider, err := h.service.AcceptRiderManually(c.Context(), b, riderID)
+	if err != nil {
+		return fail(err)
+	}
+	return c.JSON(rider)
+}
+
 // SendPing contacts the rider on WhatsApp or by automated call and returns the
 // stored ping. A failed send is still a 201: the screen shows the failure and
 // offers the phone fallback.

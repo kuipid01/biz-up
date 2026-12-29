@@ -154,3 +154,76 @@ func TestBookingSuccessSetsDispatching(t *testing.T) {
 		t.Fatalf("order state = %q, want dispatching", gateway.state)
 	}
 }
+
+func TestCODConfirmationCreatesDeliveryWhileUnpaid(t *testing.T) {
+	businessID, orderID, addressID := uuid.New(), uuid.New(), uuid.New()
+	draft := assistant.DraftOrder{
+		Currency:        "NGN",
+		FulfillmentMode: "delivery",
+		Delivery:        &assistant.DeliveryAddress{AddressID: addressID, Line1: "1 Test Road"},
+	}
+	conv := &Conversation{
+		ID: uuid.New(), BusinessID: businessID, Status: ConversationStatusAssistant,
+		DraftOrder: models.JSONB(encodeDraftOrder(draft)),
+	}
+	order := &orders.Order{
+		ID: orderID, BusinessID: businessID, Currency: "NGN",
+		PaymentMethod: orders.PaymentMethodCOD,
+		PaymentStatus: orders.PaymentStatusPending,
+		OrderStatus:   orders.OrderStatusPending,
+		DeliveryFee:   150000, Total: 650000,
+	}
+	gateway := &dispatchOrders{order: order}
+	delivery := &dispatchDeliveries{}
+	svc := &Service{
+		repo:            &dispatchRepo{conv: conv},
+		orderGateway:    gateway,
+		deliveryGateway: delivery,
+		now:             time.Now,
+		hub:             NewHub(),
+	}
+
+	if err := svc.confirmCODFulfillmentAfterCheckout(context.Background(), conv, draft, order); err != nil {
+		t.Fatalf("confirm COD fulfillment: %v", err)
+	}
+	if delivery.created != 1 {
+		t.Fatalf("COD delivery jobs created = %d, want 1", delivery.created)
+	}
+	if order.PaymentStatus != orders.PaymentStatusPending {
+		t.Fatalf("COD order payment status = %q, want pending", order.PaymentStatus)
+	}
+	if gateway.state != "dispatching" {
+		t.Fatalf("COD order state = %q, want dispatching", gateway.state)
+	}
+}
+
+func TestCODConfirmationDoesNotCreateDuplicateDelivery(t *testing.T) {
+	businessID, orderID, addressID := uuid.New(), uuid.New(), uuid.New()
+	draft := assistant.DraftOrder{
+		Currency:        "NGN",
+		FulfillmentMode: "delivery",
+		Delivery:        &assistant.DeliveryAddress{AddressID: addressID, Line1: "1 Test Road"},
+	}
+	order := &orders.Order{
+		ID: orderID, BusinessID: businessID, Currency: "NGN",
+		PaymentMethod: orders.PaymentMethodCOD,
+		PaymentStatus: orders.PaymentStatusPending,
+		DeliveryFee:   150000, Total: 650000,
+	}
+	gateway := &dispatchOrders{order: order}
+	delivery := &dispatchDeliveries{existing: &deliveries.Delivery{ID: uuid.New(), OrderID: orderID}}
+	svc := &Service{
+		orderGateway:    gateway,
+		deliveryGateway: delivery,
+		now:             time.Now,
+		hub:             NewHub(),
+	}
+	conv := &Conversation{ID: uuid.New(), BusinessID: businessID}
+
+	if err := svc.confirmCODFulfillmentAfterCheckout(context.Background(), conv, draft, order); err != nil {
+		t.Fatalf("confirm duplicate COD fulfillment: %v", err)
+	}
+	if delivery.created != 0 {
+		t.Fatalf("duplicate COD delivery jobs created = %d, want 0", delivery.created)
+	}
+}

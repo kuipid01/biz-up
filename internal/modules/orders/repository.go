@@ -5,9 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+
+	"github.com/kuipid01/bizup/internal/platform/dbtx"
 )
 
 type Repository struct {
@@ -28,10 +32,43 @@ func (r *Repository) CreateOrder(ctx context.Context, order *Order) error {
 		}
 		order.Items[i].OrderID = order.ID
 	}
-	if err := r.db.WithContext(ctx).Create(order).Error; err != nil {
+	db := dbtx.DB(ctx, r.db)
+	if db == nil {
+		return fmt.Errorf("order database is not configured")
+	}
+	if err := db.Create(order).Error; err != nil {
 		return fmt.Errorf("create order: %w", err)
 	}
 	return nil
+}
+
+// SetStockDeducted records whether an order's tracked stock has been removed.
+func (r *Repository) SetStockDeducted(ctx context.Context, businessID, orderID uuid.UUID, deducted bool) error {
+	result := r.db.WithContext(ctx).
+		Model(&Order{}).
+		Where("id = ? AND business_id = ?", orderID, businessID).
+		Update("stock_deducted", deducted)
+	if result.Error != nil {
+		return fmt.Errorf("update order stock flag: %w", result.Error)
+	}
+	return nil
+}
+
+// ListExpiredUnpaidOrders returns unpaid orders still holding deducted stock
+// that are older than the reservation cutoff.
+func (r *Repository) ListExpiredUnpaidOrders(ctx context.Context, cutoff time.Time, limit int) ([]Order, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	var orders []Order
+	err := r.db.WithContext(ctx).
+		Preload("Items").
+		Where("payment_status = ? AND stock_deducted = ? AND order_status <> ? AND created_at < ?", PaymentStatusPending, true, OrderStatusCancelled, cutoff).
+		Order("created_at ASC").Limit(limit).Find(&orders).Error
+	if err != nil {
+		return nil, fmt.Errorf("list expired unpaid orders: %w", err)
+	}
+	return orders, nil
 }
 
 // ReplaceOrderItems swaps every line item on an order and persists the
@@ -47,7 +84,11 @@ func (r *Repository) ReplaceOrderItems(ctx context.Context, order *Order) error 
 		order.Items[i].OrderID = order.ID
 	}
 
-	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	db := dbtx.DB(ctx, r.db)
+	if db == nil {
+		return fmt.Errorf("order database is not configured")
+	}
+	return db.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Where("order_id = ?", order.ID).Delete(&OrderItem{}).Error; err != nil {
 			return fmt.Errorf("clear order items: %w", err)
 		}
@@ -151,6 +192,29 @@ func (r *Repository) GetOrderByID(ctx context.Context, businessID, orderID uuid.
 	return &order, nil
 }
 
+// GetOrderByIDForUpdate loads one order and locks its row until the caller's
+// transaction ends. Read-modify-write updates use it so two concurrent writers
+// cannot lose items, totals or status changes.
+func (r *Repository) GetOrderByIDForUpdate(ctx context.Context, businessID, orderID uuid.UUID) (*Order, error) {
+	db := dbtx.DB(ctx, r.db)
+	if db == nil {
+		return nil, fmt.Errorf("order database is not configured")
+	}
+	var order Order
+	err := db.Clauses(clause.Locking{Strength: "UPDATE"}).
+		Preload("Items").
+		Preload("Customer").
+		Where("id = ? AND business_id = ?", orderID, businessID).
+		First(&order).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, gorm.ErrRecordNotFound
+		}
+		return nil, fmt.Errorf("get order for update: %w", err)
+	}
+	return &order, nil
+}
+
 func (r *Repository) UpdateOrder(ctx context.Context, order *Order) error {
 	// Read paths preload the linked customer for display. Save must never
 	// write that association back (GORM would upsert the stale copy and could
@@ -161,7 +225,11 @@ func (r *Repository) UpdateOrder(ctx context.Context, order *Order) error {
 	if customer != nil && order.CustomerID == nil {
 		order.CustomerID = &customer.ID
 	}
-	err := r.db.WithContext(ctx).Save(order).Error
+	db := dbtx.DB(ctx, r.db)
+	if db == nil {
+		return fmt.Errorf("order database is not configured")
+	}
+	err := db.Save(order).Error
 	order.Customer = customer
 	if err != nil {
 		return fmt.Errorf("update order: %w", err)
@@ -188,6 +256,24 @@ func (r *Repository) DeleteOrder(ctx context.Context, businessID, orderID uuid.U
 		return gorm.ErrRecordNotFound
 	}
 	return nil
+}
+
+// ClaimOrderPaid atomically transitions an order from unpaid to paid. A second
+// concurrent callback sees RowsAffected == 0 and must not emit another event.
+func (r *Repository) ClaimOrderPaid(ctx context.Context, orderID, businessID uuid.UUID, paidAt time.Time) (bool, error) {
+	db := dbtx.DB(ctx, r.db)
+	result := db.
+		Model(&Order{}).
+		Where("id = ? AND business_id = ? AND payment_status != ?", orderID, businessID, PaymentStatusPaid).
+		Updates(map[string]any{
+			"payment_status": PaymentStatusPaid,
+			"paid_at":        paidAt,
+			"order_status":   gorm.Expr("CASE WHEN order_status = ? THEN ? ELSE order_status END", OrderStatusPending, OrderStatusProcessing),
+		})
+	if result.Error != nil {
+		return false, fmt.Errorf("claim order paid: %w", result.Error)
+	}
+	return result.RowsAffected == 1, nil
 }
 
 func (r *Repository) GetOrderByReferenceOrNumber(ctx context.Context, businessID uuid.UUID, ref string) (*Order, error) {

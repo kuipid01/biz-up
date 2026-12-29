@@ -49,6 +49,7 @@ type Config struct {
 	GoogleClientSecret      string `json:"-"`
 	GoogleRedirectURL       string `json:"-"`
 	ImportStorageDir        string `json:"-"`
+	ExportStorageDir        string `json:"-"`
 	MediaProvider           string `json:"-"`
 	SpacesKey               string `json:"-"`
 	SpacesSecret            string `json:"-"`
@@ -89,6 +90,7 @@ type Config struct {
 	OpenAIModel           string        `json:"-"`
 	OpenAIBaseURL         string        `json:"-"`
 	AIProvider            string        `json:"-"`
+	AIAnalystMaxDatasets  int           `json:"-"`
 	// Meta WhatsApp Cloud API. Phase 1 uses a Meta test number; the same
 	// settings carry over to a production number after app review.
 	MetaAppID                  string `json:"-"`
@@ -100,6 +102,12 @@ type Config struct {
 	MetaWhatsAppBusinessID     string `json:"-"`
 	MetaEmbeddedSignupConfigID string `json:"-"`
 	MetaWhatsAppDisplayName    string `json:"-"`
+	// Approved template names for the 24h-window fallback. Defaults match
+	// the templates the team creates in Meta Business Manager.
+	MetaTemplateOrderConfirmed  string `json:"-"`
+	MetaTemplateDeliveryUpdate  string `json:"-"`
+	MetaTemplatePaymentReminder string `json:"-"`
+	MetaTemplateAbandonedCart   string `json:"-"`
 	// Termii places automated voice calls to riders (ping channel "call").
 	TermiiAPIKey  string `json:"-"`
 	TermiiBaseURL string `json:"-"`
@@ -117,14 +125,34 @@ type Config struct {
 	EmailLogoDarkURL string `json:"-"`
 	// PlatformAdminEmails bootstraps internal billing/pricing administrators.
 	PlatformAdminEmails []string `json:"-"`
-	DatabaseConfig      DbConfig `json:"database_config"`
-	LogLevel            string   `json:"log_level"`
+	// RedisURL enables the shared authorization cache. Empty falls back to an
+	// in-process cache for local development; production sets REDIS_URL.
+	RedisURL       string   `json:"-"`
+	DatabaseConfig DbConfig `json:"database_config"`
+	LogLevel       string   `json:"log_level"`
 	// LogPayloads controls how much event payload detail reaches the log:
 	// off, summary (production default) or full (development default).
 	LogPayloads string `json:"log_payloads"`
 	// WorkflowWorkers bounds concurrent event processing per batch.
 	WorkflowWorkers    int      `json:"workflow_workers"`
 	CORSAllowedOrigins []string `json:"cors_allowed_origins"`
+
+	// Conversation pipeline settings (durable conversation queue, AI turn
+	// workers, and the independent outbound delivery workers).
+	ConversationWorkers            int           `json:"conversation_workers"`
+	ConversationClaimBatch         int           `json:"conversation_claim_batch"`
+	ConversationMaxBatch           int           `json:"conversation_max_batch"`
+	ConversationMaxAttempts        int           `json:"conversation_max_attempts"`
+	ConversationCoalesce           time.Duration `json:"conversation_coalesce_window"`
+	ConversationLease              time.Duration `json:"conversation_turn_lease"`
+	ConversationLeaseRenewInterval time.Duration `json:"conversation_turn_lease_renew_interval"`
+	OutboundWorkers                int           `json:"outbound_workers"`
+	OutboundMaxAttempts            int           `json:"outbound_max_attempts"`
+	WhatsAppRatePerSecond          float64       `json:"whatsapp_rate_per_second"`
+	GeminiMaxConcurrent            int           `json:"gemini_max_concurrent"`
+	GeminiRequestsPerMinute        int           `json:"gemini_requests_per_minute"`
+	GeminiInputTokensPerMinute     int           `json:"gemini_input_tokens_per_minute"`
+	GeminiCooldown                 time.Duration `json:"gemini_cooldown"`
 }
 
 func Load() (*Config, error) {
@@ -191,69 +219,133 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("WORKFLOW_WORKERS: %w", err)
 	}
+	aiAnalystMaxDatasets, err := parseIntRange(os.Getenv("AI_ANALYST_MAX_DATASETS"), 5, 1, 10)
+	if err != nil {
+		return nil, fmt.Errorf("AI_ANALYST_MAX_DATASETS: %w", err)
+	}
+	convWorkers, err := parseIntRange(os.Getenv("CONVERSATION_WORKERS"), 8, 1, 128)
+	if err != nil {
+		return nil, fmt.Errorf("CONVERSATION_WORKERS: %w", err)
+	}
+	convClaimBatch, err := parseIntRange(os.Getenv("CONVERSATION_CLAIM_BATCH"), 4, 1, 100)
+	if err != nil {
+		return nil, fmt.Errorf("CONVERSATION_CLAIM_BATCH: %w", err)
+	}
+	convMaxBatch, err := parseIntRange(os.Getenv("CONVERSATION_MAX_BATCH"), 20, 1, 200)
+	if err != nil {
+		return nil, fmt.Errorf("CONVERSATION_MAX_BATCH: %w", err)
+	}
+	convMaxAttempts, err := parseIntRange(os.Getenv("CONVERSATION_MAX_ATTEMPTS"), 5, 1, 20)
+	if err != nil {
+		return nil, fmt.Errorf("CONVERSATION_MAX_ATTEMPTS: %w", err)
+	}
+	outboundWorkers, err := parseIntRange(os.Getenv("OUTBOUND_WORKERS"), 8, 1, 128)
+	if err != nil {
+		return nil, fmt.Errorf("OUTBOUND_WORKERS: %w", err)
+	}
+	outboundMaxAttempts, err := parseIntRange(os.Getenv("OUTBOUND_MAX_ATTEMPTS"), 6, 1, 20)
+	if err != nil {
+		return nil, fmt.Errorf("OUTBOUND_MAX_ATTEMPTS: %w", err)
+	}
+	geminiConcurrent, err := parseIntRange(os.Getenv("GEMINI_MAX_CONCURRENT"), 16, 1, 512)
+	if err != nil {
+		return nil, fmt.Errorf("GEMINI_MAX_CONCURRENT: %w", err)
+	}
+	geminiRPM := 0
+	if raw := strings.TrimSpace(os.Getenv("GEMINI_REQUESTS_PER_MINUTE")); raw != "" {
+		geminiRPM, err = strconv.Atoi(raw)
+		if err != nil || geminiRPM < 0 {
+			return nil, fmt.Errorf("GEMINI_REQUESTS_PER_MINUTE must be a non-negative integer")
+		}
+	}
+	geminiTPM := 0
+	if raw := strings.TrimSpace(os.Getenv("GEMINI_INPUT_TOKENS_PER_MINUTE")); raw != "" {
+		geminiTPM, err = strconv.Atoi(raw)
+		if err != nil || geminiTPM < 0 {
+			return nil, fmt.Errorf("GEMINI_INPUT_TOKENS_PER_MINUTE must be a non-negative integer")
+		}
+	}
+	waRate := 80.0
+	if raw := strings.TrimSpace(os.Getenv("WHATSAPP_RATE_PER_SECOND")); raw != "" {
+		waRate, err = strconv.ParseFloat(raw, 64)
+		if err != nil || waRate < 0 {
+			return nil, fmt.Errorf("WHATSAPP_RATE_PER_SECOND must be a non-negative number")
+		}
+	}
+	conversationCoalesce := parseDuration(os.Getenv("CONVERSATION_COALESCE_WINDOW"), 1500*time.Millisecond)
+	conversationLease := parseDuration(os.Getenv("CONVERSATION_TURN_LEASE"), 2*time.Minute)
+	conversationLeaseRenew := parseDuration(os.Getenv("AI_LEASE_RENEW_INTERVAL"), 30*time.Second)
+	geminiCooldown := parseDuration(os.Getenv("GEMINI_COOLDOWN"), 20*time.Second)
 	cfg := &Config{
-		AppName:                    GetEnv(os.Getenv("APP_NAME"), "MyApp"),
-		Environment:                environment,
-		Port:                       port,
-		JWTSecret:                  os.Getenv("JWT_SECRET"),
-		CredentialEncryptionKey:    strings.TrimSpace(os.Getenv("CREDENTIAL_ENCRYPTION_KEY")),
-		GoogleClientID:             os.Getenv("GOOGLE_CLIENT_ID"),
-		GoogleClientSecret:         os.Getenv("GOOGLE_CLIENT_SECRET"),
-		GoogleRedirectURL:          os.Getenv("GOOGLE_REDIRECT_URL"),
-		ImportStorageDir:           GetEnv(os.Getenv("IMPORT_STORAGE_DIR"), "var/imports"),
-		MediaProvider:              strings.ToLower(strings.TrimSpace(GetEnv(os.Getenv("MEDIA_PROVIDER"), "cloudinary"))),
-		SpacesKey:                  strings.TrimSpace(os.Getenv("DO_SPACES_KEY")),
-		SpacesSecret:               strings.TrimSpace(os.Getenv("DO_SPACES_SECRET")),
-		SpacesRegion:               strings.TrimSpace(os.Getenv("DO_SPACES_REGION")),
-		SpacesBucket:               strings.TrimSpace(os.Getenv("DO_SPACES_BUCKET")),
-		SpacesEndpoint:             strings.TrimSpace(os.Getenv("DO_SPACES_ENDPOINT")),
-		SpacesCDNEndpoint:          strings.TrimSpace(os.Getenv("DO_SPACES_CDN_ENDPOINT")),
-		SpacesPrefix:               strings.TrimSpace(os.Getenv("DO_SPACES_PREFIX")),
-		CloudinaryCloudName:        strings.TrimSpace(os.Getenv("CLOUDINARY_CLOUD_NAME")),
-		CloudinaryAPIKey:           strings.TrimSpace(os.Getenv("CLOUDINARY_API_KEY")),
-		CloudinaryAPISecret:        strings.TrimSpace(os.Getenv("CLOUDINARY_API_SECRET")),
-		CloudinaryFolder:           GetEnv(strings.TrimSpace(os.Getenv("CLOUDINARY_FOLDER")), "bizup"),
-		MailProvider:               strings.ToLower(strings.TrimSpace(GetEnv(os.Getenv("MAIL_PROVIDER"), defaultMailProvider))),
-		BrevoAPIKey:                brevoAPIKey,
-		MailFrom:                   mailFrom,
-		MailFromName:               mailFromName,
-		MailSendLive:               mailSendLive,
-		PaystackSecretKey:          paystackSecretKey(),
-		PaystackBaseURL:            GetEnv(strings.TrimSpace(os.Getenv("PAYSTACK_BASE_URL")), "https://api.paystack.co"),
-		DPOCompanyToken:            strings.TrimSpace(os.Getenv("DPO_COMPANY_TOKEN")),
-		DPOServiceType:             strings.TrimSpace(os.Getenv("DPO_SERVICE_TYPE")),
-		DPOBaseURL:                 GetEnv(strings.TrimSpace(os.Getenv("DPO_BASE_URL")), "https://secure.3gdirectpay.com/API/v6/"),
-		DPOPayURL:                  GetEnv(strings.TrimSpace(os.Getenv("DPO_PAY_URL")), "https://secure.3gdirectpay.com/payv2.php"),
-		WalletMinFundingMinor:      walletMin,
-		WalletAlertEmail:           strings.TrimSpace(os.Getenv("WALLET_ALERT_EMAIL")),
-		WalletCallbackURL:          strings.TrimSpace(os.Getenv("WALLET_CALLBACK_URL")),
-		SubscriptionCallbackURL:    subscriptionCallbackURL(strings.TrimSpace(os.Getenv("SUBSCRIPTION_CALLBACK_URL")), strings.TrimSpace(os.Getenv("WALLET_CALLBACK_URL"))),
-		WalletIntentTTL:            walletIntentTTL,
-		WalletJanitorInterval:      walletJanitorInterval,
-		GeminiAPIKey:               strings.TrimSpace(os.Getenv("GEMINI_API_KEY")),
-		GeminiModel:                GetEnv(strings.TrimSpace(os.Getenv("GEMINI_MODEL")), "gemini-3.8-flash"),
-		GeminiBaseURL:              GetEnv(strings.TrimSpace(os.Getenv("GEMINI_BASE_URL")), "https://generativelanguage.googleapis.com/v1beta"),
-		OpenAIAPIKey:               strings.TrimSpace(os.Getenv("OPENAI_API_KEY")),
-		OpenAIModel:                GetEnv(strings.TrimSpace(os.Getenv("OPENAI_MODEL")), "gpt-4o-mini"),
-		OpenAIBaseURL:              GetEnv(strings.TrimSpace(os.Getenv("OPENAI_BASE_URL")), "https://api.openai.com/v1"),
-		AIProvider:                 strings.ToLower(strings.TrimSpace(os.Getenv("AI_PROVIDER"))),
-		MetaAppID:                  strings.TrimSpace(os.Getenv("META_APP_ID")),
-		MetaAppSecret:              strings.TrimSpace(os.Getenv("META_APP_SECRET")),
-		MetaGraphVersion:           GetEnv(strings.TrimSpace(os.Getenv("META_GRAPH_VERSION")), "v21.0"),
-		MetaWhatsAppVerifyToken:    strings.TrimSpace(os.Getenv("META_WHATSAPP_VERIFY_TOKEN")),
-		MetaWhatsAppToken:          strings.TrimSpace(os.Getenv("META_WHATSAPP_TOKEN")),
-		MetaWhatsAppPhoneNumberID:  strings.TrimSpace(os.Getenv("META_WHATSAPP_PHONE_NUMBER_ID")),
-		MetaWhatsAppBusinessID:     strings.TrimSpace(os.Getenv("META_WHATSAPP_BUSINESS_ID")),
-		MetaEmbeddedSignupConfigID: strings.TrimSpace(os.Getenv("META_EMBEDDED_SIGNUP_CONFIG_ID")),
-		MetaWhatsAppDisplayName:    strings.TrimSpace(os.Getenv("META_WHATSAPP_DISPLAY_NAME")),
-		TermiiAPIKey:               strings.TrimSpace(os.Getenv("TERMII_API_KEY")),
-		TermiiBaseURL:              GetEnv(strings.TrimSpace(os.Getenv("TERMII_BASE_URL")), "https://api.ng.termii.com"),
-		TermiiVoicePriceMinor:      termiiVoicePrice(),
-		PublicAPIBaseURL:           strings.TrimRight(strings.TrimSpace(os.Getenv("PUBLIC_API_BASE_URL")), "/"),
-		PublicWebURL:               publicWebURL(os.Getenv("PUBLIC_WEB_URL"), corsOrigins),
-		EmailLogoURL:               strings.TrimSpace(os.Getenv("EMAIL_LOGO_URL")),
-		EmailLogoDarkURL:           strings.TrimSpace(os.Getenv("EMAIL_LOGO_DARK_URL")),
-		PlatformAdminEmails:        splitList(os.Getenv("PLATFORM_ADMIN_EMAILS")),
+		AppName:                     GetEnv(os.Getenv("APP_NAME"), "MyApp"),
+		Environment:                 environment,
+		Port:                        port,
+		JWTSecret:                   os.Getenv("JWT_SECRET"),
+		CredentialEncryptionKey:     strings.TrimSpace(os.Getenv("CREDENTIAL_ENCRYPTION_KEY")),
+		GoogleClientID:              os.Getenv("GOOGLE_CLIENT_ID"),
+		GoogleClientSecret:          os.Getenv("GOOGLE_CLIENT_SECRET"),
+		GoogleRedirectURL:           os.Getenv("GOOGLE_REDIRECT_URL"),
+		ImportStorageDir:            GetEnv(os.Getenv("IMPORT_STORAGE_DIR"), "var/imports"),
+		ExportStorageDir:            GetEnv(os.Getenv("EXPORT_STORAGE_DIR"), "var/exports"),
+		MediaProvider:               strings.ToLower(strings.TrimSpace(GetEnv(os.Getenv("MEDIA_PROVIDER"), "cloudinary"))),
+		SpacesKey:                   strings.TrimSpace(os.Getenv("DO_SPACES_KEY")),
+		SpacesSecret:                strings.TrimSpace(os.Getenv("DO_SPACES_SECRET")),
+		SpacesRegion:                strings.TrimSpace(os.Getenv("DO_SPACES_REGION")),
+		SpacesBucket:                strings.TrimSpace(os.Getenv("DO_SPACES_BUCKET")),
+		SpacesEndpoint:              strings.TrimSpace(os.Getenv("DO_SPACES_ENDPOINT")),
+		SpacesCDNEndpoint:           strings.TrimSpace(os.Getenv("DO_SPACES_CDN_ENDPOINT")),
+		SpacesPrefix:                strings.TrimSpace(os.Getenv("DO_SPACES_PREFIX")),
+		CloudinaryCloudName:         strings.TrimSpace(os.Getenv("CLOUDINARY_CLOUD_NAME")),
+		CloudinaryAPIKey:            strings.TrimSpace(os.Getenv("CLOUDINARY_API_KEY")),
+		CloudinaryAPISecret:         strings.TrimSpace(os.Getenv("CLOUDINARY_API_SECRET")),
+		CloudinaryFolder:            GetEnv(strings.TrimSpace(os.Getenv("CLOUDINARY_FOLDER")), "bizup"),
+		MailProvider:                strings.ToLower(strings.TrimSpace(GetEnv(os.Getenv("MAIL_PROVIDER"), defaultMailProvider))),
+		BrevoAPIKey:                 brevoAPIKey,
+		MailFrom:                    mailFrom,
+		MailFromName:                mailFromName,
+		MailSendLive:                mailSendLive,
+		PaystackSecretKey:           paystackSecretKey(),
+		PaystackBaseURL:             GetEnv(strings.TrimSpace(os.Getenv("PAYSTACK_BASE_URL")), "https://api.paystack.co"),
+		DPOCompanyToken:             strings.TrimSpace(os.Getenv("DPO_COMPANY_TOKEN")),
+		DPOServiceType:              strings.TrimSpace(os.Getenv("DPO_SERVICE_TYPE")),
+		DPOBaseURL:                  GetEnv(strings.TrimSpace(os.Getenv("DPO_BASE_URL")), "https://secure.3gdirectpay.com/API/v6/"),
+		DPOPayURL:                   GetEnv(strings.TrimSpace(os.Getenv("DPO_PAY_URL")), "https://secure.3gdirectpay.com/payv2.php"),
+		WalletMinFundingMinor:       walletMin,
+		WalletAlertEmail:            strings.TrimSpace(os.Getenv("WALLET_ALERT_EMAIL")),
+		WalletCallbackURL:           walletCallbackURL(strings.TrimSpace(os.Getenv("WALLET_CALLBACK_URL")), publicWebURL(os.Getenv("PUBLIC_WEB_URL"), corsOrigins)),
+		SubscriptionCallbackURL:     subscriptionCallbackURL(strings.TrimSpace(os.Getenv("SUBSCRIPTION_CALLBACK_URL")), walletCallbackURL(strings.TrimSpace(os.Getenv("WALLET_CALLBACK_URL")), publicWebURL(os.Getenv("PUBLIC_WEB_URL"), corsOrigins))),
+		WalletIntentTTL:             walletIntentTTL,
+		WalletJanitorInterval:       walletJanitorInterval,
+		GeminiAPIKey:                strings.TrimSpace(os.Getenv("GEMINI_API_KEY")),
+		GeminiModel:                 GetEnv(strings.TrimSpace(os.Getenv("GEMINI_MODEL")), "gemini-3.8-flash"),
+		GeminiBaseURL:               GetEnv(strings.TrimSpace(os.Getenv("GEMINI_BASE_URL")), "https://generativelanguage.googleapis.com/v1beta"),
+		OpenAIAPIKey:                strings.TrimSpace(os.Getenv("OPENAI_API_KEY")),
+		OpenAIModel:                 GetEnv(strings.TrimSpace(os.Getenv("OPENAI_MODEL")), "gpt-4o-mini"),
+		OpenAIBaseURL:               GetEnv(strings.TrimSpace(os.Getenv("OPENAI_BASE_URL")), "https://api.openai.com/v1"),
+		AIProvider:                  strings.ToLower(strings.TrimSpace(os.Getenv("AI_PROVIDER"))),
+		AIAnalystMaxDatasets:        aiAnalystMaxDatasets,
+		MetaAppID:                   strings.TrimSpace(os.Getenv("META_APP_ID")),
+		MetaAppSecret:               strings.TrimSpace(os.Getenv("META_APP_SECRET")),
+		MetaGraphVersion:            GetEnv(strings.TrimSpace(os.Getenv("META_GRAPH_VERSION")), "v21.0"),
+		MetaWhatsAppVerifyToken:     strings.TrimSpace(os.Getenv("META_WHATSAPP_VERIFY_TOKEN")),
+		MetaWhatsAppToken:           strings.TrimSpace(os.Getenv("META_WHATSAPP_TOKEN")),
+		MetaWhatsAppPhoneNumberID:   strings.TrimSpace(os.Getenv("META_WHATSAPP_PHONE_NUMBER_ID")),
+		MetaWhatsAppBusinessID:      strings.TrimSpace(os.Getenv("META_WHATSAPP_BUSINESS_ID")),
+		MetaEmbeddedSignupConfigID:  strings.TrimSpace(os.Getenv("META_EMBEDDED_SIGNUP_CONFIG_ID")),
+		MetaWhatsAppDisplayName:     strings.TrimSpace(os.Getenv("META_WHATSAPP_DISPLAY_NAME")),
+		MetaTemplateOrderConfirmed:  GetEnv(strings.TrimSpace(os.Getenv("META_TEMPLATE_ORDER_CONFIRMED")), "order_confirmed"),
+		MetaTemplateDeliveryUpdate:  GetEnv(strings.TrimSpace(os.Getenv("META_TEMPLATE_DELIVERY_UPDATE")), "delivery_update"),
+		MetaTemplatePaymentReminder: GetEnv(strings.TrimSpace(os.Getenv("META_TEMPLATE_PAYMENT_REMINDER")), "payment_reminder"),
+		MetaTemplateAbandonedCart:   GetEnv(strings.TrimSpace(os.Getenv("META_TEMPLATE_ABANDONED_CART")), "abandoned_cart"),
+		TermiiAPIKey:                strings.TrimSpace(os.Getenv("TERMII_API_KEY")),
+		TermiiBaseURL:               GetEnv(strings.TrimSpace(os.Getenv("TERMII_BASE_URL")), "https://api.ng.termii.com"),
+		TermiiVoicePriceMinor:       termiiVoicePrice(),
+		PublicAPIBaseURL:            strings.TrimRight(strings.TrimSpace(os.Getenv("PUBLIC_API_BASE_URL")), "/"),
+		PublicWebURL:                publicWebURL(os.Getenv("PUBLIC_WEB_URL"), corsOrigins),
+		EmailLogoURL:                strings.TrimSpace(os.Getenv("EMAIL_LOGO_URL")),
+		EmailLogoDarkURL:            strings.TrimSpace(os.Getenv("EMAIL_LOGO_DARK_URL")),
+		PlatformAdminEmails:         splitList(os.Getenv("PLATFORM_ADMIN_EMAILS")),
+		RedisURL:                    strings.TrimSpace(os.Getenv("REDIS_URL")),
 		DatabaseConfig: DbConfig{
 			Host:     GetEnv(os.Getenv("DB_HOST"), "localhost"),
 			Port:     dbPort,
@@ -266,6 +358,21 @@ func Load() (*Config, error) {
 		LogPayloads:        strings.ToLower(strings.TrimSpace(os.Getenv("LOG_PAYLOADS"))),
 		WorkflowWorkers:    workflowWorkers,
 		CORSAllowedOrigins: corsOrigins,
+
+		ConversationWorkers:            convWorkers,
+		ConversationClaimBatch:         convClaimBatch,
+		ConversationMaxBatch:           convMaxBatch,
+		ConversationMaxAttempts:        convMaxAttempts,
+		ConversationCoalesce:           conversationCoalesce,
+		ConversationLease:              conversationLease,
+		ConversationLeaseRenewInterval: conversationLeaseRenew,
+		OutboundWorkers:                outboundWorkers,
+		OutboundMaxAttempts:            outboundMaxAttempts,
+		WhatsAppRatePerSecond:          waRate,
+		GeminiMaxConcurrent:            geminiConcurrent,
+		GeminiRequestsPerMinute:        geminiRPM,
+		GeminiInputTokensPerMinute:     geminiTPM,
+		GeminiCooldown:                 geminiCooldown,
 	}
 	if err := validateConfig(cfg); err != nil {
 		return nil, err
@@ -425,6 +532,30 @@ func parseIntRange(value string, fallback, minValue, maxValue int) (int, error) 
 
 func isLocalHost(host string) bool {
 	return host == "localhost" || host == "127.0.0.1" || host == "::1"
+}
+
+// walletCallbackURL returns the explicit wallet return address, or builds it
+// from the public web address. Paystack needs this address to send the
+// browser back to the wallet page after payment. Without it, Paystack shows
+// its own success page and the user never returns. The /wallet page forwards
+// the payment reference to the business wallet, so one fixed address works
+// for every workspace.
+func walletCallbackURL(explicit, publicWeb string) string {
+	if value := strings.TrimSpace(explicit); value != "" {
+		return value
+	}
+	origin := strings.TrimRight(strings.TrimSpace(publicWeb), "/")
+	if origin == "" {
+		return ""
+	}
+	parsed, err := url.Parse(origin)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return ""
+	}
+	parsed.Path = "/wallet"
+	parsed.RawQuery = ""
+	parsed.Fragment = ""
+	return parsed.String()
 }
 
 func subscriptionCallbackURL(explicit, walletCallback string) string {

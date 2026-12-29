@@ -63,6 +63,8 @@ func (s *Sink) generateDecision(
 	orderCtx *OrderContext,
 	latestText string,
 	mediaType string,
+	audio []ai.Audio,
+	images []ai.Image,
 	lookupNote string,
 ) (assistantDecision, error) {
 	prompt := buildReplyPrompt(business, conv, history, matchedProducts, orderCtx, latestText, mediaType, lookupNote)
@@ -73,9 +75,16 @@ func (s *Sink) generateDecision(
 		"catalogue_items", len(matchedProducts),
 	)
 
-	response, err := s.provider.GenerateStructured(ctx, ai.Request{
+	var businessID uuid.UUID
+	if business != nil {
+		businessID = business.ID
+	}
+	response, err := s.callModel(ctx, ai.Request{
+		BusinessID:        businessID,
 		SystemInstruction: assistantSystemPrompt,
 		Prompt:            prompt,
+		Audio:             audio,
+		Images:            images,
 		Schema:            decisionSchema(),
 		Temperature:       0.3,
 	})
@@ -229,6 +238,32 @@ func buildReplyPrompt(
 		b.WriteString(lookupNote)
 		if !strings.HasSuffix(lookupNote, "\n") {
 			b.WriteString("\n")
+		}
+	}
+
+	// Layer 2 rolling summary. It is context only; structured state from the
+	// database always wins.
+	if conv != nil {
+		hasSummary := len(conv.Summary.Preferences) > 0 || len(conv.Summary.OpenRequests) > 0 ||
+			len(conv.Summary.Commitments) > 0 || len(conv.Summary.Complaints) > 0 ||
+			len(conv.Summary.ConversationNotes) > 0
+		if hasSummary {
+			b.WriteString("\nCONVERSATION SUMMARY (context only; database state is authoritative):\n")
+			if len(conv.Summary.Preferences) > 0 {
+				b.WriteString("- Preferences: " + strings.Join(conv.Summary.Preferences, "; ") + "\n")
+			}
+			if len(conv.Summary.OpenRequests) > 0 {
+				b.WriteString("- Open requests: " + strings.Join(conv.Summary.OpenRequests, "; ") + "\n")
+			}
+			if len(conv.Summary.Commitments) > 0 {
+				b.WriteString("- Commitments: " + strings.Join(conv.Summary.Commitments, "; ") + "\n")
+			}
+			if len(conv.Summary.Complaints) > 0 {
+				b.WriteString("- Complaints: " + strings.Join(conv.Summary.Complaints, "; ") + "\n")
+			}
+			if len(conv.Summary.ConversationNotes) > 0 {
+				b.WriteString("- Notes: " + strings.Join(conv.Summary.ConversationNotes, "; ") + "\n")
+			}
 		}
 	}
 

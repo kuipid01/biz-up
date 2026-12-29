@@ -6,6 +6,8 @@ import (
 	stderrors "errors"
 	"net/http"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 // ErrNotConfigured is returned when no AI provider credentials are available.
@@ -18,13 +20,24 @@ type Image struct {
 	Data string
 }
 
+// Audio is an inline reference audio clip for a multimodal model. Data is the
+// base64 payload without a data: prefix.
+type Audio struct {
+	MIME string
+	Data string
+}
+
 // Request is the provider-neutral input for a structured generation task.
 type Request struct {
 	SystemInstruction string
 	Prompt            string
+	PromptCacheKey    string
+	BusinessID        uuid.UUID
 	// Images are attached to the user message. Adapters that cannot read
 	// images may ignore them, but must still answer the prompt.
-	Images      []Image
+	Images []Image
+	// Audio is attached to the user message for direct multimodal understanding.
+	Audio       []Audio
 	Schema      map[string]any
 	Temperature float64
 }

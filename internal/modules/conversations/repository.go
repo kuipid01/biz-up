@@ -10,8 +10,11 @@ import (
 
 	"github.com/google/uuid"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"github.com/kuipid01/bizup/internal/database/models"
+	"github.com/kuipid01/bizup/internal/modules/conversations/assistant"
+	"github.com/kuipid01/bizup/internal/platform/dbtx"
 )
 
 type Repository struct {
@@ -20,6 +23,13 @@ type Repository struct {
 
 func NewRepository(db *gorm.DB) *Repository {
 	return &Repository{db: db}
+}
+
+// DB exposes the repository's database handle for explicit use-case-level
+// transactions. It does not replace repository methods or leak transaction
+// ownership into unrelated callers.
+func (r *Repository) DB() *gorm.DB {
+	return r.db
 }
 
 // BusinessOwnerEmail returns the business owner's account email. It is the
@@ -45,7 +55,8 @@ func (r *Repository) CreateConversation(ctx context.Context, conv *Conversation)
 	if conv.ID == uuid.Nil {
 		conv.ID = uuid.New()
 	}
-	if err := r.db.WithContext(ctx).Create(conv).Error; err != nil {
+	db := dbtx.DB(ctx, r.db)
+	if err := db.Create(conv).Error; err != nil {
 		return fmt.Errorf("create conversation: %w", err)
 	}
 	return nil
@@ -72,7 +83,8 @@ func (r *Repository) GetConversationByID(ctx context.Context, businessID, convID
 
 func (r *Repository) FindOpenForCustomer(ctx context.Context, businessID, customerID uuid.UUID, channel string) (*Conversation, error) {
 	var conv Conversation
-	err := r.db.WithContext(ctx).
+	db := dbtx.DB(ctx, r.db)
+	err := db.
 		Where("business_id = ? AND customer_id = ? AND channel = ? AND status != ?", businessID, customerID, channel, ConversationStatusClosed).
 		Order("last_message_at DESC").
 		First(&conv).Error
@@ -199,11 +211,198 @@ func (r *Repository) CustomerOnline(ctx context.Context, convID uuid.UUID) (bool
 	return online[convID], nil
 }
 
+// UpdateConversationSummary runs fn under a row-level lock on the conversation
+// (SELECT ... FOR UPDATE) so concurrent summary jobs cannot overwrite each
+// other. fn returns the new summary and watermark; returning nil watermark
+// skips the write.
+func (r *Repository) UpdateConversationSummary(ctx context.Context, businessID, conversationID uuid.UUID, fn func(*Conversation) (assistant.ConversationSummary, *uuid.UUID, error)) error {
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var conv Conversation
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("id = ? AND business_id = ?", conversationID, businessID).
+			First(&conv).Error; err != nil {
+			return err
+		}
+		prevWatermark := conv.SummarizedUpToMessageID
+		summary, watermark, err := fn(&conv)
+		if err != nil {
+			return err
+		}
+		if watermark == nil {
+			// Not enough new messages; skip write.
+			return nil
+		}
+		raw, err := json.Marshal(summary)
+		if err != nil {
+			return err
+		}
+		// Conditional update on the watermark guards against any stale writer
+		// that did not observe the row lock (for example a fallback path).
+		query := tx.Model(&Conversation{}).
+			Where("id = ? AND business_id = ?", conversationID, businessID)
+		if prevWatermark == nil {
+			query = query.Where("summarized_up_to_message_id IS NULL")
+		} else {
+			query = query.Where("summarized_up_to_message_id = ?", *prevWatermark)
+		}
+		return query.Updates(map[string]any{
+			"conversation_summary":         models.JSONB(raw),
+			"summarized_up_to_message_id": watermark,
+			"summarized_at":                time.Now().UTC(),
+		}).Error
+	})
+}
+
+// SaveConversationSummaryConditional writes a rolling summary only when the
+// stored watermark still matches expectedWatermark. It returns false when
+// another job advanced the watermark first.
+func (r *Repository) SaveConversationSummaryConditional(ctx context.Context, businessID, conversationID uuid.UUID, summary assistant.ConversationSummary, watermark, expectedWatermark *uuid.UUID) (bool, error) {
+	raw, err := json.Marshal(summary)
+	if err != nil {
+		return false, err
+	}
+	query := r.db.WithContext(ctx).Model(&Conversation{}).
+		Where("id = ? AND business_id = ?", conversationID, businessID)
+	if expectedWatermark == nil {
+		query = query.Where("summarized_up_to_message_id IS NULL")
+	} else {
+		query = query.Where("summarized_up_to_message_id = ?", *expectedWatermark)
+	}
+	result := query.Updates(map[string]any{
+		"conversation_summary":         models.JSONB(raw),
+		"summarized_up_to_message_id": watermark,
+		"summarized_at":                time.Now().UTC(),
+	})
+	if result.Error != nil {
+		return false, result.Error
+	}
+	return result.RowsAffected > 0, nil
+}
+
 func (r *Repository) UpdateConversation(ctx context.Context, conv *Conversation) error {
-	if err := r.db.WithContext(ctx).Save(conv).Error; err != nil {
+	db := dbtx.DB(ctx, r.db)
+	if err := db.Save(conv).Error; err != nil {
 		return fmt.Errorf("update conversation: %w", err)
 	}
 	return nil
+}
+
+const (
+	// conversationTurnLease is how long a turn holds the conversation before
+	// another worker may take it over. Longer than the 45s AI turn timeout and
+	// short enough that a crashed worker recovers quickly.
+	conversationTurnLease = 2 * time.Minute
+	// conversationTurnPoll is the wait between lease acquisition attempts.
+	conversationTurnPoll = 25 * time.Millisecond
+)
+
+// WithConversationLock serializes one AI/human turn per conversation across
+// API instances with a time-limited lease stored on the conversation row. The
+// callback runs with no database transaction or connection held open, so a
+// long AI call uses no pool connection and scaling workers does not exhaust
+// the connection pool. A crashed worker's lease expires and another worker
+// can take over. The lease is released on return when the owner still holds
+// it, using a context that survives caller cancellation.
+func (r *Repository) WithConversationLock(ctx context.Context, businessID, conversationID uuid.UUID, fn func() error) error {
+	if conversationID == uuid.Nil {
+		return fn()
+	}
+	owner := uuid.NewString()
+	if err := r.acquireConversationLock(ctx, businessID, conversationID, owner); err != nil {
+		return err
+	}
+	defer func() {
+		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if err := r.releaseConversationLock(releaseCtx, businessID, conversationID, owner); err != nil {
+			// The lease still expires on its own, so do not fail the turn.
+			_ = err
+		}
+	}()
+	return fn()
+}
+
+func (r *Repository) acquireConversationLock(ctx context.Context, businessID, conversationID uuid.UUID, owner string) error {
+	for {
+		now := time.Now().UTC()
+		expires := now.Add(conversationTurnLease)
+		result := r.db.WithContext(ctx).Exec(
+			`UPDATE conversations
+			    SET assistant_lock_owner = ?, assistant_lock_expires_at = ?,
+			        fencing_token = fencing_token + 1
+			  WHERE id = ? AND business_id = ?
+			    AND (assistant_lock_owner = '' OR assistant_lock_owner = ?
+			         OR assistant_lock_expires_at IS NULL OR assistant_lock_expires_at < ?)
+			    AND (processing_state <> 'processing'
+			         OR (pipeline_lease_expires_at IS NOT NULL AND pipeline_lease_expires_at < ?))`,
+			owner, expires, conversationID, businessID, owner, now, now,
+		)
+		if result.Error != nil {
+			return fmt.Errorf("lock conversation: %w", result.Error)
+		}
+		if result.RowsAffected > 0 {
+			return nil
+		}
+		// If the row does not exist there is nothing to serialize; callers that
+		// need the conversation will report not found themselves.
+		var count int64
+		if err := r.db.WithContext(ctx).Model(&Conversation{}).
+			Where("id = ? AND business_id = ?", conversationID, businessID).
+			Count(&count).Error; err != nil {
+			return fmt.Errorf("lock conversation: %w", err)
+		}
+		if count == 0 {
+			return nil
+		}
+		timer := time.NewTimer(conversationTurnPoll)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+func (r *Repository) releaseConversationLock(ctx context.Context, businessID, conversationID uuid.UUID, owner string) error {
+	return r.db.WithContext(ctx).Exec(
+		`UPDATE conversations
+		    SET assistant_lock_owner = '', assistant_lock_expires_at = NULL
+		  WHERE id = ? AND business_id = ? AND assistant_lock_owner = ?`,
+		conversationID, businessID, owner,
+	).Error
+}
+
+// DeleteConversation permanently removes one conversation owned by the
+// business and returns its attachment URLs for media cleanup. Messages,
+// attachments, access grants, sessions and audit events cascade with it;
+// linked orders stay and lose only their conversation reference.
+func (r *Repository) DeleteConversation(ctx context.Context, businessID, convID uuid.UUID) ([]string, error) {
+	var urls []string
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Model(&ConversationAttachment{}).
+			Where("conversation_id = ? AND business_id = ?", convID, businessID).
+			Pluck("url", &urls).Error; err != nil {
+			return fmt.Errorf("load conversation attachments: %w", err)
+		}
+		if err := tx.Table("orders").
+			Where("business_id = ? AND conversation_id = ?", businessID, convID).
+			Update("conversation_id", nil).Error; err != nil {
+			return fmt.Errorf("detach conversation orders: %w", err)
+		}
+		result := tx.Where("id = ? AND business_id = ?", convID, businessID).Delete(&Conversation{})
+		if result.Error != nil {
+			return fmt.Errorf("delete conversation: %w", result.Error)
+		}
+		if result.RowsAffected == 0 {
+			return gorm.ErrRecordNotFound
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return urls, nil
 }
 
 // UpdateMessage saves provider result fields (or a failed marker) on one
@@ -226,7 +425,16 @@ func (r *Repository) CreateMessage(ctx context.Context, msg *ConversationMessage
 	if msg.ID == uuid.Nil {
 		msg.ID = uuid.New()
 	}
-	if err := r.db.WithContext(ctx).Create(msg).Error; err != nil {
+	db := dbtx.DB(ctx, r.db)
+	if msg.Sequence == 0 {
+		if err := db.Raw(`UPDATE conversations SET inbound_sequence = inbound_sequence + 1 WHERE id = ? RETURNING inbound_sequence`, msg.ConversationID).Scan(&msg.Sequence).Error; err != nil {
+			return fmt.Errorf("assign conversation message sequence: %w", err)
+		}
+	}
+	if msg.ProcessingStatus == "" {
+		msg.ProcessingStatus = "processed"
+	}
+	if err := db.Create(msg).Error; err != nil {
 		return fmt.Errorf("create conversation message: %w", err)
 	}
 	return nil
@@ -295,6 +503,59 @@ func (r *Repository) ListMessagesBefore(ctx context.Context, conversationID uuid
 		messages[left], messages[right] = messages[right], messages[left]
 	}
 	return messages, nil
+}
+
+// ListMessagesAfter returns messages newer than the given watermark message,
+// oldest first, without relying on the recent-message window. This keeps a
+// summary watermark usable even when it is older than the last 100 messages.
+func (r *Repository) ListMessagesAfter(ctx context.Context, conversationID, afterMessageID uuid.UUID, limit int) ([]ConversationMessage, error) {
+	if limit <= 0 || limit > 1000 {
+		limit = 500
+	}
+	var watermark ConversationMessage
+	if err := r.db.WithContext(ctx).
+		Select("id, created_at").
+		Where("id = ? AND conversation_id = ?", afterMessageID, conversationID).
+		First(&watermark).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("load summary watermark message: %w", err)
+	}
+	var messages []ConversationMessage
+	if err := r.db.WithContext(ctx).
+		Preload("Attachments").
+		Where("conversation_id = ? AND created_at > ?", conversationID, watermark.CreatedAt).
+		Order("created_at ASC").
+		Limit(limit).
+		Find(&messages).Error; err != nil {
+		return nil, fmt.Errorf("list messages after watermark: %w", err)
+	}
+	return messages, nil
+}
+
+// CountMessagesAfter counts messages newer than the optional watermark. When
+// the watermark is nil or cannot be found, all conversation messages count.
+func (r *Repository) CountMessagesAfter(ctx context.Context, conversationID uuid.UUID, afterMessageID *uuid.UUID) (int64, error) {
+	query := r.db.WithContext(ctx).Model(&ConversationMessage{}).
+		Where("conversation_id = ?", conversationID)
+	if afterMessageID != nil {
+		var watermark ConversationMessage
+		err := r.db.WithContext(ctx).
+			Select("id, created_at").
+			Where("id = ? AND conversation_id = ?", *afterMessageID, conversationID).
+			First(&watermark).Error
+		if err == nil {
+			query = query.Where("created_at > ?", watermark.CreatedAt)
+		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return 0, fmt.Errorf("load summary watermark message: %w", err)
+		}
+	}
+	var count int64
+	if err := query.Count(&count).Error; err != nil {
+		return 0, fmt.Errorf("count messages after watermark: %w", err)
+	}
+	return count, nil
 }
 
 func (r *Repository) ListMessages(ctx context.Context, conversationID uuid.UUID, limit, offset int) ([]ConversationMessage, error) {
@@ -616,17 +877,33 @@ func publicProductFromModel(product models.Product, currency string) PublicProdu
 	available := product.Status == models.ProductStatusActive
 	price := int64(0)
 	activeVariants := 0
+	sellableVariants := 0
 	for _, variant := range product.Variants {
 		if variant.Status != models.ProductStatusActive {
 			continue
 		}
 		activeVariants++
+		inStock := variant.StockQuantity == nil || *variant.StockQuantity > 0
+		if inStock {
+			sellableVariants++
+		}
+		if !inStock {
+			continue
+		}
 		if price == 0 || variant.NormalPriceMinor < price {
 			price = variant.NormalPriceMinor
 		}
 	}
 	if len(product.Variants) > 0 && activeVariants == 0 {
 		available = false
+	}
+	if activeVariants > 0 && sellableVariants == 0 {
+		available = false
+		for _, variant := range product.Variants {
+			if variant.Status == models.ProductStatusActive && (price == 0 || variant.NormalPriceMinor < price) {
+				price = variant.NormalPriceMinor
+			}
+		}
 	}
 	return PublicProduct{
 		ID: product.ID, Title: product.Title, Description: product.Description,
@@ -779,6 +1056,57 @@ func (r *Repository) SaveDraftOrder(ctx context.Context, businessID, conversatio
 		return fmt.Errorf("save conversation draft order: %w", err)
 	}
 	return nil
+}
+
+// ListQuietConversations returns WhatsApp conversations that have been
+// quiet since before the cutoff, oldest first. The template sweeps use it
+// to find abandoned carts and unpaid orders. Only WhatsApp rows with a
+// connected channel are returned, because only they can receive a template.
+// ListQuietConversations returns WhatsApp conversations that have been quiet
+// since before the cutoff, oldest first. The optional `after` bound (passed
+// as the second variadic argument) excludes conversations older than the
+// reminder's eligibility window, so expired rows cannot occupy the batch
+// limit and starve newer eligible conversations.
+func (r *Repository) ListQuietConversations(ctx context.Context, before time.Time, rest ...interface{}) ([]templateSweepRow, error) {
+	after := time.Time{}
+	limit := 50
+	for _, arg := range rest {
+		switch v := arg.(type) {
+		case time.Time:
+			after = v
+		case int:
+			if v > 0 {
+				limit = v
+			}
+		}
+	}
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	var rows []templateSweepRow
+	query := r.db.WithContext(ctx).
+		Table("conversations AS c").
+		Select("c.id AS conversation_id, c.business_id AS business_id, c.active_order_id AS active_order_id, c.last_message_at AS last_message_at, c.draft_order AS draft_order").
+		Where("c.channel = ? AND c.channel_connection_id IS NOT NULL", "whatsapp").
+		Where("c.status != ?", ConversationStatusClosed).
+		Where("c.last_message_at < ?", before)
+	if !after.IsZero() {
+		query = query.Where("c.last_message_at >= ?", after)
+	}
+	err := query.
+		Order("c.last_message_at ASC").
+		Limit(limit).
+		Scan(&rows).Error
+	if err != nil {
+		return nil, fmt.Errorf("list quiet conversations: %w", err)
+	}
+	return rows, nil
+}
+
+// ListQuietConversationsBetween is an explicit alias for callers that prefer
+// named bounds.
+func (r *Repository) ListQuietConversationsBetween(ctx context.Context, before, after time.Time, limit int) ([]templateSweepRow, error) {
+	return r.ListQuietConversations(ctx, before, after, limit)
 }
 
 // FindConversationByActiveOrder locates the conversation whose checkout created

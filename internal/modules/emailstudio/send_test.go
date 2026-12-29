@@ -147,10 +147,20 @@ func (f *fakeDelivery) BusinessName(context.Context, uuid.UUID) (string, error) 
 	return f.business, nil
 }
 
+func (f *fakeDelivery) MerchantEmail(context.Context, uuid.UUID) (string, error) {
+	return "owner@example.com", nil
+}
+
 func (f *fakeDelivery) sendCount() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return len(f.sends)
+}
+
+func (f *fakeDelivery) acceptedCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.accepted)
 }
 
 type fakeSender struct {
@@ -363,6 +373,102 @@ func TestProviderErrorRecordsFailureWithoutBilling(t *testing.T) {
 	}
 }
 
+func TestCustomerCreatedSendsWelcomeEmail(t *testing.T) {
+	delivery := newFakeDelivery()
+	blocks := DefaultBlocks("welcome")
+	raw, _ := MarshalBlocks(blocks)
+	delivery.template.EmailType = "welcome"
+	delivery.template.Blocks = raw
+	delivery.version.Blocks = raw
+	sender := &fakeSender{message: "brevo-welcome"}
+	service := testService(delivery, sender, &fakeUsage{})
+
+	customerID := uuid.New()
+	service.processEvent(context.Background(), uuid.New(), "customer.created", map[string]any{
+		"customer": map[string]any{
+			"id": customerID.String(), "first_name": "Ada",
+			"last_name": "Okafor", "email": "ada@example.com",
+		},
+	})
+
+	if sender.count() != 1 {
+		t.Fatalf("expected one welcome email, got %d", sender.count())
+	}
+	if delivery.sendCount() != 1 || delivery.sends[0].Recipient != "ada@example.com" {
+		t.Fatalf("expected a welcome send to ada@example.com, got %+v", delivery.sends)
+	}
+	if delivery.sends[0].Category != "marketing" {
+		t.Fatalf("welcome email category = %q, want marketing", delivery.sends[0].Category)
+	}
+}
+
+func TestCartAbandonedSendsCampaignEmail(t *testing.T) {
+	delivery := newFakeDelivery()
+	blocks := DefaultBlocks("campaign")
+	raw, _ := MarshalBlocks(blocks)
+	delivery.template.EmailType = "campaign"
+	delivery.template.Blocks = raw
+	delivery.version.Blocks = raw
+	sender := &fakeSender{message: "brevo-cart"}
+	service := testService(delivery, sender, &fakeUsage{})
+
+	conversationID := uuid.New()
+	service.processEvent(context.Background(), uuid.New(), "cart.abandoned", map[string]any{
+		"conversation_id": conversationID.String(),
+		"customer": map[string]any{
+			"id": uuid.NewString(), "first_name": "Ada", "email": "ada@example.com",
+		},
+	})
+
+	if sender.count() != 1 {
+		t.Fatalf("expected one abandoned cart email, got %d", sender.count())
+	}
+	if delivery.sendCount() != 1 || delivery.sends[0].EntityID != conversationID.String() {
+		t.Fatalf("expected one send keyed on the conversation, got %+v", delivery.sends)
+	}
+}
+
+func TestAutomationTemplateTypeMustMatchEvent(t *testing.T) {
+	delivery := newFakeDelivery()
+	delivery.template.EmailType = "campaign"
+	sender := &fakeSender{message: "brevo-123"}
+	service := testService(delivery, sender, &fakeUsage{})
+
+	service.processEvent(context.Background(), uuid.New(), "order.created", orderPlacedPayload(delivery.order))
+
+	if sender.count() != 0 || delivery.sendCount() != 0 {
+		t.Fatalf("a mismatched template type must not send")
+	}
+}
+
+func TestLowStockSendsToTheMerchant(t *testing.T) {
+	delivery := newFakeDelivery()
+	blocks := DefaultBlocks("low_stock")
+	raw, _ := MarshalBlocks(blocks)
+	delivery.template.EmailType = "low_stock"
+	delivery.template.Blocks = raw
+	delivery.version.Blocks = raw
+	delivery.automation.EventKey = "low_stock"
+	sender := &fakeSender{message: "brevo-stock"}
+	service := testService(delivery, sender, &fakeUsage{})
+
+	variantID := uuid.New()
+	service.processEvent(context.Background(), uuid.New(), "inventory.low", map[string]any{
+		"entity_id": variantID.String() + ":order-1",
+		"inventory": map[string]any{"stock_quantity": 1, "low_stock_threshold": 2},
+	})
+
+	if sender.count() != 1 {
+		t.Fatalf("expected one low-stock email, got %d", sender.count())
+	}
+	if delivery.sendCount() != 1 || delivery.sends[0].Recipient != "owner@example.com" {
+		t.Fatalf("expected a low-stock send to owner@example.com, got %+v", delivery.sends)
+	}
+	if delivery.sends[0].EntityID != variantID.String()+":order-1" {
+		t.Fatalf("low-stock send entity id = %q", delivery.sends[0].EntityID)
+	}
+}
+
 func TestDisabledAutomationIsIgnored(t *testing.T) {
 	delivery := newFakeDelivery()
 	delivery.automation.Enabled = false
@@ -411,7 +517,7 @@ func TestHandleEventDoesNotBlockOnASlowProvider(t *testing.T) {
 
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		if delivery.sendCount() == 1 && len(delivery.accepted) == 1 {
+		if delivery.sendCount() == 1 && delivery.acceptedCount() == 1 {
 			return
 		}
 		time.Sleep(10 * time.Millisecond)

@@ -115,14 +115,24 @@ func (request *CreateBusinessRequest) Validate() error {
 }
 
 type BusinessResponse struct {
-	ID           string          `json:"id"`
-	Name         string          `json:"name"`
-	Description  string          `json:"description"`
-	BusinessType string          `json:"business_type"`
-	Country      string          `json:"country"`
-	Currency     string          `json:"currency"`
-	Metadata     json.RawMessage `json:"metadata"`
-	Status       string          `json:"status"`
-	CreatedAt    time.Time       `json:"created_at"`
-	UpdatedAt    time.Time       `json:"updated_at"`
+	ID                   string          `json:"id"`
+	Name                 string          `json:"name"`
+	Description          string          `json:"description"`
+	BusinessType         string          `json:"business_type"`
+	Country              string          `json:"country"`
+	Currency             string          `json:"currency"`
+	Metadata             json.RawMessage `json:"metadata"`
+	Status               string          `json:"status"`
+	DeletionRequestedAt  *time.Time      `json:"deletion_requested_at,omitempty"`
+	DeletionScheduledFor *time.Time      `json:"deletion_scheduled_for,omitempty"`
+	CreatedAt            time.Time       `json:"created_at"`
+	UpdatedAt            time.Time       `json:"updated_at"`
+}
+
+// DeleteWorkspaceRequest confirms voluntary workspace deletion. ConfirmName
+// must exactly match the workspace name; Password is checked when the owner
+// account has a password.
+type DeleteWorkspaceRequest struct {
+	ConfirmName string `json:"confirm_name"`
+	Password    string `json:"password"`
 }

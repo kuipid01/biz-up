@@ -47,6 +47,13 @@ var shippingVariables = []Variable{
 	{Path: "shipping.tracking_url", Label: "Tracking link", Group: "Shipping", Sample: "https://track.example.com/GIG-889120"},
 }
 
+var inventoryVariables = []Variable{
+	{Path: "inventory.product_title", Label: "Product title", Group: "Inventory", Sample: "Silk Aso-Oke Set"},
+	{Path: "inventory.sku", Label: "Variant SKU", Group: "Inventory", Sample: "ASO-IND-M"},
+	{Path: "inventory.stock_quantity", Label: "Stock left", Group: "Inventory", Sample: "2"},
+	{Path: "inventory.low_stock_threshold", Label: "Low stock threshold", Group: "Inventory", Sample: "5"},
+}
+
 var linkVariables = []Variable{
 	{Path: "links.store_url", Label: "Store link", Group: "Links", Sample: "https://aishasatelier.com"},
 	{Path: "links.order_url", Label: "Order link", Group: "Links", Sample: "https://aishasatelier.com/orders/BU-1042"},
@@ -55,7 +62,7 @@ var linkVariables = []Variable{
 
 var EmailTypes = []string{
 	"order_confirmation", "payment_receipt", "order_shipped",
-	"order_delivered", "order_cancelled", "welcome", "campaign",
+	"order_delivered", "order_cancelled", "welcome", "campaign", "low_stock",
 }
 
 // VariablesFor returns the variables valid for an email type. Order and
@@ -71,6 +78,9 @@ func VariablesFor(emailType string) []Variable {
 			out = append(out, shippingVariables...)
 		}
 	}
+	if emailType == "low_stock" {
+		out = append(out, inventoryVariables...)
+	}
 	out = append(out, linkVariables...)
 	_ = campaignLinkVariables
 	return out
@@ -78,7 +88,7 @@ func VariablesFor(emailType string) []Variable {
 
 var allVariablePaths = func() map[string]bool {
 	paths := map[string]bool{}
-	for _, group := range [][]Variable{storeVariables, customerVariables, orderVariables, shippingVariables, linkVariables} {
+	for _, group := range [][]Variable{storeVariables, customerVariables, orderVariables, shippingVariables, inventoryVariables, linkVariables} {
 		for _, variable := range group {
 			paths[variable.Path] = true
 		}
@@ -214,6 +224,8 @@ func SampleData(emailType string) map[string]any {
 		"order.created_at": now, "order.discount_total": "₦2,000.00",
 		"shipping.carrier": "GIG Logistics", "shipping.tracking_number": "GIG-889120",
 		"shipping.tracking_url": "https://track.example.com/GIG-889120",
+		"inventory.product_title": "Silk Aso-Oke Set", "inventory.sku": "ASO-IND-M",
+		"inventory.stock_quantity": "2", "inventory.low_stock_threshold": "5",
 		"links.store_url":       "https://aishasatelier.com",
 		"links.order_url":       "https://aishasatelier.com/orders/BU-1042",
 		"links.unsubscribe_url": "https://aishasatelier.com/unsubscribe",

@@ -54,6 +54,17 @@ func cleanup(t *testing.T, db *gorm.DB, businessID uuid.UUID) {
 	db.Exec("DELETE FROM automation_workflows WHERE business_id = ?", businessID)
 	db.Exec("DELETE FROM automation_riders WHERE business_id = ?", businessID)
 	db.Exec("DELETE FROM automation_providers WHERE business_id = ?", businessID)
+	db.Exec("DELETE FROM businesses WHERE id = ?", businessID)
+}
+
+// seedActiveBusiness inserts the workspace row that the event dispatcher
+// requires before it will process a business event.
+func seedActiveBusiness(t *testing.T, db *gorm.DB, businessID uuid.UUID) {
+	t.Helper()
+	if err := db.Exec(`INSERT INTO businesses (id, name, business_type, country, currency, status)
+		VALUES (?, 'Workflow test', 'retail', 'NG', 'NGN', 'active')`, businessID).Error; err != nil {
+		t.Fatalf("create business: %v", err)
+	}
 }
 
 func TestWorkflowEndToEnd(t *testing.T) {
@@ -61,6 +72,7 @@ func TestWorkflowEndToEnd(t *testing.T) {
 	ctx := context.Background()
 	businessID := uuid.New()
 	t.Cleanup(func() { cleanup(t, db, businessID) })
+	seedActiveBusiness(t, db, businessID)
 
 	deps := NewDBDeps(db, nil)
 	// Production wiring injects the deliveries service; the engine refuses to

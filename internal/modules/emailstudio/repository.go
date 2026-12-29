@@ -33,6 +33,26 @@ func (r *Repository) BusinessName(ctx context.Context, businessID uuid.UUID) (st
 	return name, nil
 }
 
+// MerchantEmail returns the address a merchant-facing warning should reach.
+// A configured low-stock recipient is used first. Otherwise the workspace
+// owner wins; any other active member is the fallback.
+func (r *Repository) MerchantEmail(ctx context.Context, businessID uuid.UUID) (string, error) {
+	var email string
+	err := r.db.WithContext(ctx).Table("business_members").
+		Select("users.email").
+		Joins("JOIN users ON users.id = business_members.user_id AND users.deleted_at IS NULL").
+		Where("business_members.business_id = ? AND business_members.status = ? AND business_members.joined_at IS NOT NULL", businessID, "active").
+		Order("CASE WHEN business_members.role = 'owner' THEN 0 ELSE 1 END, business_members.created_at ASC").
+		Take(&email).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("read merchant email: %w", err)
+	}
+	return strings.TrimSpace(email), nil
+}
+
 // ─── Templates ───────────────────────────────────────────────────────────────
 
 func (r *Repository) ListTemplates(ctx context.Context, businessID uuid.UUID, category, search string) ([]Template, error) {

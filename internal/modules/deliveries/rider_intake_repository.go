@@ -89,6 +89,18 @@ func (r *Repository) setRiderAvailabilityByPhone(ctx context.Context, businessID
 	return res.RowsAffected, res.Error
 }
 
+// markRiderVerifiedByID records a manual acceptance for one rider row. The
+// store owner uses it when the rider agreed directly, so no WhatsApp tap is
+// needed. It also marks the rider available, because accepting by hand means
+// the rider is ready to take jobs now.
+func (r *Repository) markRiderVerifiedByID(ctx context.Context, businessID, riderID uuid.UUID, at time.Time) (int64, error) {
+	res := r.db.WithContext(ctx).
+		Table("automation_riders").
+		Where("business_id = ? AND id = ? AND deleted_at IS NULL AND verified_at IS NULL", businessID, riderID).
+		Updates(map[string]any{"verified_at": at, "is_available": true, "updated_at": at})
+	return res.RowsAffected, res.Error
+}
+
 // markVerificationSent records when the opt-in message was sent, so the store
 // screen can show "Invite sent" instead of asking again.
 func (r *Repository) markVerificationSent(ctx context.Context, businessID, riderID uuid.UUID, at time.Time) error {

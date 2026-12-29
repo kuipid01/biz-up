@@ -112,7 +112,20 @@ func TestInboundMessageFlowBranchesOnReply(t *testing.T) {
 				t.Fatalf("process events: %v", err)
 			}
 			list := executions()
-			if len(list) >= want || time.Now().After(deadline) {
+			if len(list) >= want {
+				finished := true
+				for i := range list {
+					exec, err := svc.GetExecution(ctx, businessID, list[i].ID)
+					if err != nil || (exec.Status != ExecutionCompleted && exec.Status != ExecutionFailed) {
+						finished = false
+						break
+					}
+				}
+				if finished {
+					return list
+				}
+			}
+			if time.Now().After(deadline) {
 				return list
 			}
 			time.Sleep(100 * time.Millisecond)

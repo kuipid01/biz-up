@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -351,6 +352,13 @@ func TestConnectMetaEmbeddedRegistersStandardNumber(t *testing.T) {
 			_, _ = w.Write([]byte(`{"success":true}`))
 		case r.URL.Path == "/v21.0/999":
 			_, _ = w.Write([]byte(`{"id":"999","display_phone_number":"+234 801 234 5678","verified_name":"Ada Stores","quality_rating":"GREEN"}`))
+		case strings.HasSuffix(r.URL.Path, "/message_templates"):
+			// Template auto-create runs in the background after signup.
+			if r.Method == http.MethodGet {
+				_, _ = w.Write([]byte(`{"data":[]}`))
+			} else {
+				_, _ = w.Write([]byte(`{"id":"tpl-embed","status":"PENDING"}`))
+			}
 		default:
 			t.Errorf("unexpected path %s", r.URL.Path)
 		}
@@ -419,6 +427,13 @@ func TestConnectMetaEmbeddedCoexistenceSkipsRegistration(t *testing.T) {
 			_, _ = w.Write([]byte(`{"success":true}`))
 		case r.URL.Path == "/v21.0/999":
 			_, _ = w.Write([]byte(`{"id":"999","display_phone_number":"+234 801 234 5678","verified_name":"Ada Stores"}`))
+		case strings.HasSuffix(r.URL.Path, "/message_templates"):
+			// Template auto-create runs in the background after signup.
+			if r.Method == http.MethodGet {
+				_, _ = w.Write([]byte(`{"data":[]}`))
+			} else {
+				_, _ = w.Write([]byte(`{"id":"tpl-embed","status":"PENDING"}`))
+			}
 		default:
 			t.Errorf("unexpected path %s", r.URL.Path)
 		}

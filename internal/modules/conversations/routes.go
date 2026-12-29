@@ -12,6 +12,7 @@ func RegisterRoutes(router fiber.Router, handler *Handler) {
 	router.Get("/conversations", handler.List)
 	router.Post("/conversations", handler.Create)
 	router.Get("/conversations/:conversationId", handler.Get)
+	router.Delete("/conversations/:conversationId", handler.Delete)
 	router.Get("/conversations/:conversationId/messages", handler.Messages)
 	router.Post("/conversations/:conversationId/messages", handler.Reply)
 	router.Post("/conversations/:conversationId/attachments", handler.UploadMerchantAttachment)

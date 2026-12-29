@@ -265,8 +265,28 @@ func (s *Service) checkoutQuote(ctx context.Context, businessID uuid.UUID, draft
 }
 
 // SaveDeliveryAddress stores the chosen address, prices delivery and keeps the
-// conversation informed on both surfaces.
+// conversation informed on both surfaces. It runs under the conversation lock
+// so it cannot overwrite a checkout that is repricing the same draft.
 func (s *Service) SaveDeliveryAddress(ctx context.Context, conv *Conversation, input SaveDeliveryAddressInput) (*CheckoutView, error) {
+	if conv == nil {
+		return nil, fmt.Errorf("conversation is required")
+	}
+	var view *CheckoutView
+	err := s.withConversationTurn(ctx, conv.BusinessID, conv.ID, func(lockedCtx context.Context) error {
+		current, err := s.freshConversation(lockedCtx, conv.BusinessID, conv.ID)
+		if err != nil {
+			return err
+		}
+		view, err = s.saveDeliveryAddressLocked(lockedCtx, current, input)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return view, nil
+}
+
+func (s *Service) saveDeliveryAddressLocked(ctx context.Context, conv *Conversation, input SaveDeliveryAddressInput) (*CheckoutView, error) {
 	if conv.CustomerID == nil {
 		return nil, fmt.Errorf("this conversation has no customer profile to attach an address to")
 	}
@@ -468,50 +488,70 @@ func (s *Service) SaveDeliveryAddress(ctx context.Context, conv *Conversation, i
 
 // RunWebCheckout runs the same checkout the assistant uses, from the secure
 // page, and posts the resulting payment instructions to the conversation.
+// It holds the conversation lock and reloads the conversation inside the lock,
+// so a double click or a race with an assistant turn cannot create two orders
+// or two payment links.
 func (s *Service) RunWebCheckout(ctx context.Context, conv *Conversation, method, fulfillmentMode, quoteHash string) (string, bool, error) {
-	name, phone := "", ""
-	if conv.Customer != nil {
-		name = customerDisplayName(conv.Customer)
-		if conv.Customer.Phone != nil {
-			phone = strings.TrimSpace(*conv.Customer.Phone)
-		}
+	if conv == nil {
+		return "", false, fmt.Errorf("conversation is required")
 	}
-	result, err := s.checkout(ctx, assistant.CheckoutRequest{
-		BusinessID:      conv.BusinessID,
-		ConversationID:  conv.ID,
-		Method:          method,
-		FulfillmentMode: fulfillmentMode,
-		QuoteHash:       quoteHash,
-		CustomerName:    name,
-		CustomerPhone:   phone,
+	var message string
+	var handover bool
+	err := s.withConversationTurn(ctx, conv.BusinessID, conv.ID, func(lockedCtx context.Context) error {
+		current, err := s.freshConversation(lockedCtx, conv.BusinessID, conv.ID)
+		if err != nil {
+			return err
+		}
+		name, phone := "", ""
+		if current.Customer != nil {
+			name = customerDisplayName(current.Customer)
+			if current.Customer.Phone != nil {
+				phone = strings.TrimSpace(*current.Customer.Phone)
+			}
+		}
+		result, err := s.checkout(lockedCtx, assistant.CheckoutRequest{
+			BusinessID:      current.BusinessID,
+			ConversationID:  current.ID,
+			Method:          method,
+			FulfillmentMode: fulfillmentMode,
+			QuoteHash:       quoteHash,
+			CustomerName:    name,
+			CustomerPhone:   phone,
+		})
+		if err != nil {
+			return err
+		}
+		if result == nil {
+			return nil
+		}
+		message = result.Message
+
+		if result.Handover {
+			handover = true
+			if _, err := s.AssistantStore().HandoverToHuman(lockedCtx, assistant.HandoverRequest{
+				BusinessID: current.BusinessID, ConversationID: current.ID,
+				Reason: result.HandoverReason, ReplyText: result.Message,
+			}); err != nil {
+				return err
+			}
+			return nil
+		}
+
+		// Do not pull a conversation a merchant has taken over back to the
+		// assistant; the page still shows the payment instructions.
+		if strings.TrimSpace(result.Message) != "" && current.Status == ConversationStatusAssistant {
+			if _, err := s.AssistantStore().SendAssistantReply(lockedCtx, assistant.ReplyRequest{
+				BusinessID: current.BusinessID, ConversationID: current.ID, Text: result.Message,
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 	if err != nil {
-		return "", false, err
+		return message, handover, err
 	}
-	if result == nil {
-		return "", false, nil
-	}
-
-	if result.Handover {
-		if _, err := s.AssistantStore().HandoverToHuman(ctx, assistant.HandoverRequest{
-			BusinessID: conv.BusinessID, ConversationID: conv.ID,
-			Reason: result.HandoverReason, ReplyText: result.Message,
-		}); err != nil {
-			return result.Message, true, err
-		}
-		return result.Message, true, nil
-	}
-
-	// Do not pull a conversation a merchant has taken over back to the
-	// assistant; the page still shows the payment instructions.
-	if strings.TrimSpace(result.Message) != "" && conv.Status == ConversationStatusAssistant {
-		if _, err := s.AssistantStore().SendAssistantReply(ctx, assistant.ReplyRequest{
-			BusinessID: conv.BusinessID, ConversationID: conv.ID, Text: result.Message,
-		}); err != nil {
-			return result.Message, false, err
-		}
-	}
-	return result.Message, false, nil
+	return message, handover, nil
 }
 
 func (s *Service) businessCountry(ctx context.Context, businessID uuid.UUID) string {

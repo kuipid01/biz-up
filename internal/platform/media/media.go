@@ -11,16 +11,22 @@ import (
 type Kind string
 
 const (
-	Image Kind = "image"
-	Video Kind = "video"
+	Image    Kind = "image"
+	Video    Kind = "video"
+	Audio    Kind = "audio"
+	Document Kind = "document"
+	Sticker  Kind = "sticker"
+	Raw      Kind = "raw"
 )
 
 // ValidateKind rejects values that are not supported upload kinds.
 func ValidateKind(kind Kind) error {
-	if kind != Image && kind != Video {
+	switch kind {
+	case Image, Video, Audio, Document, Sticker, Raw:
+		return nil
+	default:
 		return fmt.Errorf("unsupported media kind %q", kind)
 	}
-	return nil
 }
 
 // Deleter removes stored media again, used to clean up assets that were

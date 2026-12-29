@@ -30,6 +30,8 @@ func RegisterRoutes(router fiber.Router, h *Handler) {
 
 	g.Get("/catalogue", h.Catalogue)
 	g.Get("/metrics", h.Metrics)
+	g.Get("/background-jobs/dead", h.ListDeadBackgroundJobs)
+	g.Post("/background-jobs/:jobID/replay", h.ReplayDeadBackgroundJob)
 	g.Post("/delivery/quotes", h.RequestQuotes)
 	g.Post("/delivery/book", h.BookDelivery)
 

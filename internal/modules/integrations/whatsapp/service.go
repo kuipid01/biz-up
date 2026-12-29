@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"github.com/kuipid01/bizup/internal/database/models"
 	"github.com/kuipid01/bizup/internal/modules/integrations/whatsapp/meta"
@@ -28,6 +29,26 @@ const (
 )
 
 type InboundHook func(ctx context.Context, msg *NormalizedInboundMessage) error
+
+type InboundWork struct {
+	ID                uuid.UUID
+	ConnectionID      uuid.UUID
+	BusinessID        uuid.UUID
+	ProviderMessageID string
+	Payload           models.JSONB
+	Attempts          int
+	MaxAttempts       int
+}
+
+type inboundWorkRepository interface {
+	ClaimInboundWork(ctx context.Context, workerID string, limit int, lease time.Duration) ([]InboundWork, error)
+	CompleteInboundWork(ctx context.Context, workID uuid.UUID, workerID string) error
+	RetryInboundWork(ctx context.Context, workID uuid.UUID, workerID, errMsg string, retryAfter time.Duration) error
+}
+
+type inboundWorkCompleter interface {
+	CompleteInboundWorkByProvider(ctx context.Context, connectionID uuid.UUID, providerMessageID string) error
+}
 
 // StatusHook receives every provider delivery receipt (sent, delivered, read or
 // failed) with the provider message id. It lets other modules, such as rider
@@ -52,10 +73,20 @@ type Repository interface {
 	UpdateCredential(ctx context.Context, credential *models.ChannelCredential) error
 	GetCredential(ctx context.Context, connectionID uuid.UUID, credentialType models.ChannelCredentialType) (*models.ChannelCredential, error)
 	CreateWebhookEvent(ctx context.Context, event *models.ChannelWebhookEvent) error
+	PersistInboundRecords(ctx context.Context, event *models.ChannelWebhookEvent, delivery *models.ChannelMessageDelivery, workPayload models.JSONB) (bool, error)
+	UpdateWebhookEventStatus(ctx context.Context, connectionID uuid.UUID, providerMessageID string, status models.ChannelWebhookEventStatus) error
 	CreateDelivery(ctx context.Context, delivery *models.ChannelMessageDelivery) error
 	UpdateDeliveryStatusByProviderID(ctx context.Context, connectionID uuid.UUID, providerMessageID string, status models.ChannelMessageDeliveryStatus, lastError string) error
 	DeliveryByProviderID(ctx context.Context, connectionID uuid.UUID, providerMessageID string) (*models.ChannelMessageDelivery, error)
 	FindWebhookEventByProviderID(ctx context.Context, connectionID uuid.UUID, providerMessageID string) (*models.ChannelWebhookEvent, error)
+	MetaUserCredentials(ctx context.Context) ([]models.ChannelCredential, error)
+	HardDeleteConnection(ctx context.Context, connectionID uuid.UUID) error
+	CreateOrGetActiveMetaDeletion(ctx context.Context, req *models.MetaDataDeletionRequest) (*models.MetaDataDeletionRequest, error)
+	UpdateMetaDeletionRequest(ctx context.Context, req *models.MetaDataDeletionRequest) error
+	MetaDeletionRequestByCode(ctx context.Context, confirmationCode string) (*models.MetaDataDeletionRequest, error)
+	MetaDeletionRequestsByHash(ctx context.Context, hash string) ([]models.MetaDataDeletionRequest, error)
+	ListDueMetaDeletionRequests(ctx context.Context, now time.Time, limit, maxAttempts int) ([]models.MetaDataDeletionRequest, error)
+	ClaimDueMetaDeletionRequest(ctx context.Context, id uuid.UUID, now time.Time, maxAttempts int) (*models.MetaDataDeletionRequest, error)
 }
 
 type Service struct {
@@ -74,6 +105,7 @@ type Service struct {
 	metaVerifyToken            string
 	metaDefaultBusinessID      string
 	publicBaseURL              string
+	publicWebURL               string
 	mediaStore                 media.Store
 	encryptor                  crypto.Encryptor
 	logger                     *slog.Logger
@@ -112,6 +144,101 @@ func (s *Service) SetDeliveryUsageHook(hook DeliveryUsageHook) { s.deliveryUsage
 
 func (s *Service) SetInboundHook(hook InboundHook) {
 	s.inboundHook = hook
+}
+
+// StartInboundRecovery repeatedly claims persisted provider inbox work that
+// has not reached downstream conversation processing. It provides crash
+// recovery without making webhook acknowledgement depend on AI execution.
+func (s *Service) StartInboundRecovery(ctx context.Context, interval time.Duration) {
+	if s == nil || s.inboundHook == nil || interval <= 0 {
+		return
+	}
+	repo, ok := s.repository.(inboundWorkRepository)
+	if !ok {
+		return
+	}
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		workerID := "inbound-" + uuid.NewString()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				works, err := repo.ClaimInboundWork(ctx, workerID, 25, 2*time.Minute)
+				if err != nil {
+					continue
+				}
+				for _, work := range works {
+					var payload struct {
+						ConnectionID      string `json:"connection_id"`
+						BusinessID        string `json:"business_id"`
+						ProviderMessageID string `json:"provider_message_id"`
+						ProviderMediaID   string `json:"provider_media_id"`
+						Provider          string `json:"provider"`
+						From              string `json:"from"`
+						To                string `json:"to"`
+						Text              string `json:"text"`
+						MediaType         string `json:"media_type"`
+						MediaURL          string `json:"media_url"`
+						MIMEType          string `json:"mime_type"`
+						Filename          string `json:"filename"`
+						Caption           string `json:"caption"`
+					}
+					if err := json.Unmarshal(work.Payload, &payload); err != nil {
+						_ = repo.RetryInboundWork(ctx, work.ID, workerID, err.Error(), time.Minute)
+						continue
+					}
+					businessID, err := uuid.Parse(payload.BusinessID)
+					if err != nil {
+						businessID = work.BusinessID
+					}
+					connectionID, err := uuid.Parse(payload.ConnectionID)
+					if err != nil {
+						connectionID = work.ConnectionID
+					}
+					message := &NormalizedInboundMessage{
+						ConnectionID:      connectionID,
+						BusinessID:        businessID,
+						ProviderMessageID: payload.ProviderMessageID,
+						ProviderMediaID:   payload.ProviderMediaID,
+						From:              payload.From,
+						To:                payload.To,
+						Text:              payload.Text,
+						MediaType:         payload.MediaType,
+						MediaURL:          payload.MediaURL,
+						MIMEType:          payload.MIMEType,
+						Filename:          payload.Filename,
+						Caption:           payload.Caption,
+						Direction:         "inbound",
+						ReceivedAt:        time.Now().UTC(),
+					}
+					if err := s.inboundHook(ctx, message); err != nil {
+						if work.Attempts >= work.MaxAttempts {
+							_ = repo.RetryInboundWork(ctx, work.ID, workerID, err.Error(), time.Hour)
+						} else {
+							_ = repo.RetryInboundWork(ctx, work.ID, workerID, err.Error(), retryInboundBackoff(work.Attempts))
+						}
+						continue
+					}
+					if err := repo.CompleteInboundWork(ctx, work.ID, workerID); err == nil {
+						_ = s.repository.UpdateWebhookEventStatus(ctx, work.ConnectionID, work.ProviderMessageID, models.ChannelWebhookEventStatusProcessed)
+					}
+				}
+			}
+		}
+	}()
+}
+
+func retryInboundBackoff(attempt int) time.Duration {
+	if attempt < 1 {
+		attempt = 1
+	}
+	if attempt > 5 {
+		attempt = 5
+	}
+	return time.Duration(1<<attempt) * time.Second
 }
 
 // SetStatusHook installs the receipt listener used by rider pings.
@@ -287,6 +414,94 @@ func (s *Service) ConnectTwilio(ctx context.Context, req ConnectTwilioRequest) (
 	}, nil
 }
 
+// ResolveInboundMedia downloads provider media asynchronously, validates its
+// MIME and size, and permanently stores it through the existing media store.
+// It returns the stable storage URL and actual MIME type for the assistant.
+func (s *Service) ResolveInboundMedia(ctx context.Context, connectionID uuid.UUID, providerMediaID, mediaKind, mediaURL, declaredMIME string) (string, string, error) {
+	if s.mediaStore == nil {
+		return "", "", fmt.Errorf("media storage is not configured")
+	}
+	connection, err := s.repository.ByID(ctx, connectionID)
+	if err != nil || connection == nil {
+		return "", "", fmt.Errorf("load media connection")
+	}
+	var data []byte
+	var mime = strings.TrimSpace(declaredMIME)
+	if connection.Provider == ProviderMetaCloud {
+		token := s.metaAccessToken(ctx, connection)
+		if token == "" {
+			return "", "", fmt.Errorf("Meta media credentials are not configured")
+		}
+		info, err := s.metaClient.MediaInfo(ctx, providerMediaID, token)
+		if err != nil || info == nil {
+			return "", "", fmt.Errorf("resolve Meta media: %w", err)
+		}
+		data, mime, err = s.metaClient.DownloadMedia(ctx, info.URL, token)
+		if err != nil {
+			return "", "", err
+		}
+		if strings.TrimSpace(mime) == "" {
+			mime = strings.TrimSpace(info.MimeType)
+		}
+	} else if connection.Provider == ProviderTwilio || connection.Provider == ProviderBizUpManaged {
+		accountSID := connection.BusinessAccountID
+		authToken := ""
+		if connection.Provider == ProviderBizUpManaged {
+			authToken = s.managedTwilioAuthToken
+		} else {
+			cred, err := s.repository.GetCredential(ctx, connection.ID, models.ChannelCredentialTypeAPIKey)
+			if err != nil || cred == nil {
+				return "", "", fmt.Errorf("Twilio media credentials are not configured")
+			}
+			authToken, err = s.decryptCredential(cred.ValueEncrypted)
+			if err != nil {
+				return "", "", fmt.Errorf("decrypt Twilio media credentials")
+			}
+		}
+		data, mime, err = s.twilioClient.DownloadMedia(ctx, accountSID, authToken, mediaURL)
+		if err != nil {
+			return "", "", err
+		}
+	} else {
+		return "", "", fmt.Errorf("unsupported media provider")
+	}
+	if len(data) == 0 {
+		return "", "", fmt.Errorf("media download is empty")
+	}
+	if len(data) > 25<<20 {
+		return "", "", fmt.Errorf("media exceeds 25 MB limit")
+	}
+	canonical := canonicalMediaKind(mime)
+	if canonical == "" {
+		canonical = canonicalMediaKind(mediaKind)
+	}
+	if canonical == "video" || canonical == "document" || canonical == "sticker" {
+		kind := media.Document
+		if canonical == "video" {
+			kind = media.Video
+		} else if canonical == "sticker" {
+			kind = media.Sticker
+		}
+		publicURL, err := s.mediaStore.Upload(ctx, connection.BusinessID, kind, data, mime, mediaExtension(mime))
+		if err != nil {
+			return "", "", err
+		}
+		return publicURL, mime, nil
+	}
+	if canonical != "audio" && canonical != "image" {
+		return "", "", fmt.Errorf("unsupported media type %q", canonical)
+	}
+	kind := media.Image
+	if canonical == "audio" {
+		kind = media.Audio
+	}
+	publicURL, err := s.mediaStore.Upload(ctx, connection.BusinessID, kind, data, mime, mediaExtension(mime))
+	if err != nil {
+		return "", "", err
+	}
+	return publicURL, mime, nil
+}
+
 // GetTwilioStatus returns the current business Twilio WhatsApp connection status.
 func (s *Service) GetTwilioStatus(ctx context.Context, businessID uuid.UUID) (*TwilioStatusResponse, error) {
 	if businessID == uuid.Nil {
@@ -356,7 +571,7 @@ func (s *Service) DisconnectTwilio(ctx context.Context, businessID uuid.UUID) er
 		return nil
 	}
 
-	return s.repository.DeleteConnection(ctx, conn.ID)
+	return s.repository.HardDeleteConnection(ctx, conn.ID)
 }
 
 func extractBusinessRef(text string) (uuid.UUID, bool) {
@@ -552,6 +767,34 @@ func (s *Service) SendMessage(ctx context.Context, req SendMessageRequest) (*mod
 	return delivery, nil
 }
 
+// canonicalMediaKind maps MIME types and provider labels into canonical message
+// kinds. Unknown types remain unsupported instead of being mislabelled.
+func canonicalMediaKind(value string) string {
+	mime := strings.ToLower(strings.TrimSpace(strings.Split(value, ";")[0]))
+	switch {
+	case strings.HasPrefix(mime, "image/"):
+		if strings.Contains(mime, "sticker") {
+			return "sticker"
+		}
+		return "image"
+	case strings.HasPrefix(mime, "audio/"), strings.HasPrefix(mime, "voice/"):
+		return "audio"
+	case strings.HasPrefix(mime, "video/"):
+		return "video"
+	case mime == "application/pdf",
+		strings.HasPrefix(mime, "application/msword"),
+		strings.HasPrefix(mime, "application/vnd."),
+		strings.HasPrefix(mime, "text/"):
+		return "document"
+	default:
+		switch strings.ToLower(strings.TrimSpace(value)) {
+		case "image", "audio", "video", "document", "sticker":
+			return strings.ToLower(strings.TrimSpace(value))
+		}
+		return ""
+	}
+}
+
 // ProcessTwilioWebhook verifies and processes an incoming Twilio WhatsApp message.
 func (s *Service) ProcessTwilioWebhook(
 	ctx context.Context,
@@ -592,24 +835,30 @@ func (s *Service) ProcessTwilioWebhook(
 		return nil, apperrors.NotFound(fmt.Errorf("connection not found"))
 	}
 
-	// Validate Twilio signature
-	if signature != "" {
-		secret := ""
-		if connection.Provider == ProviderBizUpManaged {
-			secret = s.managedTwilioAuthToken
-		} else {
-			cred, err := s.repository.GetCredential(ctx, connection.ID, models.ChannelCredentialTypeAPIKey)
-			if err == nil && cred != nil {
-				if dec, decErr := s.decryptCredential(cred.ValueEncrypted); decErr == nil {
-					secret = dec
-				}
-			}
+	// Twilio webhooks always fail closed. Missing signatures or unconfigured
+	// credentials must never be accepted.
+	secret := ""
+	if connection.Provider == ProviderBizUpManaged {
+		secret = strings.TrimSpace(s.managedTwilioAuthToken)
+	} else {
+		cred, err := s.repository.GetCredential(ctx, connection.ID, models.ChannelCredentialTypeAPIKey)
+		if err != nil {
+			return nil, apperrors.Unavailable(fmt.Errorf("load Twilio webhook credentials: %w", err))
 		}
-		if secret != "" {
-			if !twilio.ValidateSignature(fullURL, formData, signature, secret) {
-				return nil, apperrors.Invalid(fmt.Errorf("invalid twilio webhook signature"))
-			}
+		if cred == nil {
+			return nil, apperrors.Forbidden(fmt.Errorf("Twilio webhook secret is not configured"))
 		}
+		dec, decErr := s.decryptCredential(cred.ValueEncrypted)
+		if decErr != nil {
+			return nil, apperrors.Forbidden(fmt.Errorf("Twilio webhook secret could not be decrypted"))
+		}
+		secret = strings.TrimSpace(dec)
+	}
+	if secret == "" {
+		return nil, apperrors.Forbidden(fmt.Errorf("Twilio webhook secret is not configured"))
+	}
+	if strings.TrimSpace(signature) == "" || !twilio.ValidateSignature(fullURL, formData, signature, secret) {
+		return nil, apperrors.Invalid(fmt.Errorf("invalid twilio webhook signature"))
 	}
 
 	providerMessageID := formData["MessageSid"]
@@ -633,11 +882,8 @@ func (s *Service) ProcessTwilioWebhook(
 		ProviderEventType: "incoming_message",
 		ProviderMessageID: providerMessageID,
 		SignatureValid:    true,
-		Status:            models.ChannelWebhookEventStatusProcessed,
+		Status:            models.ChannelWebhookEventStatusQueued,
 		RawPayload:        models.JSONB(rawPayload),
-	}
-	if err := s.repository.CreateWebhookEvent(ctx, event); err != nil {
-		return nil, fmt.Errorf("record webhook event: %w", err)
 	}
 
 	fromNum := twilio.CleanWhatsAppNumber(formData["From"])
@@ -645,6 +891,7 @@ func (s *Service) ProcessTwilioWebhook(
 	text := formData["Body"]
 	mediaURL := formData["MediaUrl0"]
 	mediaType := formData["MediaContentType0"]
+	canonicalMediaType := canonicalMediaKind(mediaType)
 
 	delivery := &models.ChannelMessageDelivery{
 		ConnectionID:      connection.ID,
@@ -653,11 +900,30 @@ func (s *Service) ProcessTwilioWebhook(
 		Recipient:         toNum,
 		Text:              text,
 		MediaURL:          mediaURL,
-		MediaType:         mediaType,
+		MediaType:         canonicalMediaType,
 		ProviderMessageID: providerMessageID,
 		Status:            models.ChannelMessageDeliveryStatusDelivered,
 	}
-	_ = s.repository.CreateDelivery(ctx, delivery)
+	workPayload, _ := json.Marshal(map[string]any{
+		"connection_id":       connection.ID.String(),
+		"business_id":         connection.BusinessID.String(),
+		"provider_message_id": providerMessageID,
+		"provider":            string(connection.Provider),
+		"from":                fromNum,
+		"to":                  toNum,
+		"text":                text,
+		"media_type":          canonicalMediaType,
+		"media_url":           mediaURL,
+		"mime_type":           mediaType,
+		"received_at":         s.now().UTC(),
+	})
+	inserted, err := s.repository.PersistInboundRecords(ctx, event, delivery, models.JSONB(workPayload))
+	if err != nil {
+		return nil, fmt.Errorf("persist inbound webhook: %w", err)
+	}
+	if !inserted {
+		return nil, nil
+	}
 
 	inboundMsg := &NormalizedInboundMessage{
 		ConnectionID:      connection.ID,
@@ -666,15 +932,26 @@ func (s *Service) ProcessTwilioWebhook(
 		From:              fromNum,
 		To:                toNum,
 		Text:              text,
-		MediaType:         mediaType,
+		ProviderMediaID:   mediaURL,
+		MediaType:         canonicalMediaType,
 		MediaURL:          mediaURL,
+		MIMEType:          mediaType,
 		Direction:         "inbound",
 		ReceivedAt:        s.now().UTC(),
 		RawPayload:        rawPayload,
 	}
 
 	if s.inboundHook != nil {
-		_ = s.inboundHook(ctx, inboundMsg)
+		if err := s.inboundHook(ctx, inboundMsg); err != nil {
+			_ = s.repository.UpdateWebhookEventStatus(ctx, connection.ID, providerMessageID, models.ChannelWebhookEventStatusFailed)
+			return nil, fmt.Errorf("process inbound webhook: %w", err)
+		}
+	}
+	if completer, ok := s.repository.(inboundWorkCompleter); ok {
+		_ = completer.CompleteInboundWorkByProvider(ctx, connection.ID, providerMessageID)
+	}
+	if err := s.repository.UpdateWebhookEventStatus(ctx, connection.ID, providerMessageID, models.ChannelWebhookEventStatusProcessed); err != nil {
+		return nil, fmt.Errorf("mark inbound webhook processed: %w", err)
 	}
 
 	return inboundMsg, nil
@@ -703,7 +980,7 @@ func (s *Service) DeleteConnection(ctx context.Context, businessID, connectionID
 	if connection.BusinessID != businessID {
 		return apperrors.Forbidden(fmt.Errorf("connection does not belong to this business"))
 	}
-	return s.repository.DeleteConnection(ctx, connectionID)
+	return s.repository.HardDeleteConnection(ctx, connectionID)
 }
 
 // --- GORM Repository Implementation ---
@@ -841,6 +1118,163 @@ func (r *GormRepository) CreateWebhookEvent(ctx context.Context, event *models.C
 	return nil
 }
 
+func (r *GormRepository) PersistInboundRecords(ctx context.Context, event *models.ChannelWebhookEvent, delivery *models.ChannelMessageDelivery, workPayload models.JSONB) (bool, error) {
+	inserted := false
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if event.ID == uuid.Nil {
+			event.ID = uuid.New()
+		}
+		result := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(event)
+		if result.Error != nil {
+			return fmt.Errorf("create inbound webhook event: %w", result.Error)
+		}
+		if result.RowsAffected == 0 {
+			return nil
+		}
+		inserted = true
+		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(delivery).Error; err != nil {
+			return fmt.Errorf("create inbound delivery: %w", err)
+		}
+		if len(workPayload) == 0 {
+			workPayload = models.JSONB(`{}`)
+		}
+		work := map[string]any{
+			"id":                  uuid.New(),
+			"webhook_event_id":    event.ID,
+			"connection_id":       event.ConnectionID,
+			"business_id":         delivery.BusinessID,
+			"provider_message_id": event.ProviderMessageID,
+			"status":              "pending",
+			"payload":             workPayload,
+			"attempts":            0,
+			"max_attempts":        10,
+			"next_attempt_at":     time.Now().UTC(),
+			"locked_by":           "",
+			"created_at":          time.Now().UTC(),
+			"updated_at":          time.Now().UTC(),
+		}
+		if err := tx.Table("inbound_work_items").Create(&work).Error; err != nil {
+			return fmt.Errorf("create inbound work item: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return inserted, nil
+}
+
+func (r *GormRepository) UpdateWebhookEventStatus(ctx context.Context, connectionID uuid.UUID, providerMessageID string, status models.ChannelWebhookEventStatus) error {
+	result := r.db.WithContext(ctx).Model(&models.ChannelWebhookEvent{}).
+		Where("connection_id = ? AND provider_message_id = ?", connectionID, providerMessageID).
+		Updates(map[string]any{"status": status, "updated_at": time.Now().UTC()})
+	if result.Error != nil {
+		return fmt.Errorf("update webhook event status: %w", result.Error)
+	}
+	return nil
+}
+
+func (r *GormRepository) ClaimInboundWork(ctx context.Context, workerID string, limit int, lease time.Duration) ([]InboundWork, error) {
+	if limit <= 0 {
+		limit = 25
+	}
+	now := time.Now().UTC()
+	leaseUntil := now.Add(lease)
+	var works []InboundWork
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var rows []struct {
+			ID                uuid.UUID    `gorm:"column:id"`
+			ConnectionID      uuid.UUID    `gorm:"column:connection_id"`
+			BusinessID        uuid.UUID    `gorm:"column:business_id"`
+			ProviderMessageID string       `gorm:"column:provider_message_id"`
+			Payload           models.JSONB `gorm:"column:payload"`
+			Attempts          int          `gorm:"column:attempts"`
+			MaxAttempts       int          `gorm:"column:max_attempts"`
+		}
+		if err := tx.Raw(
+			`WITH candidates AS (
+			   SELECT id FROM inbound_work_items
+			    WHERE (status IN ('pending','retry_wait') AND next_attempt_at <= ?)
+			       OR (status = 'processing' AND (lease_expires_at IS NULL OR lease_expires_at < ?))
+			    ORDER BY created_at ASC
+			    FOR UPDATE SKIP LOCKED
+			    LIMIT ?
+			 )
+			 UPDATE inbound_work_items w
+			    SET status='processing', attempts=attempts+1, locked_by=?,
+			        lease_expires_at=?, updated_at=?
+			   FROM candidates c
+			  WHERE w.id=c.id
+			RETURNING w.id, w.connection_id, w.business_id, w.provider_message_id,
+			          w.payload, w.attempts, w.max_attempts`,
+			now, now, limit, workerID, leaseUntil, now,
+		).Scan(&rows).Error; err != nil {
+			return err
+		}
+		for _, row := range rows {
+			works = append(works, InboundWork{
+				ID: row.ID, ConnectionID: row.ConnectionID, BusinessID: row.BusinessID,
+				ProviderMessageID: row.ProviderMessageID, Payload: row.Payload,
+				Attempts: row.Attempts, MaxAttempts: row.MaxAttempts,
+			})
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("claim inbound work: %w", err)
+	}
+	return works, nil
+}
+
+func (r *GormRepository) CompleteInboundWork(ctx context.Context, workID uuid.UUID, workerID string) error {
+	now := time.Now().UTC()
+	result := r.db.WithContext(ctx).Exec(
+		`UPDATE inbound_work_items
+		    SET status='completed', locked_by='', lease_expires_at=NULL,
+		        processed_at=?, last_error='', updated_at=?
+		  WHERE id=? AND locked_by=? AND status='processing'`,
+		now, now, workID, workerID,
+	)
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected == 0 {
+		return fmt.Errorf("inbound work lease was lost")
+	}
+	return nil
+}
+
+func (r *GormRepository) RetryInboundWork(ctx context.Context, workID uuid.UUID, workerID, errMsg string, retryAfter time.Duration) error {
+	now := time.Now().UTC()
+	next := now.Add(retryAfter)
+	result := r.db.WithContext(ctx).Exec(
+		`UPDATE inbound_work_items
+		    SET status=CASE WHEN attempts >= max_attempts THEN 'failed' ELSE 'retry_wait' END,
+		        next_attempt_at=?, locked_by='', lease_expires_at=NULL,
+		        last_error=?, updated_at=?
+		  WHERE id=? AND locked_by=? AND status='processing'`,
+		next, errMsg, now, workID, workerID,
+	)
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected == 0 {
+		return fmt.Errorf("inbound work lease was lost")
+	}
+	return nil
+}
+
+func (r *GormRepository) CompleteInboundWorkByProvider(ctx context.Context, connectionID uuid.UUID, providerMessageID string) error {
+	now := time.Now().UTC()
+	return r.db.WithContext(ctx).Exec(
+		`UPDATE inbound_work_items
+		    SET status='completed', locked_by='', lease_expires_at=NULL,
+		        processed_at=?, last_error='', updated_at=?
+		  WHERE connection_id=? AND provider_message_id=?`,
+		now, now, connectionID, providerMessageID,
+	).Error
+}
+
 func (r *GormRepository) CreateDelivery(ctx context.Context, delivery *models.ChannelMessageDelivery) error {
 	if err := r.db.WithContext(ctx).Create(delivery).Error; err != nil {
 		return fmt.Errorf("create delivery: %w", err)
@@ -916,4 +1350,143 @@ func (r *GormRepository) FirstBusinessID(ctx context.Context) (uuid.UUID, error)
 		return uuid.Nil, fmt.Errorf("load first business: %w", err)
 	}
 	return business.ID, nil
+}
+
+func (r *GormRepository) MetaUserCredentials(ctx context.Context) ([]models.ChannelCredential, error) {
+	var credentials []models.ChannelCredential
+	if err := r.db.WithContext(ctx).Where("credential_type = ?", string(models.ChannelCredentialTypeMetaUserID)).Find(&credentials).Error; err != nil {
+		return nil, fmt.Errorf("load meta user credentials: %w", err)
+	}
+	return credentials, nil
+}
+
+func (r *GormRepository) HardDeleteConnection(ctx context.Context, connectionID uuid.UUID) error {
+	result := r.db.WithContext(ctx).Unscoped().Delete(&models.ChannelConnection{}, "id = ?", connectionID)
+	if result.Error != nil {
+		return fmt.Errorf("hard delete connection: %w", result.Error)
+	}
+	if result.RowsAffected == 0 {
+		return apperrors.NotFound(fmt.Errorf("connection not found"))
+	}
+	return nil
+}
+
+func (r *GormRepository) CreateOrGetActiveMetaDeletion(ctx context.Context, req *models.MetaDataDeletionRequest) (*models.MetaDataDeletionRequest, error) {
+	var existing models.MetaDataDeletionRequest
+	foundExisting := false
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Exec("SELECT pg_advisory_xact_lock(hashtext(?))", "meta_deletion:"+req.ProviderUserHash).Error; err != nil {
+			return err
+		}
+		err := tx.Where("provider_user_hash = ? AND status IN ?", req.ProviderUserHash, []string{"received", "processing"}).
+			Order("created_at DESC").First(&existing).Error
+		if err == nil {
+			foundExisting = true
+			return nil
+		}
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+		return tx.Create(req).Error
+	})
+	if err != nil {
+		return nil, fmt.Errorf("create or reuse meta deletion request: %w", err)
+	}
+	if foundExisting {
+		return &existing, nil
+	}
+	return nil, nil
+}
+
+func (r *GormRepository) UpdateMetaDeletionRequest(ctx context.Context, req *models.MetaDataDeletionRequest) error {
+	if err := r.db.WithContext(ctx).Save(req).Error; err != nil {
+		return fmt.Errorf("update meta deletion request: %w", err)
+	}
+	return nil
+}
+
+func (r *GormRepository) MetaDeletionRequestByCode(ctx context.Context, confirmationCode string) (*models.MetaDataDeletionRequest, error) {
+	var req models.MetaDataDeletionRequest
+	err := r.db.WithContext(ctx).First(&req, "confirmation_code = ?", confirmationCode).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("load meta deletion request: %w", err)
+	}
+	return &req, nil
+}
+
+func (r *GormRepository) MetaDeletionRequestsByHash(ctx context.Context, hash string) ([]models.MetaDataDeletionRequest, error) {
+	var requests []models.MetaDataDeletionRequest
+	if err := r.db.WithContext(ctx).
+		Where("provider_user_hash = ?", hash).
+		Order("created_at DESC").Limit(20).Find(&requests).Error; err != nil {
+		return nil, fmt.Errorf("load meta deletion requests by hash: %w", err)
+	}
+	return requests, nil
+}
+
+func (r *GormRepository) ListDueMetaDeletionRequests(ctx context.Context, now time.Time, limit, maxAttempts int) ([]models.MetaDataDeletionRequest, error) {
+	if limit <= 0 || limit > 50 {
+		limit = 10
+	}
+	staleBefore := now.Add(-15 * time.Minute)
+	var requests []models.MetaDataDeletionRequest
+	err := r.db.WithContext(ctx).
+		Where(
+			"status = ? OR (status = ? AND attempts < ? AND (next_attempt_at IS NULL OR next_attempt_at <= ?)) "+
+				"OR (status = ? AND updated_at < ?)",
+			metaDeletionStatusReceived, metaDeletionStatusFailed, maxAttempts, now,
+			metaDeletionStatusProcessing, staleBefore,
+		).
+		Order("created_at ASC").Limit(limit).Find(&requests).Error
+	if err != nil {
+		return nil, fmt.Errorf("list due meta deletion requests: %w", err)
+	}
+	return requests, nil
+}
+
+func (r *GormRepository) ClaimDueMetaDeletionRequest(ctx context.Context, id uuid.UUID, now time.Time, maxAttempts int) (*models.MetaDataDeletionRequest, error) {
+	var claimed models.MetaDataDeletionRequest
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var req models.MetaDataDeletionRequest
+		err := tx.Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).
+			First(&req, "id = ?", id).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		staleBefore := now.Add(-15 * time.Minute)
+		eligible := req.Status == metaDeletionStatusReceived ||
+			(req.Status == metaDeletionStatusFailed && req.Attempts < maxAttempts &&
+				(req.NextAttemptAt == nil || !now.Before(*req.NextAttemptAt))) ||
+			(req.Status == metaDeletionStatusProcessing && req.UpdatedAt.Before(staleBefore))
+		if !eligible {
+			return nil
+		}
+		attempts := req.Attempts + 1
+		if err := tx.Model(&models.MetaDataDeletionRequest{}).Where("id = ?", req.ID).
+			Updates(map[string]any{
+				"status": metaDeletionStatusProcessing, "attempts": attempts,
+				"updated_at": now, "last_error": "",
+			}).Error; err != nil {
+			return err
+		}
+		req.Status = metaDeletionStatusProcessing
+		req.Attempts = attempts
+		req.UpdatedAt = now
+		req.LastError = ""
+		claimed = req
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("claim meta deletion request: %w", err)
+	}
+	if claimed.ID == uuid.Nil {
+		return nil, nil
+	}
+	return &claimed, nil
 }

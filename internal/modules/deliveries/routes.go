@@ -20,6 +20,9 @@ func RegisterRoutes(router fiber.Router, h *Handler) {
 	g.Delete("/riders/:riderID/access-link", h.RevokeRiderAccess)
 	g.Post("/riders/:riderID/photo", h.UploadRiderPhoto)
 	g.Post("/riders/:riderID/invite", h.SendRiderInvite)
+	// Accept by hand: the owner verifies the rider directly, with no
+	// WhatsApp message. For stores with no WhatsApp number connected yet.
+	g.Post("/riders/:riderID/accept", h.AcceptRiderManually)
 	// The only rider-deletion route: it releases active deliveries first and
 	// keeps completed history intact.
 	g.Delete("/riders/:riderID", h.DeleteRider)

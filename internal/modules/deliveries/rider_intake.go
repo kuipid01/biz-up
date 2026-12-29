@@ -80,6 +80,29 @@ func (s *Service) SendRiderInvite(ctx context.Context, businessID, riderID uuid.
 	return nil, apperrors.NotFound(fmt.Errorf("rider not found"))
 }
 
+// AcceptRiderManually verifies one rider by hand. The store owner uses it
+// when the rider agreed in person and no WhatsApp invite can be sent yet
+// (for example before a WhatsApp number is connected). It sends no message.
+// A rider who already tapped the invite is returned unchanged.
+func (s *Service) AcceptRiderManually(ctx context.Context, businessID, riderID uuid.UUID) (*RiderView, error) {
+	if _, err := s.repo.riderRow(ctx, businessID, riderID); err != nil {
+		return nil, apperrors.NotFound(fmt.Errorf("rider not found"))
+	}
+	if _, err := s.repo.markRiderVerifiedByID(ctx, businessID, riderID, time.Now().UTC()); err != nil {
+		return nil, err
+	}
+	list, err := s.repo.Riders(ctx, businessID)
+	if err != nil {
+		return nil, err
+	}
+	for i := range list {
+		if list[i].ID == riderID {
+			return &list[i], nil
+		}
+	}
+	return nil, apperrors.NotFound(fmt.Errorf("rider not found"))
+}
+
 // HandleRiderInbound handles a WhatsApp message that comes from a registered
 // rider. It returns handled=false when the number is not a rider for this
 // store, so the customer chat keeps working unchanged.

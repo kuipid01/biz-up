@@ -27,6 +27,16 @@ type assistantStoreAdapter struct {
 	svc *Service
 }
 
+func (a *assistantStoreAdapter) WithConversationLock(ctx context.Context, businessID, conversationID uuid.UUID, fn func() error) error {
+	locker, ok := a.svc.repo.(interface {
+		WithConversationLock(context.Context, uuid.UUID, uuid.UUID, func() error) error
+	})
+	if !ok {
+		return fn()
+	}
+	return locker.WithConversationLock(ctx, businessID, conversationID, fn)
+}
+
 func (a *assistantStoreAdapter) GetConversation(ctx context.Context, businessID, conversationID uuid.UUID) (*assistant.ConversationInfo, error) {
 	conv, err := a.svc.repo.GetConversationByID(ctx, businessID, conversationID)
 	if err != nil {
@@ -47,6 +57,9 @@ func (a *assistantStoreAdapter) GetConversation(ctx context.Context, businessID,
 		ChannelConnectionID: conv.ChannelConnectionID,
 		LastMessageAt:       conv.LastMessageAt,
 	}
+	// Rolling summary (Layer 2) is loaded from the database. It is context,
+	// never authoritative business state.
+	_ = json.Unmarshal(conv.ConversationSummary, &info.Summary)
 	if conv.Customer != nil {
 		// Only a real person's name is shown to the model. A phone-as-name
 		// placeholder (or the WhatsApp test placeholder) reads as "no name
@@ -210,6 +223,19 @@ func (a *assistantStoreAdapter) ConfirmPaidOrder(ctx context.Context, businessID
 }
 
 func (a *assistantStoreAdapter) SendAssistantReply(ctx context.Context, req assistant.ReplyRequest) (*assistant.ReplyResult, error) {
+	if assistant.ConversationLockHeld(ctx) {
+		return a.sendAssistantReplyLocked(ctx, req)
+	}
+	var result *assistant.ReplyResult
+	err := a.WithConversationLock(ctx, req.BusinessID, req.ConversationID, func() error {
+		var sendErr error
+		result, sendErr = a.sendAssistantReplyLocked(ctx, req)
+		return sendErr
+	})
+	return result, err
+}
+
+func (a *assistantStoreAdapter) sendAssistantReplyLocked(ctx context.Context, req assistant.ReplyRequest) (*assistant.ReplyResult, error) {
 	conv, err := a.svc.repo.GetConversationByID(ctx, req.BusinessID, req.ConversationID)
 	if err != nil {
 		return nil, err
@@ -217,6 +243,18 @@ func (a *assistantStoreAdapter) SendAssistantReply(ctx context.Context, req assi
 	if conv == nil {
 		return nil, fmt.Errorf("conversation not found")
 	}
+	// Human ownership is checked at the send boundary, not only when the job
+	// begins. This prevents Gemini output generated before takeover from being
+	// delivered after the merchant takes control.
+	if conv.Status != ConversationStatusAssistant {
+		return &assistant.ReplyResult{}, nil
+	}
+	// A durable turn worker must still own the conversation lease with the
+	// expected fencing token before it may persist a reply.
+	if err := a.validateTurnLease(ctx, conv); err != nil {
+		return nil, err
+	}
+	turnMode := assistant.TurnLeaseFromContext(ctx) != nil
 
 	// Idempotency guard: if this inbound message was already answered, return
 	// the existing record instead of sending a duplicate WhatsApp reply.
@@ -225,7 +263,7 @@ func (a *assistantStoreAdapter) SendAssistantReply(ctx context.Context, req assi
 	// than treating the first, failed attempt as done.
 	if strings.TrimSpace(req.ClientID) != "" {
 		if existing, err := a.svc.repo.FindMessageByClientID(ctx, conv.ID, req.ClientID); err == nil && existing != nil {
-			if strings.EqualFold(strings.TrimSpace(existing.Status), "failed") {
+			if strings.EqualFold(strings.TrimSpace(existing.Status), "failed") && !turnMode {
 				return a.resendAssistantReply(ctx, conv, existing)
 			}
 			return &assistant.ReplyResult{
@@ -239,7 +277,15 @@ func (a *assistantStoreAdapter) SendAssistantReply(ctx context.Context, req assi
 	if replyText == "" {
 		return nil, fmt.Errorf("assistant reply text is empty")
 	}
+	if turnMode {
+		return a.stageAssistantReply(ctx, conv, req, replyText)
+	}
 
+	useOutbox := a.hasOutbox()
+	initialStatus := "sent"
+	if useOutbox {
+		initialStatus = "pending"
+	}
 	msg := &ConversationMessage{
 		ConversationID: conv.ID,
 		BusinessID:     conv.BusinessID,
@@ -249,24 +295,38 @@ func (a *assistantStoreAdapter) SendAssistantReply(ctx context.Context, req assi
 		MessageType:    MessageTypeText,
 		Metadata:       models.JSONB(`{}`),
 		ClientID:       strings.TrimSpace(req.ClientID),
-		Status:         "sent",
+		Status:         initialStatus,
+	}
+	// Keep the template choice on the row. A retry after a provider failure
+	// must fall back to the same approved template, not lose it.
+	if strings.TrimSpace(req.TemplateName) != "" {
+		appendTemplateParams(msg, req.TemplateName, req.TemplateParams)
 	}
 	if err := a.svc.repo.CreateMessage(ctx, msg); err != nil {
 		return nil, fmt.Errorf("save assistant reply: %w", err)
 	}
 
-	// Dispatch the text reply over WhatsApp when the conversation is bound to a
-	// connected WhatsApp channel and customer phone. A provider failure marks
-	// the row failed (and returns the error) so the caller's retry re-sends
-	// the same row instead of stopping at the idempotency guard.
-	if err := a.sendWhatsAppText(ctx, conv, msg, replyText); err != nil {
-		msg.Status = "failed"
-		msg.Text = replyText
-		_ = a.updateMessage(ctx, msg)
-		return nil, fmt.Errorf("send whatsapp reply: %w", err)
-	}
-	if err := a.updateMessage(ctx, msg); err != nil {
-		return nil, fmt.Errorf("record whatsapp reply result: %w", err)
+	if useOutbox {
+		// Persist the reply for the outbound delivery pipeline. No WhatsApp
+		// call happens here, so the generated text survives provider outages
+		// and delivery retries never regenerate the AI response.
+		if err := a.createOutbound(ctx, conv, msg, replyText); err != nil {
+			return nil, fmt.Errorf("persist outbound reply: %w", err)
+		}
+	} else {
+		// Dispatch the text reply over WhatsApp when the conversation is bound to a
+		// connected WhatsApp channel and customer phone. A provider failure marks
+		// the row failed (and returns the error) so the caller's retry re-sends
+		// the same row instead of stopping at the idempotency guard.
+		if err := a.sendWhatsAppTextWithTemplate(ctx, conv, msg, replyText, req.TemplateName, req.TemplateParams); err != nil {
+			msg.Status = "failed"
+			msg.Text = replyText
+			_ = a.updateMessage(ctx, msg)
+			return nil, fmt.Errorf("send whatsapp reply: %w", err)
+		}
+		if err := a.updateMessage(ctx, msg); err != nil {
+			return nil, fmt.Errorf("record whatsapp reply result: %w", err)
+		}
 	}
 
 	// Persist recommended product cards in the inbox and deliver their links on
@@ -307,9 +367,8 @@ func (a *assistantStoreAdapter) SendAssistantReply(ctx context.Context, req assi
 		cardsSent++
 	}
 
-	// Keep the conversation status as "assistant" so the AI continues handling
-	// follow-up turns unless a merchant or handover changes it.
-	conv.Status = ConversationStatusAssistant
+	// AI replies preserve the existing ownership state. They must never reset
+	// needs_human, you, or closed conversations back to assistant.
 	conv.LastMessageText = messageSummary(msg)
 	conv.LastMessageAt = a.svc.now().UTC()
 	_ = a.svc.repo.UpdateConversation(ctx, conv)
@@ -329,13 +388,71 @@ func (a *assistantStoreAdapter) SendAssistantReply(ctx context.Context, req assi
 	}, nil
 }
 
+// stageAssistantReply records the reply in the turn collector without touching
+// the database. CompleteTurn persists the message and its outbound row in one
+// transaction with the turn completion and inbound status update.
+func (a *assistantStoreAdapter) stageAssistantReply(ctx context.Context, conv *Conversation, req assistant.ReplyRequest, replyText string) (*assistant.ReplyResult, error) {
+	outbound := a.hasOutbox()
+	meta := map[string]any{}
+	if name := strings.TrimSpace(req.TemplateName); name != "" {
+		meta["template_name"] = name
+		if len(req.TemplateParams) > 0 {
+			meta["template_params"] = req.TemplateParams
+		}
+	}
+	reply := assistant.TurnReplyMessage{
+		ClientID:    strings.TrimSpace(req.ClientID),
+		Text:        replyText,
+		MessageType: string(MessageTypeText),
+		Metadata:    meta,
+		Outbound:    outbound,
+	}
+	cards, err := a.stageProductCards(ctx, conv, req.ProductIDs, strings.TrimSpace(req.ClientID), outbound)
+	if err != nil {
+		return nil, err
+	}
+	if !assistant.StageTurnResult(ctx, assistant.TurnResult{Reply: &reply, Cards: cards}) {
+		return nil, fmt.Errorf("turn reply collector is not available")
+	}
+	return &assistant.ReplyResult{ProductCardsSent: len(cards)}, nil
+}
+
+func (a *assistantStoreAdapter) stageProductCards(ctx context.Context, conv *Conversation, productIDs []uuid.UUID, clientID string, outbound bool) ([]assistant.TurnReplyMessage, error) {
+	cards := make([]assistant.TurnReplyMessage, 0, len(productIDs))
+	for index, productID := range productIDs {
+		card, err := a.svc.repo.ProductCard(ctx, conv.BusinessID, productID)
+		if err != nil || card == nil {
+			continue
+		}
+		card["url"] = a.svc.productURL(conv.BusinessID, productID)
+		title, _ := card["title"].(string)
+		cardText := strings.TrimSpace(title)
+		if cardText == "" {
+			cardText = "Recommended product"
+		}
+		cardClientID := ""
+		if clientID != "" {
+			cardClientID = fmt.Sprintf("%s:card:%d", clientID, index)
+		}
+		cards = append(cards, assistant.TurnReplyMessage{
+			ClientID:    cardClientID,
+			Text:        cardText,
+			MessageType: string(MessageTypeProduct),
+			Metadata:    card,
+			Outbound:    outbound,
+		})
+	}
+	return cards, nil
+}
+
 // resendAssistantReply re-sends one already-saved assistant message whose
 // first provider attempt failed. The text is taken from the saved row, so
 // the retry can never change the words. On success the row keeps its id
 // and client id and gains the provider result; on failure it stays failed
 // for the next retry.
 func (a *assistantStoreAdapter) resendAssistantReply(ctx context.Context, conv *Conversation, msg *ConversationMessage) (*assistant.ReplyResult, error) {
-	if err := a.sendWhatsAppText(ctx, conv, msg, strings.TrimSpace(msg.Text)); err != nil {
+	templateName, templateParams := storedTemplate(msg)
+	if err := a.sendWhatsAppTextWithTemplate(ctx, conv, msg, strings.TrimSpace(msg.Text), templateName, templateParams); err != nil {
 		msg.Status = "failed"
 		_ = a.updateMessage(ctx, msg)
 		return nil, fmt.Errorf("resend whatsapp reply: %w", err)
@@ -361,6 +478,19 @@ func (a *assistantStoreAdapter) updateMessage(ctx context.Context, msg *Conversa
 }
 
 func (a *assistantStoreAdapter) HandoverToHuman(ctx context.Context, req assistant.HandoverRequest) (*assistant.ReplyResult, error) {
+	if assistant.ConversationLockHeld(ctx) {
+		return a.handoverToHumanLocked(ctx, req)
+	}
+	var result *assistant.ReplyResult
+	err := a.WithConversationLock(ctx, req.BusinessID, req.ConversationID, func() error {
+		var handoverErr error
+		result, handoverErr = a.handoverToHumanLocked(ctx, req)
+		return handoverErr
+	})
+	return result, err
+}
+
+func (a *assistantStoreAdapter) handoverToHumanLocked(ctx context.Context, req assistant.HandoverRequest) (*assistant.ReplyResult, error) {
 	conv, err := a.svc.repo.GetConversationByID(ctx, req.BusinessID, req.ConversationID)
 	if err != nil {
 		return nil, err
@@ -368,12 +498,23 @@ func (a *assistantStoreAdapter) HandoverToHuman(ctx context.Context, req assista
 	if conv == nil {
 		return nil, fmt.Errorf("conversation not found")
 	}
+	if err := a.validateTurnLease(ctx, conv); err != nil {
+		return nil, err
+	}
 
 	replyText := strings.TrimSpace(req.ReplyText)
 	if replyText == "" {
 		replyText = "Let me connect you with someone from our team. A human agent will reply shortly."
 	}
+	if assistant.TurnLeaseFromContext(ctx) != nil {
+		return a.stageHandover(ctx, req, replyText)
+	}
 
+	useOutbox := a.hasOutbox()
+	initialStatus := "sent"
+	if useOutbox {
+		initialStatus = "pending"
+	}
 	msg := &ConversationMessage{
 		ConversationID: conv.ID,
 		BusinessID:     conv.BusinessID,
@@ -383,12 +524,18 @@ func (a *assistantStoreAdapter) HandoverToHuman(ctx context.Context, req assista
 		MessageType:    MessageTypeText,
 		Metadata:       models.JSONB(`{}`),
 		ClientID:       strings.TrimSpace(req.ClientID),
-		Status:         "sent",
+		Status:         initialStatus,
 	}
 	if err := a.svc.repo.CreateMessage(ctx, msg); err != nil {
 		return nil, fmt.Errorf("save handover message: %w", err)
 	}
-	a.sendWhatsAppText(ctx, conv, msg, replyText)
+	if useOutbox {
+		if err := a.createOutbound(ctx, conv, msg, replyText); err != nil {
+			return nil, fmt.Errorf("persist outbound handover message: %w", err)
+		}
+	} else {
+		a.sendWhatsAppText(ctx, conv, msg, replyText)
+	}
 
 	conv.Status = ConversationStatusNeedsHuman
 	conv.HandoverReason = strings.TrimSpace(req.Reason)
@@ -411,7 +558,37 @@ func (a *assistantStoreAdapter) HandoverToHuman(ctx context.Context, req assista
 	}, nil
 }
 
+// stageHandover records the handover reply and status change for the atomic
+// turn commit instead of writing them separately.
+func (a *assistantStoreAdapter) stageHandover(ctx context.Context, req assistant.HandoverRequest, replyText string) (*assistant.ReplyResult, error) {
+	reply := assistant.TurnReplyMessage{
+		ClientID:    strings.TrimSpace(req.ClientID),
+		Text:        replyText,
+		MessageType: string(MessageTypeText),
+		Metadata:    map[string]any{},
+		Outbound:    a.hasOutbox(),
+	}
+	result := assistant.TurnResult{
+		Reply:          &reply,
+		Handover:       true,
+		HandoverReason: strings.TrimSpace(req.Reason),
+	}
+	if !assistant.StageTurnResult(ctx, result) {
+		return nil, fmt.Errorf("turn result collector is not available")
+	}
+	return &assistant.ReplyResult{}, nil
+}
+
 func (a *assistantStoreAdapter) sendWhatsAppText(ctx context.Context, conv *Conversation, msg *ConversationMessage, text string) error {
+	return a.sendWhatsAppTextWithTemplate(ctx, conv, msg, text, "", nil)
+}
+
+// sendWhatsAppTextWithTemplate sends free-form text. When Meta refuses it
+// because the 24 hour customer-service window is closed (error 131047) and
+// the caller named an approved template, it retries once with that template
+// so no customer message fails silently. Any other error keeps the old
+// behaviour: the row is marked failed and the caller can retry.
+func (a *assistantStoreAdapter) sendWhatsAppTextWithTemplate(ctx context.Context, conv *Conversation, msg *ConversationMessage, text, templateName string, templateParams []string) error {
 	if conv.Channel != "whatsapp" || a.svc.whatsappSender == nil || conv.ChannelConnectionID == nil {
 		return nil
 	}
@@ -422,11 +599,64 @@ func (a *assistantStoreAdapter) sendWhatsAppText(ctx context.Context, conv *Conv
 	if recipient == "" {
 		return nil
 	}
+
+	// Determine whether the 24-hour customer-service window is still open.
+	// When it is closed, Meta rejects free-form text, so prefer an approved
+	// template up front instead of failing first and retrying.
+	windowOpen := isWhatsAppWindowOpen(conv.LastMessageAt, a.svc.now().UTC())
+	trimmedTemplate := strings.TrimSpace(templateName)
+
+	// Window closed and an approved template is available: send the template
+	// directly. Free text would only be rejected by Meta.
+	if !windowOpen && trimmedTemplate != "" {
+		delivery, err := a.svc.whatsappSender.SendMessage(ctx, whatsapp.SendMessageRequest{
+			ConnectionID:    *conv.ChannelConnectionID,
+			Recipient:       recipient,
+			TemplateName:    trimmedTemplate,
+			TemplateParams:  templateParams,
+			MessageCategory: "utility",
+		})
+		if err != nil {
+			return err
+		}
+		if delivery != nil {
+			msg.ProviderMessageID = delivery.ProviderMessageID
+			msg.Status = string(delivery.Status)
+			appendTemplateNote(msg, trimmedTemplate)
+		}
+		return nil
+	}
+
+	// Window closed and no approved template: do not send ordinary free text.
+	// Record a clear failure so the caller can surface it and leave the
+	// conversation available for human intervention.
+	if !windowOpen && trimmedTemplate == "" {
+		return fmt.Errorf("whatsapp 24-hour window closed and no approved template configured")
+	}
+
+	// Window open (or unknown): send free-form text. If Meta still rejects
+	// it because the window is closed (131047) and a template was named,
+	// retry once with that template.
 	delivery, err := a.svc.whatsappSender.SendMessage(ctx, whatsapp.SendMessageRequest{
 		ConnectionID: *conv.ChannelConnectionID,
 		Recipient:    recipient,
 		Text:         text,
 	})
+	if err != nil && trimmedTemplate != "" && isWhatsAppWindowClosedError(err) {
+		delivery, err = a.svc.whatsappSender.SendMessage(ctx, whatsapp.SendMessageRequest{
+			ConnectionID:    *conv.ChannelConnectionID,
+			Recipient:       recipient,
+			TemplateName:    trimmedTemplate,
+			TemplateParams:  templateParams,
+			MessageCategory: "utility",
+		})
+		if err == nil && delivery != nil {
+			msg.ProviderMessageID = delivery.ProviderMessageID
+			msg.Status = string(delivery.Status)
+			appendTemplateNote(msg, trimmedTemplate)
+			return nil
+		}
+	}
 	if err != nil {
 		return err
 	}
@@ -435,4 +665,49 @@ func (a *assistantStoreAdapter) sendWhatsAppText(ctx context.Context, conv *Conv
 		msg.Status = string(delivery.Status)
 	}
 	return nil
+}
+
+// appendTemplateNote records, inside the saved message metadata, that Meta
+// delivered this text as an approved template. The merchant inbox shows the
+// full saved text; WhatsApp shows the template wording.
+// appendTemplateParams stores the template name and params on the row.
+func appendTemplateParams(msg *ConversationMessage, templateName string, params []string) {
+	if msg == nil {
+		return
+	}
+	meta := map[string]any{}
+	_ = json.Unmarshal(msg.Metadata, &meta)
+	meta["template_name"] = strings.TrimSpace(templateName)
+	if len(params) > 0 {
+		meta["template_params"] = params
+	}
+	if raw, err := json.Marshal(meta); err == nil {
+		msg.Metadata = models.JSONB(raw)
+	}
+}
+
+// storedTemplate reads the template choice saved on a failed row.
+func storedTemplate(msg *ConversationMessage) (string, []string) {
+	if msg == nil {
+		return "", nil
+	}
+	var meta struct {
+		TemplateName   string   `json:"template_name"`
+		TemplateParams []string `json:"template_params"`
+	}
+	_ = json.Unmarshal(msg.Metadata, &meta)
+	return strings.TrimSpace(meta.TemplateName), meta.TemplateParams
+}
+
+func appendTemplateNote(msg *ConversationMessage, templateName string) {
+	if msg == nil {
+		return
+	}
+	meta := map[string]any{}
+	_ = json.Unmarshal(msg.Metadata, &meta)
+	meta["template_name"] = strings.TrimSpace(templateName)
+	meta["template_fallback"] = true
+	if raw, err := json.Marshal(meta); err == nil {
+		msg.Metadata = models.JSONB(raw)
+	}
 }

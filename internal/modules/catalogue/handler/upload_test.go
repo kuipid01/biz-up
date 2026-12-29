@@ -62,6 +62,14 @@ func TestUploadImageAndVideo(t *testing.T) {
 			contentType: "video/mp4",
 			extension:   ".mp4",
 		},
+		{
+			name:        "video",
+			path:        "/uploads/videos",
+			handler:     func(handler *Handler) fiber.Handler { return handler.UploadVideo },
+			data:        []byte{0, 0, 0, 8, 'f', 'r', 'e', 'e', 0, 0, 0, 20, 'f', 't', 'y', 'p', 'q', 't', ' ', ' ', 0, 0, 0, 0},
+			contentType: "video/quicktime",
+			extension:   ".mov",
+		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

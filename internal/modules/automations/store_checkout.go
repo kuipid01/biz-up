@@ -12,6 +12,7 @@ import (
 	"github.com/kuipid01/bizup/internal/database/models"
 	"github.com/kuipid01/bizup/internal/modules/conversations/assistant"
 	apperrors "github.com/kuipid01/bizup/internal/platform/errors"
+	"github.com/kuipid01/bizup/internal/platform/validator"
 )
 
 // payConnectPaymentsPath creates one payment and returns the provider's hosted
@@ -194,6 +195,14 @@ func codPolicyFromJSON(raw models.JSONB) (assistant.CODPolicy, error) {
 // stores already run Paystack; PayConnect stays as the fallback. Neither key
 // ever leaves the server.
 func (s *Service) CreateStorePaymentLink(ctx context.Context, businessID uuid.UUID, req assistant.PaymentLinkRequest) (string, error) {
+	// The card email gate lives at the gateway boundary, not only in one
+	// caller, so no future checkout path can create a card payment without the
+	// payer's own email.
+	normalizedEmail, err := validator.NormalizeEmail(req.CustomerEmail)
+	if err != nil {
+		return "", apperrors.Invalid(fmt.Errorf("card checkout needs the customer's valid email address"))
+	}
+	req.CustomerEmail = normalizedEmail
 	paystack, err := s.repo.GetPaystackConnection(ctx, businessID)
 	if err != nil {
 		return "", err

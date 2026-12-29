@@ -61,6 +61,19 @@ type MetaStatusResponse struct {
 	// ManualConnectAllowed tells the dashboard whether the signed-in account
 	// may use the developer-only manual connection form.
 	ManualConnectAllowed bool `json:"manual_connect_allowed"`
+	// Templates lists the four Biztika utility templates on the store
+	// account with their Meta status (PENDING, APPROVED, REJECTED, PAUSED),
+	// or MISSING when Meta has no template with that name yet. It is empty
+	// until the store connects WhatsApp. A live list failure yields an
+	// empty list, never an error: settings must still load.
+	Templates []MetaTemplateStatus `json:"templates,omitempty"`
+}
+
+// MetaTemplateStatus is one Biztika template and its Meta review state.
+type MetaTemplateStatus struct {
+	Name     string `json:"name"`
+	Status   string `json:"status"`
+	Category string `json:"category,omitempty"`
 }
 
 // ConnectMetaManualRequest is the developer-only manual connection. It takes
@@ -77,13 +90,14 @@ type ConnectMetaManualRequest struct {
 // Signup popup. The browser returns a one-time code plus the customer's WABA and
 // phone number IDs; the code is exchanged server-side for a business token.
 type ConnectMetaEmbeddedRequest struct {
-	BusinessID    uuid.UUID `json:"business_id"`
-	Code          string    `json:"code"`
-	WABAID        string    `json:"waba_id"`
-	PhoneNumberID string    `json:"phone_number_id"`
-	Mode          string    `json:"mode,omitempty"`
-	DisplayName   string    `json:"display_name,omitempty"`
-	PIN           string    `json:"pin,omitempty"`
+	BusinessID     uuid.UUID `json:"business_id"`
+	FacebookUserID string    `json:"facebook_user_id,omitempty"`
+	Code           string    `json:"code"`
+	WABAID         string    `json:"waba_id"`
+	PhoneNumberID  string    `json:"phone_number_id"`
+	Mode           string    `json:"mode,omitempty"`
+	DisplayName    string    `json:"display_name,omitempty"`
+	PIN            string    `json:"pin,omitempty"`
 }
 
 type ConnectMetaEmbeddedResponse struct {
@@ -117,6 +131,10 @@ func (s *Service) SetMetaConfig(appSecret, verifyToken, graphVersion, defaultBus
 func (s *Service) SetMetaApp(appID, embeddedSignupConfigID string) {
 	s.metaAppID = strings.TrimSpace(appID)
 	s.metaEmbeddedSignupConfigID = strings.TrimSpace(embeddedSignupConfigID)
+}
+
+func (s *Service) SetPublicWebURL(publicWebURL string) {
+	s.publicWebURL = strings.TrimRight(strings.TrimSpace(publicWebURL), "/")
 }
 
 // SetMediaStore lets inbound WhatsApp images and videos be copied into Biztika's
@@ -273,6 +291,9 @@ func (s *Service) ConnectMetaManual(ctx context.Context, req ConnectMetaManualRe
 	if err := s.storeMetaToken(ctx, conn.ID, accessToken); err != nil {
 		return nil, err
 	}
+
+	// Developer-manual connections get the same template auto-create.
+	go s.EnsureBiztikaTemplates(context.Background(), wabaID, accessToken)
 
 	return connectMetaResponse(conn), nil
 }
@@ -460,6 +481,17 @@ func (s *Service) ConnectMetaEmbedded(ctx context.Context, req ConnectMetaEmbedd
 	if err := s.storeMetaToken(ctx, conn.ID, accessToken); err != nil {
 		return nil, err
 	}
+	if fbUserID := strings.TrimSpace(req.FacebookUserID); fbUserID != "" {
+		if err := s.storeMetaUserID(ctx, conn.ID, fbUserID); err != nil {
+			return nil, err
+		}
+	}
+
+	// Create the four Biztika utility templates on the store's account in
+	// the background. Signup must not wait for Meta, and a template failure
+	// must never fail the connection. Meta reviews each template before it
+	// can send; until approval the in-window reply path still works.
+	go s.EnsureBiztikaTemplates(context.Background(), wabaID, accessToken)
 
 	return &ConnectMetaEmbeddedResponse{
 		ConnectMetaResponse: ConnectMetaResponse{
@@ -640,6 +672,8 @@ func (s *Service) MetaStatus(ctx context.Context, businessID uuid.UUID) (*MetaSt
 	tokenState, _ := metadata["token_state"].(string)
 	needsReconnect, _ := metadata["needs_reconnect"].(bool)
 
+	templates := s.biztikaTemplateStatuses(ctx, conn)
+
 	return &MetaStatusResponse{
 		IsConnected:            conn.Status == models.ChannelConnectionStatusConnected,
 		ConnectionID:           &conn.ID,
@@ -656,6 +690,7 @@ func (s *Service) MetaStatus(ctx context.Context, businessID uuid.UUID) (*MetaSt
 		TokenExpiresAt:         tokenExpiresAt,
 		TokenState:             tokenState,
 		NeedsReconnect:         needsReconnect,
+		Templates:              templates,
 	}, nil
 }
 
@@ -671,7 +706,7 @@ func (s *Service) DisconnectMeta(ctx context.Context, businessID uuid.UUID) erro
 	if conn == nil {
 		return nil
 	}
-	return s.repository.DeleteConnection(ctx, conn.ID)
+	return s.repository.HardDeleteConnection(ctx, conn.ID)
 }
 
 // TestMetaConnection sends a live Cloud API ping through the stored connection.
@@ -766,6 +801,14 @@ func (s *Service) sendMetaMessage(ctx context.Context, connection *models.Channe
 		delivery.Status = models.ChannelMessageDeliveryStatusFailed
 		delivery.LastError = err.Error()
 		_ = s.repository.CreateDelivery(ctx, delivery)
+		// A template send Meta refuses as not approved yet is a waiting-for-
+		// review state, not a send bug. Log it clearly so the operator (and
+		// the settings page) can tell the store the template is still
+		// pending Meta approval. The customer gets nothing until approval;
+		// the in-window free-text path is unaffected.
+		if strings.TrimSpace(req.TemplateName) != "" && meta.IsTemplateNotApproved(err) {
+			s.logMetaTemplateSendBlocked(connection, req.TemplateName, req.Recipient, err)
+		}
 		if meta.IsTokenError(err) {
 			_ = s.markMetaReconnect(ctx, connection, err)
 			return nil, apperrors.Conflict(fmt.Errorf("whatsapp access token expired; reconnect this number to keep sending"))
@@ -896,9 +939,20 @@ func (s *Service) handleMetaMessage(
 	text := message.Body()
 	mediaURL := ""
 	mediaType := ""
+	providerMediaID := ""
+	mimeType := ""
+	filename := ""
+	caption := ""
 	if mediaID, kind, caption, ok := message.MediaAttachment(); ok {
 		mediaType = kind
-		mediaURL = s.storeMetaMedia(ctx, connection, token, mediaID, kind)
+		providerMediaID = mediaID
+		if id, canonical, mediaMIME, mediaFilename, mediaCaption, metadataOK := message.MediaMetadata(); metadataOK {
+			providerMediaID = id
+			mediaType = canonical
+			mimeType = mediaMIME
+			filename = mediaFilename
+			caption = mediaCaption
+		}
 		switch {
 		case caption != "":
 			text = caption
@@ -914,11 +968,8 @@ func (s *Service) handleMetaMessage(
 		ProviderEventType: "message",
 		ProviderMessageID: providerMessageID,
 		SignatureValid:    true,
-		Status:            models.ChannelWebhookEventStatusProcessed,
+		Status:            models.ChannelWebhookEventStatusQueued,
 		RawPayload:        models.JSONB(raw),
-	}
-	if err := s.repository.CreateWebhookEvent(ctx, event); err != nil {
-		return fmt.Errorf("record meta webhook event: %w", err)
 	}
 
 	from := meta.NormalizePhone(message.From)
@@ -933,24 +984,61 @@ func (s *Service) handleMetaMessage(
 		ProviderMessageID: providerMessageID,
 		Status:            models.ChannelMessageDeliveryStatusDelivered,
 	}
-	_ = s.repository.CreateDelivery(ctx, delivery)
+	workPayload, _ := json.Marshal(map[string]any{
+		"connection_id":       connection.ID.String(),
+		"business_id":         connection.BusinessID.String(),
+		"provider_message_id": providerMessageID,
+		"provider_media_id":   providerMediaID,
+		"provider":            ProviderMetaCloud,
+		"from":                from,
+		"to":                  connection.PhoneNumber,
+		"text":                text,
+		"media_type":          mediaType,
+		"media_url":           mediaURL,
+		"mime_type":           mimeType,
+		"filename":            filename,
+		"caption":             caption,
+		"received_at":         s.now().UTC(),
+	})
+	inserted, err := s.repository.PersistInboundRecords(ctx, event, delivery, models.JSONB(workPayload))
+	if err != nil {
+		return fmt.Errorf("persist meta inbound webhook: %w", err)
+	}
+	if !inserted {
+		return nil
+	}
 
 	inbound := &NormalizedInboundMessage{
 		ConnectionID:      connection.ID,
 		BusinessID:        connection.BusinessID,
 		ProviderMessageID: providerMessageID,
+		ProviderMediaID:   providerMediaID,
 		From:              from,
 		To:                connection.PhoneNumber,
 		Text:              text,
 		MediaType:         mediaType,
 		MediaURL:          mediaURL,
+		MIMEType:          mimeType,
+		Filename:          filename,
+		Caption:           caption,
 		Direction:         "inbound",
 		ReceivedAt:        s.now().UTC(),
 		RawPayload:        raw,
 	}
 
 	if s.inboundHook != nil {
-		_ = s.inboundHook(ctx, inbound)
+		if err := s.inboundHook(ctx, inbound); err != nil {
+			_ = s.repository.UpdateWebhookEventStatus(ctx, connection.ID, providerMessageID, models.ChannelWebhookEventStatusFailed)
+			return fmt.Errorf("process meta inbound webhook: %w", err)
+		}
+	}
+	if completer, ok := s.repository.(interface {
+		CompleteInboundWorkByProvider(context.Context, uuid.UUID, string) error
+	}); ok {
+		_ = completer.CompleteInboundWorkByProvider(ctx, connection.ID, providerMessageID)
+	}
+	if err := s.repository.UpdateWebhookEventStatus(ctx, connection.ID, providerMessageID, models.ChannelWebhookEventStatusProcessed); err != nil {
+		return fmt.Errorf("mark meta inbound webhook processed: %w", err)
 	}
 	return nil
 }
@@ -1052,6 +1140,30 @@ func (s *Service) metaAccessToken(ctx context.Context, connection *models.Channe
 		return ""
 	}
 	return decrypted
+}
+
+func (s *Service) storeMetaUserID(ctx context.Context, connectionID uuid.UUID, userID string) error {
+	encrypted, err := s.encryptCredential(userID)
+	if err != nil {
+		return fmt.Errorf("encrypt meta user id: %w", err)
+	}
+	existing, err := s.repository.GetCredential(ctx, connectionID, models.ChannelCredentialTypeMetaUserID)
+	if err != nil {
+		return fmt.Errorf("load meta user credential: %w", err)
+	}
+	if existing != nil {
+		existing.ValueEncrypted = encrypted
+		existing.ExpiresAt = nil
+		if err := s.repository.UpdateCredential(ctx, existing); err != nil {
+			return fmt.Errorf("update meta user credential: %w", err)
+		}
+		return nil
+	}
+	cred := &models.ChannelCredential{ID: uuid.New(), ConnectionID: connectionID, CredentialType: models.ChannelCredentialTypeMetaUserID, ValueEncrypted: encrypted}
+	if err := s.repository.CreateCredential(ctx, cred); err != nil {
+		return fmt.Errorf("create meta user credential: %w", err)
+	}
+	return nil
 }
 
 func (s *Service) storeMetaToken(ctx context.Context, connectionID uuid.UUID, accessToken string) error {

@@ -61,3 +61,38 @@ func TestRoundPriceMinor(t *testing.T) {
 		t.Fatalf("roundPriceMinor(0) = %d, want 0", got)
 	}
 }
+
+func TestCurrencySymbolMatchesCurrency(t *testing.T) {
+	cases := map[string]string{
+		"NGN": "₦", "KES": "KSh", "GHS": "GH₵", "ZAR": "R",
+		"TZS": "TSh", "UGX": "USh", "RWF": "FRw", "ZMW": "ZK",
+		"BWP": "P", "MUR": "₨", "USD": "$", "XYZ": "XYZ",
+	}
+	for currency, want := range cases {
+		if got := currencySymbol(currency); got != want {
+			t.Fatalf("currencySymbol(%q) = %q, want %q", currency, got, want)
+		}
+	}
+}
+
+func TestPlanFeaturesFromEntitlements(t *testing.T) {
+	enabled := []byte(`{"enabled": true}`)
+	disabled := []byte(`{"enabled": false}`)
+	features := planFeatures([]PlanEntitlement{
+		{EntitlementKey: "priority_support", EntitlementValue: enabled},
+		{EntitlementKey: "advanced_analytics", EntitlementValue: disabled},
+		{EntitlementKey: "staff_seats", EntitlementValue: []byte(`{"limit": 10}`)},
+		{EntitlementKey: "whatsapp_connections", EntitlementValue: []byte(`{"limit": 1}`)},
+		{EntitlementKey: "workspaces", EntitlementValue: []byte(`{"limit": 1}`)},
+		{EntitlementKey: "team_inbox", EntitlementValue: enabled},
+	})
+	want := []string{"1 workspace", "Up to 10 team seats", "1 WhatsApp connection", "Shared team inbox", "Priority support"}
+	if len(features) != len(want) {
+		t.Fatalf("planFeatures() = %v, want %v", features, want)
+	}
+	for i := range want {
+		if features[i] != want[i] {
+			t.Fatalf("planFeatures()[%d] = %q, want %q", i, features[i], want[i])
+		}
+	}
+}

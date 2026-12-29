@@ -11,8 +11,10 @@ import (
 
 	"github.com/google/uuid"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"github.com/kuipid01/bizup/internal/database/models"
+	"github.com/kuipid01/bizup/internal/platform/dbtx"
 	apperrors "github.com/kuipid01/bizup/internal/platform/errors"
 )
 
@@ -298,12 +300,12 @@ func (repository *Repository) AttributeSchema(
 }
 
 // SchemaAttributesByVersion loads a product's exact pinned schema version
-// instead of silently switching it to a newer category schema.
+// instead of silently switching it to a newer category schema. Draft versions
+// are intentionally excluded from product validation.
 func (repository *Repository) SchemaAttributesByVersion(
 	ctx context.Context,
 	businessID, schemaVersionID uuid.UUID,
 ) ([]SchemaAttribute, error) {
-	var err error
 	var version models.BusinessSchemaVersion
 	if err := repository.db.WithContext(ctx).
 		Where("id = ? AND business_id = ? AND status IN ?", schemaVersionID, businessID, []string{"published", "retired"}).
@@ -313,54 +315,7 @@ func (repository *Repository) SchemaAttributesByVersion(
 		}
 		return nil, fmt.Errorf("find product schema version: %w", err)
 	}
-	var categoryAttributes []struct {
-		Key             string
-		ValueType       string
-		ValidationRules models.JSONB
-		Required        bool
-	}
-	err = repository.db.WithContext(ctx).Table("category_schema_attributes").
-		Select("category_attribute_definitions.key, category_attribute_definitions.value_type, category_attribute_definitions.validation_rules, category_schema_attributes.required").
-		Joins("JOIN category_attribute_definitions ON category_attribute_definitions.id = category_schema_attributes.definition_id").
-		Where("category_schema_attributes.schema_version_id = ?", version.CategorySchemaVersionID).
-		Scan(&categoryAttributes).Error
-	if err != nil {
-		return nil, fmt.Errorf("load category attribute definitions: %w", err)
-	}
-
-	attributes := make([]SchemaAttribute, 0, len(categoryAttributes))
-	for _, attribute := range categoryAttributes {
-		attributes = append(attributes, SchemaAttribute{
-			Key:             attribute.Key,
-			ValueType:       attribute.ValueType,
-			Required:        attribute.Required,
-			ValidationRules: attribute.ValidationRules,
-		})
-	}
-
-	var businessAttributes []struct {
-		Key             string
-		ValueType       string
-		ValidationRules models.JSONB
-		Required        bool
-	}
-	err = repository.db.WithContext(ctx).Table("business_schema_attributes").
-		Select("business_attribute_definitions.key, business_attribute_definitions.value_type, business_attribute_definitions.validation_rules, business_schema_attributes.required").
-		Joins("JOIN business_attribute_definitions ON business_attribute_definitions.id = business_schema_attributes.definition_id").
-		Where("business_schema_attributes.schema_version_id = ?", version.ID).
-		Scan(&businessAttributes).Error
-	if err != nil {
-		return nil, fmt.Errorf("load business attribute definitions: %w", err)
-	}
-	for _, attribute := range businessAttributes {
-		attributes = append(attributes, SchemaAttribute{
-			Key:             attribute.Key,
-			ValueType:       attribute.ValueType,
-			Required:        attribute.Required,
-			ValidationRules: attribute.ValidationRules,
-		})
-	}
-	return attributes, nil
+	return loadVersionAttributes(repository.db.WithContext(ctx), version)
 }
 
 func (repository *Repository) createBusinessSchemaVersion(
@@ -420,6 +375,360 @@ func (repository *Repository) createBusinessSchemaVersion(
 	return version, err
 }
 
+// StockChange describes the result of one stock adjustment. PreviousQuantity
+// and NewQuantity are meaningful only when Changed is true; a variant that is
+// not stock-tracked returns Changed false and is skipped by the caller.
+type StockChange struct {
+	VariantID        uuid.UUID
+	ProductID        uuid.UUID
+	ProductTitle     string
+	SKU              string
+	PreviousQuantity int
+	NewQuantity      int
+	Threshold        int
+	Changed          bool
+}
+
+// StockRequest is one atomic stock delta in a batch. All requests in a batch
+// succeed together or the whole transaction rolls back.
+type StockRequest struct {
+	VariantID   uuid.UUID
+	Delta       int
+	Reason      string
+	OrderID     *uuid.UUID
+	ActorUserID *uuid.UUID
+}
+
+// StockLevel is the current tracked quantity for stock validation.
+type StockLevel struct {
+	ProductID     uuid.UUID
+	ProductTitle  string
+	SKU           string
+	StockQuantity *int
+	Threshold     int
+}
+
+// LowStockVariant is one tracked variant at or below its low-stock threshold.
+type LowStockVariant struct {
+	BusinessID        uuid.UUID `json:"business_id"`
+	ProductID         uuid.UUID `json:"product_id"`
+	ProductTitle      string    `json:"product_title"`
+	VariantID         uuid.UUID `json:"variant_id"`
+	SKU               string    `json:"sku"`
+	StockQuantity     int       `json:"stock_quantity"`
+	LowStockThreshold int       `json:"low_stock_threshold"`
+}
+
+// AdjustStockBatch applies all stock requests in one transaction. Rows are
+// locked in a stable order to avoid deadlocks, and a deduction that would go
+// below zero fails the whole batch.
+func (repository *Repository) AdjustStockBatch(
+	ctx context.Context,
+	businessID uuid.UUID,
+	requests []StockRequest,
+) ([]StockChange, error) {
+	if businessID == uuid.Nil || len(requests) == 0 {
+		return nil, nil
+	}
+	deltas := map[uuid.UUID]int{}
+	meta := map[uuid.UUID]StockRequest{}
+	ids := make([]uuid.UUID, 0, len(requests))
+	for _, request := range requests {
+		if request.VariantID == uuid.Nil || request.Delta == 0 {
+			continue
+		}
+		if _, seen := deltas[request.VariantID]; !seen {
+			ids = append(ids, request.VariantID)
+			meta[request.VariantID] = request
+		}
+		deltas[request.VariantID] += request.Delta
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	changes := make([]StockChange, 0, len(ids))
+	db := dbtx.DB(ctx, repository.db)
+	if db == nil {
+		return nil, fmt.Errorf("catalogue database is not configured")
+	}
+	err := db.Transaction(func(tx *gorm.DB) error {
+		var rows []struct {
+			ID                uuid.UUID
+			ProductID         uuid.UUID
+			ProductTitle      string
+			SKU               string
+			StockQuantity     *int
+			LowStockThreshold int
+		}
+		if err := tx.Table("product_variants AS pv").
+			Select("pv.id, pv.product_id, p.title AS product_title, pv.sku, pv.stock_quantity, pv.low_stock_threshold").
+			Joins("JOIN products AS p ON p.id = pv.product_id AND p.deleted_at IS NULL").
+			Where("pv.business_id = ? AND pv.id IN ? AND pv.deleted_at IS NULL", businessID, ids).
+			Order("pv.id ASC").
+			Clauses(clause.Locking{Strength: "UPDATE OF pv"}).
+			Scan(&rows).Error; err != nil {
+			return fmt.Errorf("load variant stock: %w", err)
+		}
+		byID := make(map[uuid.UUID]int, len(rows))
+		for index := range rows {
+			byID[rows[index].ID] = index
+		}
+		for _, id := range ids {
+			index, ok := byID[id]
+			if !ok {
+				continue
+			}
+			row := rows[index]
+			if row.StockQuantity == nil {
+				continue
+			}
+			previous := *row.StockQuantity
+			delta := deltas[id]
+			next := previous + delta
+			if next < 0 {
+				return apperrors.Invalid(fmt.Errorf("not enough stock for %q (%s): %d left", row.ProductTitle, row.SKU, previous))
+			}
+			if err := tx.Model(&models.ProductVariant{}).
+				Where("business_id = ? AND id = ?", businessID, id).
+				Update("stock_quantity", next).Error; err != nil {
+				return fmt.Errorf("update variant stock: %w", err)
+			}
+			change := StockChange{
+				VariantID:        row.ID,
+				ProductID:        row.ProductID,
+				ProductTitle:     row.ProductTitle,
+				SKU:              row.SKU,
+				PreviousQuantity: previous,
+				NewQuantity:      next,
+				Threshold:        row.LowStockThreshold,
+				Changed:          true,
+			}
+			changes = append(changes, change)
+			request := meta[id]
+			reason := strings.TrimSpace(request.Reason)
+			if reason == "" {
+				reason = "adjustment"
+			}
+			movement := models.StockMovement{
+				BusinessID: businessID, ProductID: row.ProductID, VariantID: row.ID,
+				OrderID: request.OrderID, Delta: delta, QuantityAfter: next,
+				Reason: reason, ActorUserID: request.ActorUserID,
+			}
+			if err := tx.Create(&movement).Error; err != nil {
+				return fmt.Errorf("record stock movement: %w", err)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return changes, nil
+}
+
+// VariantStockLevels loads current tracked quantities for stock validation.
+func (repository *Repository) VariantStockLevels(
+	ctx context.Context,
+	businessID uuid.UUID,
+	variantIDs []uuid.UUID,
+) (map[uuid.UUID]StockLevel, error) {
+	result := make(map[uuid.UUID]StockLevel, len(variantIDs))
+	if businessID == uuid.Nil || len(variantIDs) == 0 {
+		return result, nil
+	}
+	var rows []struct {
+		ID                uuid.UUID
+		ProductID         uuid.UUID
+		ProductTitle      string
+		SKU               string
+		StockQuantity     *int
+		LowStockThreshold int
+	}
+	if err := dbtx.DB(ctx, repository.db).Table("product_variants AS pv").
+		Select("pv.id, pv.product_id, p.title AS product_title, pv.sku, pv.stock_quantity, pv.low_stock_threshold").
+		Joins("JOIN products AS p ON p.id = pv.product_id AND p.deleted_at IS NULL").
+		Where("pv.business_id = ? AND pv.id IN ? AND pv.deleted_at IS NULL", businessID, variantIDs).
+		Scan(&rows).Error; err != nil {
+		return nil, fmt.Errorf("load variant stock levels: %w", err)
+	}
+	for _, row := range rows {
+		result[row.ID] = StockLevel{
+			ProductID: row.ProductID, ProductTitle: row.ProductTitle, SKU: row.SKU,
+			StockQuantity: row.StockQuantity, Threshold: row.LowStockThreshold,
+		}
+	}
+	return result, nil
+}
+
+// DefaultLowStockThreshold returns the business-level default threshold for new
+// variants.
+func (repository *Repository) DefaultLowStockThreshold(ctx context.Context, businessID uuid.UUID) (int, error) {
+	var threshold int
+	err := repository.db.WithContext(ctx).Table("businesses").
+		Select("COALESCE(default_low_stock_threshold, 0)").Where("id = ?", businessID).
+		Scan(&threshold).Error
+	if err != nil {
+		return 0, fmt.Errorf("load default low-stock threshold: %w", err)
+	}
+	return threshold, nil
+}
+
+// SetDefaultLowStockThreshold stores the business-level default threshold.
+func (repository *Repository) SetDefaultLowStockThreshold(ctx context.Context, businessID uuid.UUID, threshold int) error {
+	if threshold < 0 {
+		return apperrors.Invalid(fmt.Errorf("default low-stock threshold must not be negative"))
+	}
+	result := repository.db.WithContext(ctx).Table("businesses").
+		Where("id = ?", businessID).Update("default_low_stock_threshold", threshold)
+	if result.Error != nil {
+		return fmt.Errorf("save default low-stock threshold: %w", result.Error)
+	}
+	return nil
+}
+
+// LowStockVariants lists tracked variants at or below their threshold.
+func (repository *Repository) LowStockVariants(
+	ctx context.Context,
+	businessID uuid.UUID,
+	limit, offset int,
+) ([]LowStockVariant, int64, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 50
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	base := repository.db.WithContext(ctx).Table("product_variants AS pv").
+		Joins("JOIN products AS p ON p.id = pv.product_id AND p.deleted_at IS NULL").
+		Where("pv.business_id = ? AND pv.deleted_at IS NULL AND pv.stock_quantity IS NOT NULL AND pv.stock_quantity <= pv.low_stock_threshold", businessID)
+	var total int64
+	if err := base.Session(&gorm.Session{}).Count(&total).Error; err != nil {
+		return nil, 0, fmt.Errorf("count low-stock variants: %w", err)
+	}
+	var items []LowStockVariant
+	if err := dbtx.DB(ctx, repository.db).Table("product_variants AS pv").
+		Select("pv.business_id, pv.product_id, p.title AS product_title, pv.id AS variant_id, pv.sku, pv.stock_quantity, pv.low_stock_threshold").
+		Joins("JOIN products AS p ON p.id = pv.product_id AND p.deleted_at IS NULL").
+		Where("pv.business_id = ? AND pv.deleted_at IS NULL AND pv.stock_quantity IS NOT NULL AND pv.stock_quantity <= pv.low_stock_threshold", businessID).
+		Order("pv.stock_quantity ASC, p.title ASC, pv.sku ASC").
+		Limit(limit).Offset(offset).Scan(&items).Error; err != nil {
+		return nil, 0, fmt.Errorf("list low-stock variants: %w", err)
+	}
+	if items == nil {
+		items = []LowStockVariant{}
+	}
+	return items, total, nil
+}
+
+// AllLowStockVariants loads low-stock variants across every business for the
+// daily reminder sweep.
+func (repository *Repository) AllLowStockVariants(ctx context.Context, limit int) ([]LowStockVariant, error) {
+	if limit <= 0 || limit > 1000 {
+		limit = 500
+	}
+	var items []LowStockVariant
+	if err := dbtx.DB(ctx, repository.db).Table("product_variants AS pv").
+		Select("pv.business_id, pv.product_id, p.title AS product_title, pv.id AS variant_id, pv.sku, pv.stock_quantity, pv.low_stock_threshold").
+		Joins("JOIN products AS p ON p.id = pv.product_id AND p.deleted_at IS NULL").
+		Joins("JOIN businesses AS b ON b.id = pv.business_id AND b.deleted_at IS NULL").
+		Where("pv.deleted_at IS NULL AND pv.stock_quantity IS NOT NULL AND pv.stock_quantity <= pv.low_stock_threshold").
+		Order("pv.business_id ASC, pv.stock_quantity ASC, pv.id ASC").
+		Limit(limit).Scan(&items).Error; err != nil {
+		return nil, fmt.Errorf("list all low-stock variants: %w", err)
+	}
+	return items, nil
+}
+
+// ListStockMovements returns the newest first history for one variant.
+func (repository *Repository) ListStockMovements(
+	ctx context.Context,
+	businessID, variantID uuid.UUID,
+	limit, offset int,
+) ([]models.StockMovement, int64, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 50
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	query := repository.db.WithContext(ctx).Model(&models.StockMovement{}).
+		Where("business_id = ? AND variant_id = ?", businessID, variantID)
+	var total int64
+	if err := query.Session(&gorm.Session{}).Count(&total).Error; err != nil {
+		return nil, 0, fmt.Errorf("count stock movements: %w", err)
+	}
+	var items []models.StockMovement
+	if err := query.Session(&gorm.Session{}).Order("created_at DESC, id DESC").Limit(limit).Offset(offset).Find(&items).Error; err != nil {
+		return nil, 0, fmt.Errorf("list stock movements: %w", err)
+	}
+	if items == nil {
+		items = []models.StockMovement{}
+	}
+	return items, total, nil
+}
+
+// AdjustStock changes one variant's tracked stock by delta and returns the
+// before/after quantities. Untracked variants (stock_quantity IS NULL) are
+// left untouched. The row is locked so two orders cannot oversell the same
+// unit silently.
+func (repository *Repository) AdjustStock(
+	ctx context.Context,
+	businessID, variantID uuid.UUID,
+	delta int,
+) (*StockChange, error) {
+	var change *StockChange
+	err := repository.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var row struct {
+			ID                uuid.UUID
+			ProductID         uuid.UUID
+			ProductTitle      string
+			SKU               string
+			StockQuantity     *int
+			LowStockThreshold int
+		}
+		err := tx.Table("product_variants AS pv").
+			Select("pv.id, pv.product_id, p.title AS product_title, pv.sku, pv.stock_quantity, pv.low_stock_threshold").
+			Joins("JOIN products AS p ON p.id = pv.product_id AND p.deleted_at IS NULL").
+			Where("pv.business_id = ? AND pv.id = ? AND pv.deleted_at IS NULL", businessID, variantID).
+			Clauses(clause.Locking{Strength: "UPDATE OF pv"}).
+			Take(&row).Error
+		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil
+			}
+			return fmt.Errorf("load variant stock: %w", err)
+		}
+		if row.StockQuantity == nil {
+			return nil
+		}
+		previous := *row.StockQuantity
+		next := previous + delta
+		if next < 0 {
+			next = 0
+		}
+		if err := tx.Model(&models.ProductVariant{}).
+			Where("business_id = ? AND id = ?", businessID, variantID).
+			Update("stock_quantity", next).Error; err != nil {
+			return fmt.Errorf("update variant stock: %w", err)
+		}
+		change = &StockChange{
+			VariantID:        row.ID,
+			ProductID:        row.ProductID,
+			ProductTitle:     row.ProductTitle,
+			SKU:              row.SKU,
+			PreviousQuantity: previous,
+			NewQuantity:      next,
+			Threshold:        row.LowStockThreshold,
+			Changed:          true,
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return change, nil
+}
+
 // CreateProduct saves a product and its initial purchasable variants in one
 // transaction so a product cannot be left without submitted variants.
 func (repository *Repository) CreateProduct(
@@ -444,6 +753,17 @@ func (repository *Repository) CreateProduct(
 				}
 				return fmt.Errorf("create product variant: %w", err)
 			}
+			if variant.StockQuantity != nil {
+				actor := actorUserID
+				movement := models.StockMovement{
+					BusinessID: product.BusinessID, ProductID: product.ID, VariantID: variant.ID,
+					Delta: *variant.StockQuantity, QuantityAfter: *variant.StockQuantity,
+					Reason: "initial_stock", ActorUserID: &actor,
+				}
+				if err := tx.Create(&movement).Error; err != nil {
+					return fmt.Errorf("record initial stock movement: %w", err)
+				}
+			}
 		}
 		provenance := []models.ProductDataProvenance{
 			{ProductID: &product.ID, FieldKey: "title", Source: "merchant_input", NewValue: jsonValue(product.Title), ReviewStatus: "not_required", ActorUserID: &actorUserID},
@@ -462,6 +782,14 @@ func (repository *Repository) CreateProduct(
 				models.ProductDataProvenance{
 					ProductVariantID: &variant.ID, FieldKey: "normal_price_minor", Source: "merchant_input",
 					NewValue: jsonValue(variant.NormalPriceMinor), ReviewStatus: "not_required", ActorUserID: &actorUserID,
+				},
+				models.ProductDataProvenance{
+					ProductVariantID: &variant.ID, FieldKey: "stock_quantity", Source: "merchant_input",
+					NewValue: jsonValue(variant.StockQuantity), ReviewStatus: "not_required", ActorUserID: &actorUserID,
+				},
+				models.ProductDataProvenance{
+					ProductVariantID: &variant.ID, FieldKey: "low_stock_threshold", Source: "merchant_input",
+					NewValue: jsonValue(variant.LowStockThreshold), ReviewStatus: "not_required", ActorUserID: &actorUserID,
 				},
 				models.ProductDataProvenance{
 					ProductVariantID: &variant.ID, FieldKey: "options", Source: "merchant_input",
@@ -630,9 +958,22 @@ func (repository *Repository) CreateProductVariant(
 			}
 			return fmt.Errorf("create product variant: %w", err)
 		}
+		if variant.StockQuantity != nil {
+			actor := actorUserID
+			movement := models.StockMovement{
+				BusinessID: variant.BusinessID, ProductID: variant.ProductID, VariantID: variant.ID,
+				Delta: *variant.StockQuantity, QuantityAfter: *variant.StockQuantity,
+				Reason: "initial_stock", ActorUserID: &actor,
+			}
+			if err := tx.Create(&movement).Error; err != nil {
+				return fmt.Errorf("record initial stock movement: %w", err)
+			}
+		}
 		provenance := []models.ProductDataProvenance{
 			{ProductVariantID: &variant.ID, FieldKey: "sku", Source: "merchant_input", NewValue: jsonValue(variant.SKU), ReviewStatus: "not_required", ActorUserID: &actorUserID},
 			{ProductVariantID: &variant.ID, FieldKey: "normal_price_minor", Source: "merchant_input", NewValue: jsonValue(variant.NormalPriceMinor), ReviewStatus: "not_required", ActorUserID: &actorUserID},
+			{ProductVariantID: &variant.ID, FieldKey: "stock_quantity", Source: "merchant_input", NewValue: jsonValue(variant.StockQuantity), ReviewStatus: "not_required", ActorUserID: &actorUserID},
+			{ProductVariantID: &variant.ID, FieldKey: "low_stock_threshold", Source: "merchant_input", NewValue: jsonValue(variant.LowStockThreshold), ReviewStatus: "not_required", ActorUserID: &actorUserID},
 			{ProductVariantID: &variant.ID, FieldKey: "options", Source: "merchant_input", NewValue: variant.Options, ReviewStatus: "not_required", ActorUserID: &actorUserID},
 			{ProductVariantID: &variant.ID, FieldKey: "attributes", Source: "merchant_input", NewValue: variant.Attributes, ReviewStatus: "not_required", ActorUserID: &actorUserID},
 			{ProductVariantID: &variant.ID, FieldKey: "images", Source: "merchant_input", NewValue: variant.Images, ReviewStatus: "not_required", ActorUserID: &actorUserID},
@@ -715,6 +1056,10 @@ func (repository *Repository) UpdateProductVariant(
 				previous = variant.Barcode
 			case "normal_price_minor":
 				previous = variant.NormalPriceMinor
+			case "stock_quantity":
+				previous = variant.StockQuantity
+			case "low_stock_threshold":
+				previous = variant.LowStockThreshold
 			case "status":
 				previous = variant.Status
 			case "options":
@@ -734,11 +1079,39 @@ func (repository *Repository) UpdateProductVariant(
 				ReviewStatus: "not_required", ActorUserID: &actorUserID,
 			})
 		}
+		var movement *models.StockMovement
+		if raw, ok := updates["stock_quantity"]; ok {
+			var next *int
+			switch typed := raw.(type) {
+			case *int:
+				next = typed
+			case int:
+				value := typed
+				next = &value
+			}
+			if next != nil && (variant.StockQuantity == nil || *variant.StockQuantity != *next) {
+				previous := 0
+				if variant.StockQuantity != nil {
+					previous = *variant.StockQuantity
+				}
+				actor := actorUserID
+				movement = &models.StockMovement{
+					BusinessID: businessID, ProductID: productID, VariantID: variantID,
+					Delta: *next - previous, QuantityAfter: *next,
+					Reason: "manual_edit", ActorUserID: &actor,
+				}
+			}
+		}
 		if err := tx.Model(&variant).Updates(updates).Error; err != nil {
 			if errors.Is(err, gorm.ErrDuplicatedKey) {
 				return apperrors.Conflict(fmt.Errorf("variant SKU already exists"))
 			}
 			return fmt.Errorf("update product variant: %w", err)
+		}
+		if movement != nil {
+			if err := tx.Create(movement).Error; err != nil {
+				return fmt.Errorf("record stock movement: %w", err)
+			}
 		}
 		if err := tx.Create(&provenance).Error; err != nil {
 			return fmt.Errorf("record product variant update provenance: %w", err)
@@ -752,9 +1125,14 @@ func (repository *Repository) UpdateProductVariant(
 }
 
 // SchemaAttribute describes one dynamic field accepted by a published schema.
+// The effective fields already include any version-specific overrides.
 type SchemaAttribute struct {
-	Key             string
-	ValueType       string
-	Required        bool
-	ValidationRules models.JSONB
+	DefinitionID    uuid.UUID    `json:"definition_id"`
+	Key             string       `json:"key"`
+	Label           string       `json:"label"`
+	ValueType       string       `json:"value_type"`
+	Unit            string       `json:"unit"`
+	Required        bool         `json:"required"`
+	ValidationRules models.JSONB `json:"validation_rules"`
+	Overrides       models.JSONB `json:"overrides,omitempty"`
 }

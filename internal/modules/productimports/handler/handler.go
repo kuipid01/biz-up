@@ -45,10 +45,15 @@ type mappingRequest struct {
 	SKUColumn         string            `json:"sku_column"`
 	PriceColumn       string            `json:"price_column"`
 	BarcodeColumn     string            `json:"barcode_column"`
+	StockColumn       string            `json:"stock_column"`
+	LowStockThresholdColumn string      `json:"low_stock_threshold_column"`
 	GroupColumn       string            `json:"group_column"`
 	CategoryColumn    string            `json:"category_column"`
 	AttributeColumns  map[string]string `json:"attribute_columns"`
 	OptionColumns     map[string]string `json:"option_columns"`
+	Upsert            bool              `json:"upsert"`
+	UpdateExisting    bool              `json:"update_existing"`
+	Mode              string            `json:"mode"`
 }
 
 // StageCSV accepts a CSV and merchant-provided column mapping, then returns a
@@ -81,13 +86,23 @@ func (handler *Handler) StageCSV(c fiber.Ctx) error {
 	if err := json.Unmarshal([]byte(c.FormValue("mapping")), &request); err != nil {
 		return apperrors.Invalid(fmt.Errorf("mapping form field must contain valid JSON"))
 	}
-	categoryID, err := uuid.Parse(request.CategoryID)
-	if err != nil {
-		return apperrors.Invalid(fmt.Errorf("mapping category_id must be a UUID"))
+	var categoryID uuid.UUID
+	if rawCategoryID := strings.TrimSpace(request.CategoryID); rawCategoryID != "" && rawCategoryID != uuid.Nil.String() {
+		categoryID, err = uuid.Parse(rawCategoryID)
+		if err != nil {
+			return apperrors.Invalid(fmt.Errorf("mapping category_id must be a UUID"))
+		}
 	}
 	contentType := strings.TrimSpace(fileHeader.Header.Get("Content-Type"))
 	if parsed, _, parseErr := mimeParse(contentType); parseErr == nil {
 		contentType = parsed
+	}
+	upsert := request.Upsert || request.UpdateExisting
+	if !upsert {
+		switch strings.ToLower(strings.TrimSpace(request.Mode)) {
+		case "upsert", "update", "update_existing":
+			upsert = true
+		}
 	}
 	job, err := handler.imports.StageCSV(c.Context(), service.StageInput{
 		BusinessID:      businessID,
@@ -103,10 +118,14 @@ func (handler *Handler) StageCSV(c fiber.Ctx) error {
 			SKUColumn:         request.SKUColumn,
 			PriceColumn:       request.PriceColumn,
 			BarcodeColumn:     request.BarcodeColumn,
+			StockColumn:       request.StockColumn,
+			LowStockThresholdColumn: request.LowStockThresholdColumn,
 			GroupColumn:       request.GroupColumn,
 			CategoryColumn:    request.CategoryColumn,
 			AttributeColumns:  request.AttributeColumns,
 			OptionColumns:     request.OptionColumns,
+			Upsert:           upsert,
+			Mode:             request.Mode,
 		},
 	})
 	if err != nil {
@@ -141,9 +160,12 @@ func (handler *Handler) SuggestMapping(c fiber.Ctx) error {
 	if len(data) > requestFileLimit {
 		return apperrors.Invalid(fmt.Errorf("CSV file exceeds the 20 MiB limit"))
 	}
-	categoryID, err := uuid.Parse(strings.TrimSpace(c.FormValue("category_id")))
-	if err != nil {
-		return apperrors.Invalid(fmt.Errorf("category_id must be a UUID"))
+	var categoryID uuid.UUID
+	if rawCategoryID := strings.TrimSpace(c.FormValue("category_id")); rawCategoryID != "" && rawCategoryID != uuid.Nil.String() {
+		categoryID, err = uuid.Parse(rawCategoryID)
+		if err != nil {
+			return apperrors.Invalid(fmt.Errorf("category_id must be a UUID"))
+		}
 	}
 	suggestion, err := handler.imports.SuggestMapping(c.Context(), businessID, categoryID, data)
 	if err != nil {
