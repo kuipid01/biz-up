@@ -157,6 +157,12 @@ func (f *fakeDelivery) sendCount() int {
 	return len(f.sends)
 }
 
+func (f *fakeDelivery) acceptedCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.accepted)
+}
+
 type fakeSender struct {
 	mu      sync.Mutex
 	sent    []email.Message
@@ -511,7 +517,7 @@ func TestHandleEventDoesNotBlockOnASlowProvider(t *testing.T) {
 
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		if delivery.sendCount() == 1 && len(delivery.accepted) == 1 {
+		if delivery.sendCount() == 1 && delivery.acceptedCount() == 1 {
 			return
 		}
 		time.Sleep(10 * time.Millisecond)

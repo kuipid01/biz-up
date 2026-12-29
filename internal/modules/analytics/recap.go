@@ -233,24 +233,30 @@ func (s *Service) GenerateRecap(ctx context.Context, businessID uuid.UUID, perio
 		recapID = existing.ID
 	}
 
+	videoSeconds := 0
+	for _, scene := range scenes {
+		videoSeconds += scene.DurationSeconds
+	}
+
 	now := s.now().UTC()
 	recap := &Recap{
-		ID:             recapID,
-		BusinessID:     businessID,
-		PeriodType:     periodType,
-		PeriodKey:      periodKey,
-		PeriodStart:    w.StartUTC,
-		PeriodEnd:      w.EndUTC,
-		Currency:       currency,
-		Timezone:       tzName,
-		Status:         "ready",
-		SnapshotJSON:   models.JSONB(jsonRawOrEmpty(snapshot)),
-		NarrativeJSON:  models.JSONB(jsonRawOrEmpty(narrative)),
-		StoryboardJSON: models.JSONB(jsonRawOrEmpty(scenes)),
-		ScriptText:     fullScript,
-		GeneratedAt:    &now,
-		CreatedAt:      now,
-		UpdatedAt:      now,
+		ID:                   recapID,
+		BusinessID:           businessID,
+		PeriodType:           periodType,
+		PeriodKey:            periodKey,
+		PeriodStart:          w.StartUTC,
+		PeriodEnd:            w.EndUTC,
+		Currency:             currency,
+		Timezone:             tzName,
+		Status:               "ready",
+		VideoDurationSeconds: videoSeconds,
+		SnapshotJSON:         models.JSONB(jsonRawOrEmpty(snapshot)),
+		NarrativeJSON:        models.JSONB(jsonRawOrEmpty(narrative)),
+		StoryboardJSON:       models.JSONB(jsonRawOrEmpty(scenes)),
+		ScriptText:           fullScript,
+		GeneratedAt:          &now,
+		CreatedAt:            now,
+		UpdatedAt:            now,
 	}
 
 	// Step 9: Persist immutable report snapshot.

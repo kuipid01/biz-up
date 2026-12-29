@@ -521,6 +521,13 @@ func (s *captureSender) Send(_ context.Context, message email.Message) error {
 	return nil
 }
 
+func (s *captureSender) SendWithID(ctx context.Context, message email.Message) (string, error) {
+	if err := s.Send(ctx, message); err != nil {
+		return "", err
+	}
+	return "capture-1", nil
+}
+
 func TestEmailNotifierSendsThroughMailSender(t *testing.T) {
 	sender := &captureSender{}
 	notifier := EmailNotifier{Sender: sender}

@@ -130,7 +130,7 @@ func TestParseCORSOrigins(t *testing.T) {
 	}{
 		{
 			name: "development defaults",
-			want: []string{"http://localhost:3000", "http://localhost:5173"},
+			want: []string{"http://localhost:3000", "http://localhost:3001", "http://localhost:5173"},
 		},
 		{
 			name:  "configured origins",

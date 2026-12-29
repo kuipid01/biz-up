@@ -373,13 +373,14 @@ func TestUnverifiedDomainClaimIsTakenOverByWhoeverAuthenticates(t *testing.T) {
 	service, squatter := newSenderService(t, directory, &captureSender{})
 	owner := newStudioFixture(t, studioDB(t))
 	ctx := context.Background()
+	domain := "shared-" + uuid.NewString()[:8] + ".example"
 
-	if _, err := service.AddSenderDomain(ctx, squatter.businessID, nil, CreateSenderDomainInput{Domain: "shared.example"}); err != nil {
+	if _, err := service.AddSenderDomain(ctx, squatter.businessID, nil, CreateSenderDomainInput{Domain: domain}); err != nil {
 		t.Fatalf("first claim: %v", err)
 	}
 	// The real owner is not blocked by the existing provisional claim and gets
 	// the provider's records instead of a "domain already exists" failure.
-	ownerList, err := service.AddSenderDomain(ctx, owner.businessID, nil, CreateSenderDomainInput{Domain: "shared.example"})
+	ownerList, err := service.AddSenderDomain(ctx, owner.businessID, nil, CreateSenderDomainInput{Domain: domain})
 	if err != nil {
 		t.Fatalf("second claim: %v", err)
 	}
@@ -388,7 +389,7 @@ func TestUnverifiedDomainClaimIsTakenOverByWhoeverAuthenticates(t *testing.T) {
 	}
 
 	// Re-adding your own pending claim is idempotent, not a conflict.
-	if again, err := service.AddSenderDomain(ctx, owner.businessID, nil, CreateSenderDomainInput{Domain: "shared.example"}); err != nil {
+	if again, err := service.AddSenderDomain(ctx, owner.businessID, nil, CreateSenderDomainInput{Domain: domain}); err != nil {
 		t.Fatalf("re-claim: %v", err)
 	} else if len(again.Domains) != 1 {
 		t.Fatalf("re-claim created a duplicate: %+v", again.Domains)
@@ -397,8 +398,8 @@ func TestUnverifiedDomainClaimIsTakenOverByWhoeverAuthenticates(t *testing.T) {
 	// Brevo's shared flag goes true as soon as the real owner's DNS is live.
 	// Clicking Check without publishing this claim's own record must not grant
 	// the domain to whoever clicks first.
-	directory.authenticated["shared.example"] = true
-	squatCheck, err := service.CheckSenderDomain(ctx, squatter.businessID, "shared.example")
+	directory.authenticated[domain] = true
+	squatCheck, err := service.CheckSenderDomain(ctx, squatter.businessID, domain)
 	if err != nil {
 		t.Fatalf("squatter check: %v", err)
 	}
@@ -413,7 +414,7 @@ func TestUnverifiedDomainClaimIsTakenOverByWhoeverAuthenticates(t *testing.T) {
 
 	// The real owner publishes the ownership record and verifies.
 	publishChallenge(t, ownerList.Domains[0], service.dns.(*fakeDNS))
-	checked, err := service.CheckSenderDomain(ctx, owner.businessID, "shared.example")
+	checked, err := service.CheckSenderDomain(ctx, owner.businessID, domain)
 	if err != nil {
 		t.Fatalf("owner check: %v", err)
 	}
@@ -430,15 +431,15 @@ func TestUnverifiedDomainClaimIsTakenOverByWhoeverAuthenticates(t *testing.T) {
 	if len(squatterList.Domains) != 0 {
 		t.Fatalf("provisional claim should be gone, got %+v", squatterList.Domains)
 	}
-	if _, err := service.CheckSenderDomain(ctx, squatter.businessID, "shared.example"); err == nil {
+	if _, err := service.CheckSenderDomain(ctx, squatter.businessID, domain); err == nil {
 		t.Fatal("the dropped claim must not be checkable")
 	}
-	if _, err := service.AddSenderDomain(ctx, squatter.businessID, nil, CreateSenderDomainInput{Domain: "shared.example"}); err == nil {
+	if _, err := service.AddSenderDomain(ctx, squatter.businessID, nil, CreateSenderDomainInput{Domain: domain}); err == nil {
 		t.Fatal("an authenticated domain must not be claimable by another store")
 	}
 
 	// Nor may another store send from the owner's domain.
-	if _, err := service.AddSender(ctx, squatter.businessID, nil, CreateSenderInput{Email: "hello@shared.example"}); err == nil {
+	if _, err := service.AddSender(ctx, squatter.businessID, nil, CreateSenderInput{Email: "hello@" + domain}); err == nil {
 		t.Fatal("sending from another store's authenticated domain must be refused")
 	}
 }
@@ -448,20 +449,21 @@ func TestRemovingAuthenticatedDomainDropsProvisionalClaims(t *testing.T) {
 	service, owner := newSenderService(t, directory, &captureSender{})
 	other := newStudioFixture(t, studioDB(t))
 	ctx := context.Background()
+	ownedDomain := "owned-" + uuid.NewString()[:8] + ".example"
 
-	if _, err := service.AddSenderDomain(ctx, other.businessID, nil, CreateSenderDomainInput{Domain: "owned.example"}); err != nil {
+	if _, err := service.AddSenderDomain(ctx, other.businessID, nil, CreateSenderDomainInput{Domain: ownedDomain}); err != nil {
 		t.Fatalf("provisonal claim: %v", err)
 	}
-	ownerList, err := service.AddSenderDomain(ctx, owner.businessID, nil, CreateSenderDomainInput{Domain: "owned.example"})
+	ownerList, err := service.AddSenderDomain(ctx, owner.businessID, nil, CreateSenderDomainInput{Domain: ownedDomain})
 	if err != nil {
 		t.Fatalf("owner claim: %v", err)
 	}
-	directory.authenticated["owned.example"] = true
+	directory.authenticated[ownedDomain] = true
 	publishChallenge(t, ownerList.Domains[0], service.dns.(*fakeDNS))
-	if _, err := service.CheckSenderDomain(ctx, owner.businessID, "owned.example"); err != nil {
+	if _, err := service.CheckSenderDomain(ctx, owner.businessID, ownedDomain); err != nil {
 		t.Fatalf("owner check: %v", err)
 	}
-	if err := service.DeleteSenderDomain(ctx, owner.businessID, "owned.example"); err != nil {
+	if err := service.DeleteSenderDomain(ctx, owner.businessID, ownedDomain); err != nil {
 		t.Fatalf("delete owned domain: %v", err)
 	}
 	otherList, err := service.Senders(ctx, other.businessID)

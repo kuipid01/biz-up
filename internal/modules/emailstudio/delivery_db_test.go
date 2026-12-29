@@ -120,6 +120,8 @@ func newStudioFixture(t *testing.T, db *gorm.DB) studioFixture {
 	}
 	t.Cleanup(func() {
 		statements := []string{
+			`DELETE FROM email_sender_addresses WHERE business_id = ?`,
+			`DELETE FROM email_sender_domains WHERE business_id = ?`,
 			`DELETE FROM usage_events WHERE business_id = ?`,
 			`DELETE FROM wallet_transactions WHERE business_id = ?`,
 			`DELETE FROM wallet_reservations WHERE business_id = ?`,

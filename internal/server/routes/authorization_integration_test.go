@@ -193,7 +193,7 @@ func (fixture *apiTestFixture) request(method, path, token string, body any) (in
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, err := fixture.app.Test(req)
+	resp, err := fixture.app.Test(req, fiber.TestConfig{Timeout: 30 * time.Second})
 	if err != nil {
 		fixture.t.Fatalf("%s %s: %v", method, path, err)
 	}

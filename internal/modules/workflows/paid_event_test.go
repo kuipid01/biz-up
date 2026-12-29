@@ -13,6 +13,7 @@ func TestPaidOrderEventAliasesProduceOneExecution(t *testing.T) {
 	ctx := context.Background()
 	businessID := uuid.New()
 	t.Cleanup(func() { cleanup(t, db, businessID) })
+	seedActiveBusiness(t, db, businessID)
 
 	svc := NewService(NewRepository(db), nil, NewDBDeps(db, nil), slog.Default())
 	graph := Graph{

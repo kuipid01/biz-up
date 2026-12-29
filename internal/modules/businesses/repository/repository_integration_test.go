@@ -158,8 +158,9 @@ func TestBeginRecoveryPurgeWithRealDatabase(t *testing.T) {
 			t.Fatalf("create connection: %v", err)
 		}
 	}
-	future := time.Now().UTC().Add(24 * time.Hour)
-	past := time.Now().UTC().Add(-time.Hour)
+	credentialNow := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	future := credentialNow.Add(72 * time.Hour)
+	past := credentialNow.Add(-time.Hour)
 	if err := db.Create(&models.ChannelCredential{
 		ConnectionID: validConn.ID, CredentialType: models.ChannelCredentialTypeAccessToken,
 		ValueEncrypted: "enc-valid", ExpiresAt: &future,
@@ -360,7 +361,7 @@ func TestExportTablesScopedAndSanitized(t *testing.T) {
 	if err := db.Create(&models.ChannelConnection{
 		ID: uuid.New(), BusinessID: businessA.ID, ChannelType: models.ChannelTypeWhatsApp,
 		Provider: "meta_cloud", PhoneNumber: "+2348100000010",
-		Status: models.ChannelConnectionStatusConnected,
+		Status:   models.ChannelConnectionStatusConnected,
 		Metadata: models.JSONB(`{"display_name":"Export A","access_token":"should-not-leak"}`),
 	}).Error; err != nil {
 		t.Fatal(err)

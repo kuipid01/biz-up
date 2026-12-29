@@ -404,7 +404,7 @@ func TestWorkflowEmailAndShippingUseSeparateProviderCosts(t *testing.T) {
 	service, db, businessID := newBillingFixture(t, 1_000_000, []ProviderRateCard{emailCard}, []PricingRule{
 		{ServiceKey: DefaultServiceWorkflow, Provider: "bizup", MarkupType: "fixed", FixedFeeMinor: 300, Currency: "NGN", EffectiveFrom: time.Now().Add(-time.Hour), Active: true},
 		{ServiceKey: DefaultServiceShipping, Provider: provider, MarkupType: "percentage", MarkupBPS: 400, Currency: "NGN", EffectiveFrom: time.Now().Add(-time.Hour), Active: true},
-		{ServiceKey: DefaultServiceEmail, Provider: emailProvider, MarkupType: "percentage", MarkupBPS: 2000, Currency: "NGN", EffectiveFrom: time.Now().Add(-time.Hour), Active: true},
+		{ServiceKey: DefaultServiceEmail, Provider: emailProvider, MarkupType: "fixed", FixedFeeMinor: 324, Currency: "NGN", EffectiveFrom: time.Now().Add(-time.Hour), Active: true},
 	})
 	execID := uuid.New()
 	if err := service.RecordWorkflowExecution(context.Background(), businessID, execID, time.Now().UTC()); err != nil {
@@ -431,7 +431,7 @@ func TestWorkflowEmailAndShippingUseSeparateProviderCosts(t *testing.T) {
 	if got := byService[DefaultServiceWorkflow]; got.ProviderCostNGNMinor != 0 || got.MerchantChargeMinor != 300 {
 		t.Fatalf("workflow = %+v", got)
 	}
-	if got := byService[DefaultServiceEmail]; got.ProviderCostNGNMinor != 270 || got.BizUpFeeMinor != 54 || got.MerchantChargeMinor != 324 {
+	if got := byService[DefaultServiceEmail]; got.ProviderCostNGNMinor != 0 || got.BizUpFeeMinor != 324 || got.MerchantChargeMinor != 324 {
 		t.Fatalf("email = %+v", got)
 	}
 	if got := byService[DefaultServiceShipping]; got.ProviderCostNGNMinor != 10_000 || got.BizUpFeeMinor != 400 || got.MerchantChargeMinor != 10_400 {

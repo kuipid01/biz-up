@@ -311,8 +311,10 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 	analyticsService.SetEntitlements(billingService)
 	analyticsService.SetAI(draftProvider, billingService)
 	analyticsService.SetCache(authorizationCache)
-	if err := analyticsService.SetAIAnalystMaxDatasets(cfg.AIAnalystMaxDatasets); err != nil {
-		return fmt.Errorf("configure analytics dataset limit: %w", err)
+	if cfg.AIAnalystMaxDatasets > 0 {
+		if err := analyticsService.SetAIAnalystMaxDatasets(cfg.AIAnalystMaxDatasets); err != nil {
+			return fmt.Errorf("configure analytics dataset limit: %w", err)
+		}
 	}
 	if aiProviderName != "" {
 		logger.Info("AI business analyst provider configured", "provider", aiProviderName, "model", aiModelName)
@@ -711,46 +713,52 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 	customerService.SetEventSink(workflowService)
 	conversationService.SetEventSink(workflowService)
 	dispatcherCtx, stopDispatcher := context.WithCancel(context.Background())
-	providerGate.StartReservationJanitor(dispatcherCtx, 30*time.Second)
-	workflowService.StartDispatcher(dispatcherCtx, 2*time.Second)
-	// Durable conversation pipeline: conversation-keyed AI turn workers and a
-	// separate outbound WhatsApp delivery worker pool. Both poll PostgreSQL,
-	// so a restart or crash recovers unfinished work.
-	// Durable jobs survive API restarts and are claimed with PostgreSQL leases.
-	// Each kind gets its own worker pool so slow AI replies cannot block
-	// paid-order confirmation, conversation summaries or email sends.
+	// Tests build the router with a nil or real database to exercise handlers.
+	// Do not start polling workers in that mode: they would fight the test's own
+	// data and panic when the database is nil.
+	startBackground := db != nil && !strings.EqualFold(cfg.Environment, "test")
 	workflowService.SetBackgroundJobWorkers("assistant.reply", 8)
 	workflowService.SetBackgroundJobWorkers("assistant.paid_order", 8)
 	workflowService.SetBackgroundJobWorkers("conversation.summary", 2)
 	workflowService.SetBackgroundJobWorkers("email.send", 4)
-	workflowService.StartBackgroundWorkers(dispatcherCtx, time.Second)
-	assistantSink.StartPipeline(dispatcherCtx)
-	// Template sweeps remind quiet carts and unpaid orders hourly. The
-	// fallback itself (131047 -> template) needs no schedule; it runs inside
-	// every customer send.
-	conversationService.StartTemplateSchedules(dispatcherCtx)
-	// Release stock held by unpaid orders after the reservation window and send
-	// one low-stock reminder per variant per day.
-	go func() {
-		ticker := time.NewTicker(time.Hour)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-dispatcherCtx.Done():
-				return
-			case <-ticker.C:
-				cutoff := time.Now().UTC().Add(-orders.StockReservationTTL)
-				if released, err := orderService.ReleaseExpiredStockReservations(dispatcherCtx, cutoff); err != nil {
-					logger.Warn("expired stock reservations sweep failed", "module", "orders", "error", err)
-				} else if released > 0 {
-					logger.Info("released expired stock reservations", "module", "orders", "orders", released)
-				}
-				if err := catalogueService.SendLowStockReminders(dispatcherCtx); err != nil {
-					logger.Warn("low-stock reminder sweep failed", "module", "catalogue", "error", err)
+	if startBackground {
+		providerGate.StartReservationJanitor(dispatcherCtx, 30*time.Second)
+		workflowService.StartDispatcher(dispatcherCtx, 2*time.Second)
+		// Durable conversation pipeline: conversation-keyed AI turn workers and a
+		// separate outbound WhatsApp delivery worker pool. Both poll PostgreSQL,
+		// so a restart or crash recovers unfinished work.
+		// Durable jobs survive API restarts and are claimed with PostgreSQL leases.
+		// Each kind gets its own worker pool so slow AI replies cannot block
+		// paid-order confirmation, conversation summaries or email sends.
+		workflowService.StartBackgroundWorkers(dispatcherCtx, time.Second)
+		assistantSink.StartPipeline(dispatcherCtx)
+		// Template sweeps remind quiet carts and unpaid orders hourly. The
+		// fallback itself (131047 -> template) needs no schedule; it runs inside
+		// every customer send.
+		conversationService.StartTemplateSchedules(dispatcherCtx)
+		// Release stock held by unpaid orders after the reservation window and send
+		// one low-stock reminder per variant per day.
+		go func() {
+			ticker := time.NewTicker(time.Hour)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-dispatcherCtx.Done():
+					return
+				case <-ticker.C:
+					cutoff := time.Now().UTC().Add(-orders.StockReservationTTL)
+					if released, err := orderService.ReleaseExpiredStockReservations(dispatcherCtx, cutoff); err != nil {
+						logger.Warn("expired stock reservations sweep failed", "module", "orders", "error", err)
+					} else if released > 0 {
+						logger.Info("released expired stock reservations", "module", "orders", "orders", released)
+					}
+					if err := catalogueService.SendLowStockReminders(dispatcherCtx); err != nil {
+						logger.Warn("low-stock reminder sweep failed", "module", "catalogue", "error", err)
+					}
 				}
 			}
-		}
-	}()
+		}()
+	}
 	app.Hooks().OnPreShutdown(func() error {
 		stopDispatcher()
 		return nil
@@ -856,7 +864,9 @@ func Register(app *fiber.App, db *gorm.DB, cfg *config.Config, logger *slog.Logg
 		return nil
 	}
 	whatsappService.SetInboundHook(ingestInboundWhatsApp)
-	whatsappService.StartInboundRecovery(dispatcherCtx, time.Second)
+	if startBackground {
+		whatsappService.StartInboundRecovery(dispatcherCtx, time.Second)
+	}
 	if !strings.EqualFold(cfg.Environment, "production") {
 		processPending := func(ctx context.Context) (int, error) {
 			return workflowService.ProcessPendingEvents(ctx, 25)

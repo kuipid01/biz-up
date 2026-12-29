@@ -604,6 +604,9 @@ func (s *Service) runExecutionFrom(ctx context.Context, exec *Execution, graph G
 			}
 		}
 	}()
+	// Capture the database context before the caller rebinds ctx below;
+	// reading the captured variable from this goroutine would race with it.
+	pollCtx := context.WithoutCancel(ctx)
 	executionCtx, cancelExecution := context.WithCancel(ctx)
 	defer cancelExecution()
 	go func() {
@@ -614,7 +617,7 @@ func (s *Service) runExecutionFrom(ctx context.Context, exec *Execution, graph G
 			case <-renewCtx.Done():
 				return
 			case <-ticker.C:
-				cancelled, err := s.repo.ExecutionCancellationRequested(context.WithoutCancel(ctx), exec.ID)
+				cancelled, err := s.repo.ExecutionCancellationRequested(pollCtx, exec.ID)
 				if err == nil && cancelled {
 					cancelExecution()
 					return
